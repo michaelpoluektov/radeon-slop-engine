@@ -28,7 +28,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx, S = E.slots();
     const Q4Engine::KvStats kvs0 = E.kv_stats();
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d image_solo=1 loop=0 batch_slots=%d kv_pages=%u%s",
+    proto("INFO engine=qwen4-engine-serve-0 arch=qwen4exp_q4_lite backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d image_solo=1 loop=0 batch_slots=%d kv_pages=%u%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, S, kvs0.max_pages, cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
 
@@ -743,9 +743,9 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             Sl& s = sl[k];
             s.fed = E.slot_pos(k);
             if (s.st == St::HDecode) {
-                if (!E.save_slot_xlast(k, r, err)) { proto("ERR xlast: %s", err.c_str()); return 1; }
                 E.update_slot_prefix_hash(k, &ids[r], 1);
                 if (s.final_commit) {
+                    if (!E.save_slot_xlast(k, r, err)) { proto("ERR xlast: %s", err.c_str()); return 1; }
                     if (need_lg) {
                         float* row = lgall.data() + static_cast<size_t>(r) * V;
                         s.lg.assign(row, row + V);
@@ -786,6 +786,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                         s.final_commit = true;
                         s.pending = next;
                     } else {
+                        if (!E.save_slot_xlast(k, r, err)) { proto("ERR xlast: %s", err.c_str()); return 1; }
                         proto("DONE %d %d %.1f %s", k, s.made, (now_s() - s.t_dec0) * 1000.0, s.finish_reason);
                         s.st = St::Idle;
                         s.final_commit = false;

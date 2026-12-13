@@ -58,7 +58,9 @@ std::string describe_profile(const Q4File& f) {
 
 namespace {
 // `sq.expert_profile_strp`: "STRP", u32 count, then count records of 16 bytes: u16 layer, u16 expert, f32 p_hit, f32 p_hit_per_byte (= p_hit / slab bytes, the sort key), u32 slab bytes.
-bool order_from_strp(const Q4File& f, std::vector<uint32_t>& order) {
+// For custom re-quantized checkpoints that reuse Compact-v3's routing telemetry (`p_hit`) with different slab sizes, recomputes `p_hit / actual_body_bytes` instead of rejecting the profile.
+bool order_from_strp(const Q4File& f, std::vector<uint32_t>& order, bool& recomputed_per_byte) {
+    recomputed_per_byte = false;
     const TensorInfo* t = f.man().find("sq.expert_profile_strp");
     if (!t) return false;
     std::vector<uint8_t> v;
@@ -75,15 +77,23 @@ bool order_from_strp(const Q4File& f, std::vector<uint32_t>& order) {
     for (size_t i = 0; i < n; ++i) {
         const uint8_t* p = v.data() + 8 + i * 16;
         uint16_t il, eid;
-        float sc;
-        uint32_t bytes;
+        float p_hit = 0.0f, sc = 0.0f;
+        uint32_t bytes = 0;
         std::memcpy(&il, p, 2);
         std::memcpy(&eid, p + 2, 2);
-        std::memcpy(&sc, p + 8, 4);   // the hit rate per byte of the slab (p_hit / bytes), the owner's "STRP marginal hit per byte": a card of fixed size holds the most hits that way (the p_hit order, field 3, captures 0.4 to 0.9 points less of the hit mass at 20 to 30 percent of the bytes: --info)
+        std::memcpy(&p_hit, p + 4, 4);
+        std::memcpy(&sc, p + 8, 4);   // the hit rate per byte of the slab (p_hit / bytes), "STRP marginal hit per byte"
         std::memcpy(&bytes, p + 12, 4);
         if (il >= L || eid >= E) return false;
         const uint32_t k = static_cast<uint32_t>(il) * E + eid;
-        if (seen[k] || bytes != f.expert(il, eid).body_bytes) return false;   // a pair twice, or a record that is not about this file's slab
+        if (seen[k]) return false;
+        const uint32_t actual_bytes = f.expert(il, eid).body_bytes;
+        if (actual_bytes == 0) return false;
+        if (bytes != actual_bytes) {
+            if (!(p_hit >= 0.0f)) return false;
+            sc = p_hit / static_cast<float>(actual_bytes);
+            recomputed_per_byte = true;
+        }
         seen[k] = 1;
         r[i] = {sc, k, static_cast<uint32_t>(i)};
     }
@@ -116,8 +126,12 @@ bool order_from_rank_map(const Q4File& f, std::vector<uint32_t>& order) {
 bool expert_hot_order(const Q4File& f, std::vector<uint32_t>& order, std::string& how) {
     const int L = f.cfg().n_layers, E = f.cfg().n_exp;
     const size_t n = static_cast<size_t>(L) * E;
-    if (order_from_strp(f, order)) { how = "STRP profile"; return true; }
-    if (order_from_rank_map(f, order)) { how = "rank map (STRP profile unusable)"; return true; }
+    bool recomputed = false;
+    if (order_from_strp(f, order, recomputed)) {
+        how = recomputed ? "STRP profile (recomputed per-byte for custom slabs)" : "STRP profile";
+        return true;
+    }
+    if (order_from_rank_map(f, order)) { how = "rank map (STRP profile absent or unusable)"; return true; }
     order.resize(n);
     std::iota(order.begin(), order.end(), 0u);
     how = "expert id order (no usable profile)";
