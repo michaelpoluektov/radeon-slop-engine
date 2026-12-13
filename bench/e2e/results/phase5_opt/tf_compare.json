@@ -1,0 +1,30 @@
+{
+  "rows": 192,
+  "top1_match": 0.8802083333333334,
+  "mean_kl": 0.3089248474593029,
+  "max_kl": 11.848326972206745,
+  "any_nan": false,
+  "per_job": {
+    "code_edit": {
+      "rows": 64,
+      "top1_match": 0.84375,
+      "mean_kl": 0.7001280631756629,
+      "max_kl": 11.848326972206745,
+      "nan": false
+    },
+    "prefill_1k": {
+      "rows": 64,
+      "top1_match": 0.890625,
+      "mean_kl": 0.13070140167623442,
+      "max_kl": 5.429523722363164,
+      "nan": false
+    },
+    "prefill_4k": {
+      "rows": 64,
+      "top1_match": 0.90625,
+      "mean_kl": 0.09594507752601143,
+      "max_kl": 1.010806563554113,
+      "nan": false
+    }
+  }
+}

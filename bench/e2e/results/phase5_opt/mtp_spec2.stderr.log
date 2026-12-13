@@ -1,0 +1,13 @@
+q4lite: STRATA_HALO_Q4 on (fast form) for device 0 (AMD Radeon 780M Graphics, gfx1103, 6 MPs, integrated)
+qwen4-engine: STRATA_HALO_Q4 on (fast form): one-stream decode graphs, no packed S8_K copies (file-form kernels), device argmax for greedy requests, Q8_1 expert activations
+qwen4-engine: note: VRAM reserve 1000 -> 1476 MiB for the MTP drafter (prefill chunk 1024, context 8192, 1 slot)
+q4lite paged KV arena ready: 0.08 GiB (128 x 64-tok pages = 8192 physical tokens, 1 slots x 8192 ctx, fmt=int8, 0 hipMemUnmap)
+MEM total_mib=24576 used_mib=14997 weights_mib=13898 kv_used_pages=0 kv_free_pages=128 gdn_mib=467 scratch_mib=544 vision_mib=0 untracked_allocs=0
+MEM total_mib=24576 used_mib=16026 weights_mib=13898 kv_used_pages=0 kv_free_pages=128 gdn_mib=467 scratch_mib=1163 vision_mib=0 untracked_allocs=0
+model Qwen4-35B-A3B-Compact tier compact format strata_v1.2 geometry q4_lite, 894 trunk tensors
+PLE table IQ4_NL: 160003086 rows
+q4lite: mixers state arena 548.8 MiB for 1 slot(s)
+experts: 10240 in VRAM (11.34 GiB), 0 in pinned host memory (0.00 GiB), ranked by STRP profile; card free before 20.69 GiB
+q4lite: trunk 2.24 GiB, experts 11.34 GiB, 40 layers, load 6.4 s, packed S8 copies 0.00 GiB, embed_tokens on disk (O_DIRECT + 4096-row LRU)
+MTP: weights 54.1 MiB (Q8), experts 254 MiB, scratch + KV 606 MiB, draft head Q4 (32K), load 1.0 s
+q4-lite: host drafts on (lookup min match 4, max window 8, numeric digit0 -1)

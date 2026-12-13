@@ -1,0 +1,23 @@
+q4lite: STRATA_HALO_Q4 on (fast form) for device 0 (AMD Radeon 780M Graphics, gfx1103, 6 MPs, integrated)
+qwen4-engine: STRATA_HALO_Q4 on (fast form): one-stream decode graphs, no packed S8_K copies (file-form kernels), device argmax for greedy requests, Q8_1 expert activations
+q4lite paged KV arena ready: 0.08 GiB (128 x 64-tok pages = 8192 physical tokens, 1 slots x 8192 ctx, fmt=int8, 0 hipMemUnmap)
+MEM total_mib=24576 used_mib=15959 weights_mib=13898 kv_used_pages=0 kv_free_pages=128 gdn_mib=467 scratch_mib=1506 vision_mib=0 untracked_allocs=0
+model Qwen4-35B-A3B-Compact tier compact format strata_v1.2 geometry q4_lite, 894 trunk tensors
+PLE table IQ4_NL: 160003086 rows
+q4lite: mixers state arena 548.8 MiB for 1 slot(s)
+experts: 10240 in VRAM (11.34 GiB), 0 in pinned host memory (0.00 GiB), ranked by STRP profile; card free before 19.75 GiB
+q4lite: trunk 2.24 GiB, experts 11.34 GiB, 40 layers, load 8.3 s, packed S8 copies 0.00 GiB, embed_tokens on disk (O_DIRECT + 4096-row LRU)
+job prefill_4k: 4096 tokens, 7.2 s (566 tok/s), engine 7.07 s (579 tok/s)
+profile (ms per forward call, 1024-token chunks):
+  attn                163.632 ms/call   11.5 %
+  embed                67.599 ms/call    4.7 %
+  gdn                 364.066 ms/call   25.5 %
+  hc_final              5.535 ms/call    0.4 %
+  hc_pre              269.889 ms/call   18.9 %
+  head_sync             7.470 ms/call    0.5 %
+  moe_routed          442.690 ms/call   31.0 %
+  ple                  15.376 ms/call    1.1 %
+  router_shared        91.467 ms/call    6.4 %
+  total 1427.724 ms/call over 5 calls
+1 jobs done
+[gpu-mon] wall=16.09s rc=0 (active=44/107) | SCLK active avg=2330 MHz (min=948, max=2534) | PWR active avg=36.12 W (max=36.56 W) | TEMP max=75.0 C

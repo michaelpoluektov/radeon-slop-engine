@@ -1,0 +1,9 @@
+q4lite: STRATA_HALO_Q4 on (fast form) for device 0 (AMD Radeon 780M Graphics, gfx1103, 6 MPs, integrated)
+qwen4-engine: STRATA_HALO_Q4 on (fast form): one-stream decode graphs, no packed S8_K copies (file-form kernels), device argmax for greedy requests, Q8_1 expert activations
+q4lite paged KV arena ready: 0.16 GiB (256 x 64-tok pages = 16384 physical tokens, 2 slots x 8192 ctx, fmt=int8, 0 hipMemUnmap)
+MEM total_mib=24576 used_mib=15125 weights_mib=13898 kv_used_pages=0 kv_free_pages=256 gdn_mib=513 scratch_mib=544 vision_mib=0 untracked_allocs=0
+model Qwen4-35B-A3B-Compact tier compact format strata_v1.2 geometry q4_lite, 894 trunk tensors
+PLE table IQ4_NL: 160003086 rows
+q4lite: mixers state arena 677.1 MiB for 2 slot(s)
+experts: 10240 in VRAM (11.34 GiB), 0 in pinned host memory (0.00 GiB), ranked by STRP profile; card free before 20.57 GiB
+q4lite: trunk 2.24 GiB, experts 11.34 GiB, 40 layers, load 7.0 s, packed S8 copies 0.00 GiB, embed_tokens on disk (O_DIRECT + 4096-row LRU)
