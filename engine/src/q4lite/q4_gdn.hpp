@@ -37,7 +37,7 @@ inline constexpr int kGdnVerifyWideMax = 64;   // Blackwell Wide-32/64 linear su
 size_t gdn_state_bytes(const GdnShape& s);       // FP32 recurrent S: hv * S * S * 4
 size_t gdn_state_bytes_bf16(const GdnShape& s);  // BF16 recurrent S: hv * S * S * 2 (C32/C64 fast mode)
 size_t gdn_hist_bytes(const GdnShape& s);        // conv history: conv_dim * (conv_k - 1) * 4
-bool gdn_bf16_enabled();                         // STRATA_HALO_Q4 (fast form only): 30 MiB/slot BF16 recurrent state for S >= 2
+bool gdn_bf16_enabled();                         // STRATA_HALO_Q4 (fast form only): 30 MiB/slot BF16 recurrent state for S >= 1
 
 struct GdnWeights {                          // device pointers, all fp32
     const float* conv = nullptr;             // [conv_dim][conv_k]   (HF conv1d.weight [conv_dim, 1, k])

@@ -40,10 +40,6 @@ void hc_prefill_norm_rot_inj_f16(const float* h, const float* norm_w, const int8
 void hc_prefill_up_mix_tc_f16(const void* trot_f16, const int8_t* q_up, const float* e_up, const uint8_t* w_up,
                               const float* h, const float* norm_w, const float* rstd, int hc, int D, int N, float* x_out, cudaStream_t s);
 
-// STRATA_RDNA23: N = 1..16 tokens over the FILE form of the three S8_K matrices (4 positions/block up-mix, multi-token weight reuse, 0 extra VRAM)
-void hc_read_fused_f_rdna23(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* hn, float* rot,
-                            float* t, float* raw, float* x, cudaStream_t s);
-
 // STRATA_HALO_Q4 (Strix Halo runs without the packed copies): the read of N = 1..64 tokens over the FILE form.  Per (row, token) the arithmetic of hc_read_fused over the packed copy
 // (k_s8_split2 / k_s8_split2_nt and k_hc_up_mix_m: the same lane sequence, butterfly and fixed combine orders), so the results are bit-identical to it; w_inj may be null.
 bool hc_fused_ok_halo(int hc, int D, int rank, int K, int N);
@@ -60,6 +56,22 @@ void hc_read_fused_fn_q8(const float* h, const float* norm_w, const uint8_t* w_d
 bool hc_read_prefill_halo(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* rot_scratch,
                           float* u_scratch, float* t, float* trot_scratch, float* raw, float* x, cudaStream_t s);
 
+// Fused hc_inject(h, y_prev, raw_prev) + HC read (eliminates a full h R+W pass & launch per sub-layer).
+// raw_prev may safely alias raw; if y_prev == nullptr || raw_prev == nullptr, skips inject and behaves identically to hc_read_*.
+#define Q4_HC_HAS_FUSED_INJECT_READ 1
+void hc_inject_read_fused_fn_q8(float* h, const float* y_prev, const float* raw_prev, const float* norm_w,
+                                const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj,
+                                int hc, int D, int rank, float eps, int N, float* hn, float* rot,
+                                float* t, float* raw, float* x, cudaStream_t s);
+void hc_inject_read_fused_fn_halo(float* h, const float* y_prev, const float* raw_prev, const float* norm_w,
+                                  const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj,
+                                  int hc, int D, int rank, float eps, int N, float* hn, float* rot,
+                                  float* t, float* raw, float* x, cudaStream_t s);
+bool hc_inject_read_prefill_halo(float* h, const float* y_prev, const float* raw_prev, const float* norm_w,
+                                 const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj,
+                                 int hc, int D, int rank, float eps, int N, float* rot_scratch,
+                                 float* u_scratch, float* t, float* trot_scratch, float* raw, float* x, cudaStream_t s);
+
 // STRATA_HALO_Q4 fast form: barrier-free WPR=1 (K <= 2048) Q8_1 + v_dot4 dense S8_K GEMVs and fused SwiGLU (N = 1..16).
 void halo_dense_q8_init(int max_n, int max_k);
 void halo_dense_q8_free();
@@ -68,5 +80,10 @@ strata::ling32::gpu::Q8Blk* halo_dense_q8_buf();
 void gemv_s8f_q8_pre_halo(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s);
 void gemv_s8f_q8_halo(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
 void gemv2_swiglu_s8_q8_halo(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, const strata::ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s);
+
+// Multi-codec (S4_K / S5_K / S6_K / S8_K) Q8_1 + v_dot4 dense GEMV for custom tighter-quantized checkpoints & S4_K MTP screen heads (N = 1..16).
+#define Q4_HC_HAS_SKF_Q8 1
+void gemv_skf_q8_pre_halo(const uint8_t* W, int code, int rows, int K, const strata::ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s);
+void gemv_skf_q8_halo(const uint8_t* W, int code, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
 
 }  // namespace strata::q4lite::gpu
