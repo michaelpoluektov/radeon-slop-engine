@@ -5,11 +5,52 @@ project(qwen4_780m VERSION 0.1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 set(Q4_HIP_ARCH "gfx1103" CACHE STRING "AMD HIP GPU architecture target")
 set(CMAKE_HIP_ARCHITECTURES ${Q4_HIP_ARCH})
 set(CMAKE_HIP_STANDARD 17)
 enable_language(HIP)
+
+# --- Build speed & compile-RAM controls: ccache/sccache, lld, Ninja HIP job pool ---
+option(Q4_USE_CCACHE "Use ccache or sccache compiler launcher when available" ON)
+if(Q4_USE_CCACHE)
+  find_program(Q4_COMPILER_CACHE NAMES ccache sccache)
+  if(Q4_COMPILER_CACHE)
+    get_filename_component(_q4_ccache_name "${Q4_COMPILER_CACHE}" NAME)
+    if(_q4_ccache_name STREQUAL "ccache")
+      get_filename_component(_q4_repo_root "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+      set(_q4_cxx_launcher "${CMAKE_COMMAND}" -E env "CCACHE_BASEDIR=${_q4_repo_root}" "${Q4_COMPILER_CACHE}")
+      # clang++ -x hip -E emits a binary offload bundle that defeats ccache's default preprocessor parser;
+      # CCACHE_DEPEND=1 reads the compiler's -MD depfile directly for direct-mode HIP cache hits.
+      set(_q4_hip_launcher "${CMAKE_COMMAND}" -E env "CCACHE_BASEDIR=${_q4_repo_root}" "CCACHE_DEPEND=1" "${Q4_COMPILER_CACHE}")
+    else()
+      set(_q4_cxx_launcher "${Q4_COMPILER_CACHE}")
+      set(_q4_hip_launcher "${Q4_COMPILER_CACHE}")
+    endif()
+    if(NOT CMAKE_CXX_COMPILER_LAUNCHER)
+      set(CMAKE_CXX_COMPILER_LAUNCHER ${_q4_cxx_launcher})
+    endif()
+    if(NOT CMAKE_HIP_COMPILER_LAUNCHER)
+      set(CMAKE_HIP_COMPILER_LAUNCHER ${_q4_hip_launcher})
+    endif()
+    message(STATUS "Compiler cache enabled: ${Q4_COMPILER_CACHE}")
+  endif()
+endif()
+
+option(Q4_USE_LLD "Use ld.lld linker when available" ON)
+if(Q4_USE_LLD)
+  find_program(Q4_LLD_PROGRAM NAMES ld.lld)
+  if(Q4_LLD_PROGRAM)
+    add_link_options(-fuse-ld=lld)
+    message(STATUS "Linker enabled: ld.lld (${Q4_LLD_PROGRAM})")
+  endif()
+endif()
+
+set(Q4_HIP_COMPILE_JOBS "4" CACHE STRING "Max concurrent HIP compile jobs in Ninja job pool (0 = unlimited)")
+if(Q4_HIP_COMPILE_JOBS GREATER 0)
+  set_property(GLOBAL APPEND PROPERTY JOB_POOLS "hip_compile=${Q4_HIP_COMPILE_JOBS}")
+endif()
 
 # Help CMake locate amd_comgr when ROCM_PATH doesn't symlink it directly
 if(NOT DEFINED amd_comgr_DIR)
@@ -122,6 +163,9 @@ set_source_files_properties(${Q4_GPU_SOURCES} PROPERTIES LANGUAGE HIP)
 set_source_files_properties(src/prefill/gdn_chunk.cu PROPERTIES COMPILE_OPTIONS "-include;${Q4_FORCE_FP16}")
 
 add_library(q4_gpu STATIC ${Q4_GPU_SOURCES})
+if(Q4_HIP_COMPILE_JOBS GREATER 0)
+  set_target_properties(q4_gpu PROPERTIES JOB_POOL_COMPILE hip_compile)
+endif()
 target_include_directories(q4_gpu PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite"
