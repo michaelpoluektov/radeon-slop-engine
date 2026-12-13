@@ -63,22 +63,35 @@ bool moe_experts_fused_ok(int top_k, int D, int I);
 void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int top_k, int D, int I, const float* act_in, float lim, bool post_silu, float* gu, float* ye, int* ctr,
                        const uint8_t* const* slab_ptrs, cudaStream_t s);
 
-// ---- grouped by expert (prefill, verify batches of any size).  Pairs are sorted by expert; each slab row block is read once per tile of up to 16 pairs.  Float activations.
+// ---- grouped by expert (prefill, verify batches of any size).  Pairs are sorted by expert; each slab row block is read once per tile of pairs.
 struct GroupWork {
     int *perm = nullptr, *tile_e = nullptr, *tile_j = nullptr, *exp_start = nullptr, *exp_cnt = nullptr, *ntiles = nullptr;
     int max_tiles = 0, n_exp = 0, max_pairs = 0;
     int tn = 0;   // pairs per tile of the last grouped_tc_route
-    // pre-split activations of the tensor-core kernels (grown on demand by grouped_tc_gu / grouped_tc_dn): fp16 hi / lo / mid terms and the inverse scale of every 64-group
+    // pre-split activations of the tensor-core kernels (pre-allocated by grouped_alloc via StaticPool::Scratch):
+    // int8 slices (xh, xl) or fp16 terms (xh, xl, xm) and group scales (xs)
     __half *xh = nullptr, *xl = nullptr, *xm = nullptr;
     float* xs = nullptr;
-    size_t x_cap = 0;   // elements per term
-    // STRATA_RDNA23: per-code compacted tile lists (allocated lazily when STRATA_RDNA23 is active)
-    int *code_tile_e = nullptr, *code_tile_j = nullptr, *code_ntiles = nullptr;
+    size_t x_cap = 0;     // elements per term
+    size_t x_bytes = 0;   // byte capacity allocated per xh/xl slice
+    // Per-code compacted tile lists for prefill WMMA (gu: 0..8, dn: 9..17) + work-stealing cursors
+    int *code_tile_e = nullptr, *code_tile_j = nullptr, *code_ntiles = nullptr, *code_cursor = nullptr;
     int code_stride = 0;
     bool use_code_lists = false;
     int h_code_ntiles[18] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    // LPT-sorted small-cnt bucketed tiles for gfx1103 Q8 grouped verify (tn = 8; buckets 5..8, 3..4, 2, 1)
+    int *q8_tile_e = nullptr, *q8_tile_off = nullptr, *q8_tile_cnt = nullptr, *q8_ntiles = nullptr;
+    // Pre-allocated Q8_1 scratch buffer (zero-untracked-alloc replacement for halo_q8_quant)
+    Q8Blk* q8_buf = nullptr;
+    size_t q8_cap = 0;    // capacity in Q8Blk count
+    // Backing slabs + StaticPool ownership flags
+    void* route_slab = nullptr;
+    bool route_from_pool = false;
+    void* act_slab = nullptr;
+    bool act_from_pool = false;
+    bool q8_from_pool = false;
 };
-bool grouped_alloc(GroupWork& w, int max_pairs, int n_exp);
+bool grouped_alloc(GroupWork& w, int max_pairs, int n_exp, size_t max_x_elems = 0);
 void grouped_free(GroupWork& w);
 void grouped_route(const GroupWork& w, const int* idx, int P, cudaStream_t s);   // idx[p] in [0, n_exp)
 void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu,
@@ -90,41 +103,23 @@ void grouped_gu_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* de
 void grouped_dn_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const Q8Blk* act, float* ye,
                    cudaStream_t s);
 
-// STRATA_RDNA23: RDNA2 (gfx1031) 0-ULP LDS-tiled TN=32 grouped experts & compacted per-code TC routing
-void rdna2_grouped_route(GroupWork& w, const int* idx, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, cudaStream_t s);
-void rdna2_grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu,
-                      cudaStream_t s, int host_ntiles = -1);
-void rdna2_grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye,
-                      cudaStream_t s, int host_ntiles = -1);
+// Compacted per-code routing for prefill WMMA (gu: 0..8, dn: 9..17; pre-allocated via grouped_alloc)
 void grouped_tc_route_rdna23(GroupWork& w, const int* idx, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, cudaStream_t s);
 
-// ---- grouped by expert on the tensor cores (prefill batches of >= 32 tokens or so; CUDA sm_70+, not HIP): weights decoded to exact fp16 integers, float activations split into fp16 terms
-// (mode 0: hi + lo = 22 bits, 1: three terms = the float, 4: hi only = fp16 activations), fp32 accumulation, eff scale per 64-group in fp32.  Same grouping, same output layout as grouped_gu / grouped_dn.
-// Codes 1, 3..8 (code 2 has no kernel: use the scalar grouped path when it occurs).  code_mask: bit c set = some expert of the layer has gate/up (down) code c.
-bool grouped_tc_available(int device);   // the device has tensor cores the kernels use and the build has the CUDA path
+// Pre-allocate dense INT8 WMMA prefill workspace(s) from StaticPool::Scratch before pool.seal().
+// Calling this in Q4Engine::init() guarantees zero untracked runtime allocations for custom models of any (D, hcD, val_dim, ple_dim).
+#define Q4_MOE_HAS_DENSE_RESERVE 1
+bool dense_reserve(size_t max_elems, size_t max_part_floats = 0, int max_streams = 1);
+
+// ---- grouped by expert on the tensor cores (prefill batches): weights decoded to exact int8 / fp16 integers, float activations split per 64-group.
+// All codes 1..8 are supported.  code_mask: bit c set = some expert of the layer has gate/up (down) code c.
+bool grouped_tc_available(int device);
 bool grouped_tc_code_ok(int code);
 void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s);   // like grouped_route, tile width by the batch (stores w.tn)
 bool grouped_tc_gu(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, int mode,
                    unsigned code_mask, cudaStream_t s);
 bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, int mode,
                    unsigned code_mask, cudaStream_t s);
-
-// Phase 2 PR 2.2: MonoMoE + Mirage Weight-Major SwapAB MoE (M = 1..8, routed + folded shared expert id=256)
-struct MonoMoeSharedDesc {
-    const uint8_t* gate_p = nullptr;
-    int gate_code = 8;
-    const uint8_t* up_p = nullptr;
-    int up_code = 8;
-    const uint8_t* down_p = nullptr;
-    int down_code = 8;
-};
-bool moe_monomoe_swapab(const uint8_t* sec4, const ExpertDesc* desc, int il, int n_exp,
-                        const uint8_t* const* slab_ptrs, const MonoMoeSharedDesc& sh,
-                        const int* ridx, const float* rw, const float* sg,
-                        const float* xr_f32, int M, int top_k, int D, int I,
-                        float* y_out, bool exact, int device, cudaStream_t s);
-void moe_monomoe_prefetch_last32(const uint8_t* sec4, const ExpertDesc* desc, int il, int n_exp,
-                                 const uint8_t* const* slab_ptrs, int I, int device, cudaStream_t s);
 
 // ---- test hooks
 namespace debug {
