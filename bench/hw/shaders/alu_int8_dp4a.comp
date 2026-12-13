@@ -1,0 +1,32 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer OutBuf { uvec4 out_buf[]; };
+layout(push_constant) uniform PC { uint iters; uint pad; };
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    int a0 = int(gid), a1 = 1, a2 = 2, a3 = 3;
+    int x = int(0x01020304u ^ (gid & 255u));
+    int y = int(0x05060708u);
+    // 4 dotPacked4x8EXT * 4 mac * 2 ops = 32 ops * 8 = 256 ops/loop
+    for (uint i = 0; i < iters; ++i) {
+        a0 = dotPacked4x8AccSatEXT(x, y, a0); a1 = dotPacked4x8AccSatEXT(x, y, a1);
+        a2 = dotPacked4x8AccSatEXT(x, y, a2); a3 = dotPacked4x8AccSatEXT(x, y, a3);
+        a0 = dotPacked4x8AccSatEXT(x, y, a0); a1 = dotPacked4x8AccSatEXT(x, y, a1);
+        a2 = dotPacked4x8AccSatEXT(x, y, a2); a3 = dotPacked4x8AccSatEXT(x, y, a3);
+        a0 = dotPacked4x8AccSatEXT(x, y, a0); a1 = dotPacked4x8AccSatEXT(x, y, a1);
+        a2 = dotPacked4x8AccSatEXT(x, y, a2); a3 = dotPacked4x8AccSatEXT(x, y, a3);
+        a0 = dotPacked4x8AccSatEXT(x, y, a0); a1 = dotPacked4x8AccSatEXT(x, y, a1);
+        a2 = dotPacked4x8AccSatEXT(x, y, a2); a3 = dotPacked4x8AccSatEXT(x, y, a3);
+        a0 = dotPacked4x8AccSatEXT(x, y, a0); a1 = dotPacked4x8AccSatEXT(x, y, a1);
+        a2 = dotPacked4x8AccSatEXT(x, y, a2); a3 = dotPacked4x8AccSatEXT(x, y, a3);
+        a0 = dotPacked4x8AccSatEXT(x, y, a0); a1 = dotPacked4x8AccSatEXT(x, y, a1);
+        a2 = dotPacked4x8AccSatEXT(x, y, a2); a3 = dotPacked4x8AccSatEXT(x, y, a3);
+        a0 = dotPacked4x8AccSatEXT(x, y, a0); a1 = dotPacked4x8AccSatEXT(x, y, a1);
+        a2 = dotPacked4x8AccSatEXT(x, y, a2); a3 = dotPacked4x8AccSatEXT(x, y, a3);
+        a0 = dotPacked4x8AccSatEXT(x, y, a0); a1 = dotPacked4x8AccSatEXT(x, y, a1);
+        a2 = dotPacked4x8AccSatEXT(x, y, a2); a3 = dotPacked4x8AccSatEXT(x, y, a3);
+        x ^= a0;
+    }
+    if (a0 == -123456789) out_buf[gid & 255u] = uvec4(uint(a0), uint(a1), uint(a2), uint(a3));
+}

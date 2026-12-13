@@ -1,0 +1,22 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer OutBuf { vec4 out_buf[]; };
+layout(push_constant) uniform PC { uint iters; uint pad; };
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    vec4 a0 = vec4(1.0001 + float(gid & 255u) * 1e-4);
+    vec4 a1 = vec4(1.0002), a2 = vec4(1.0003), a3 = vec4(1.0004);
+    vec4 m = vec4(0.999999), c = vec4(1e-6);
+    // 4 vec4 * 4 lanes * 2 FLOPs = 32 FLOPs/iter * 8 unroll = 256 FLOPs/loop
+    for (uint i = 0; i < iters; ++i) {
+        a0 = fma(a0, m, c); a1 = fma(a1, m, c); a2 = fma(a2, m, c); a3 = fma(a3, m, c);
+        a0 = fma(a0, m, c); a1 = fma(a1, m, c); a2 = fma(a2, m, c); a3 = fma(a3, m, c);
+        a0 = fma(a0, m, c); a1 = fma(a1, m, c); a2 = fma(a2, m, c); a3 = fma(a3, m, c);
+        a0 = fma(a0, m, c); a1 = fma(a1, m, c); a2 = fma(a2, m, c); a3 = fma(a3, m, c);
+        a0 = fma(a0, m, c); a1 = fma(a1, m, c); a2 = fma(a2, m, c); a3 = fma(a3, m, c);
+        a0 = fma(a0, m, c); a1 = fma(a1, m, c); a2 = fma(a2, m, c); a3 = fma(a3, m, c);
+        a0 = fma(a0, m, c); a1 = fma(a1, m, c); a2 = fma(a2, m, c); a3 = fma(a3, m, c);
+        a0 = fma(a0, m, c); a1 = fma(a1, m, c); a2 = fma(a2, m, c); a3 = fma(a3, m, c);
+    }
+    if (a0.x == -12345.0) out_buf[gid & 255u] = a0 + a1 + a2 + a3;
+}

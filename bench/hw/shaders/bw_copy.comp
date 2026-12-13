@@ -1,0 +1,13 @@
+#version 460
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer InBuf { uvec4 src[]; };
+layout(set = 0, binding = 1) writeonly buffer OutBuf { uvec4 dst[]; };
+layout(push_constant) uniform PC { uint n_vec4; uint stride; };
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gid; i < n_vec4; i += total) {
+        dst[i] = src[i];
+    }
+}

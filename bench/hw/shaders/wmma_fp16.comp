@@ -1,0 +1,38 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) buffer OutBuf { float out_buf[]; };
+layout(push_constant) uniform PC { uint iters; uint pad; };
+void main() {
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a = coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>(float16_t(0.5));
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b = coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>(float16_t(0.5));
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c0 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(1.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c2 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(2.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c3 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(3.0);
+    // Each 16x16x16 MMA = 2*16*16*16 = 8192 FLOPs. 4 independent accs * 4 = 16 MMAs = 131072 FLOPs/iter/subgroup
+    for (uint i = 0; i < iters; ++i) {
+        c0 = coopMatMulAdd(a, b, c0);
+        c1 = coopMatMulAdd(a, b, c1);
+        c2 = coopMatMulAdd(a, b, c2);
+        c3 = coopMatMulAdd(a, b, c3);
+        c0 = coopMatMulAdd(a, b, c0);
+        c1 = coopMatMulAdd(a, b, c1);
+        c2 = coopMatMulAdd(a, b, c2);
+        c3 = coopMatMulAdd(a, b, c3);
+        c0 = coopMatMulAdd(a, b, c0);
+        c1 = coopMatMulAdd(a, b, c1);
+        c2 = coopMatMulAdd(a, b, c2);
+        c3 = coopMatMulAdd(a, b, c3);
+        c0 = coopMatMulAdd(a, b, c0);
+        c1 = coopMatMulAdd(a, b, c1);
+        c2 = coopMatMulAdd(a, b, c2);
+        c3 = coopMatMulAdd(a, b, c3);
+    }
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s = (c0 + c1) + (c2 + c3);
+    if (gl_WorkGroupID.x == 0u) {
+        coopMatStore(s, out_buf, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}
