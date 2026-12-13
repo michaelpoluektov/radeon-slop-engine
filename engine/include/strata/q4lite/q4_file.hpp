@@ -43,6 +43,7 @@ public:
     uint64_t section_bytes(int id) const { return rd_.header().sections[id].byte_length; }
 
     // Raw bytes of a tensor of Section 1 (section = 1) or Section 2 (section = 2).
+    bool tensor_file_offset(const TensorInfo& t, int section, uint64_t& off_out, std::string& err) const;
     bool read_tensor(const TensorInfo& t, int section, std::vector<uint8_t>& out, std::string& err) const;
     bool read_tensor(const TensorInfo& t, int section, void* dst, std::string& err) const;
     // Section 1 / 2 tensor decoded to float32 (S_K 4/5/6/8, BF16, F16, F32).  Other formats are refused.

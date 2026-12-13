@@ -25,9 +25,16 @@ struct VisionOpts {
     std::string file;
     std::string backend = "auto";   // auto | gpu | cpu  (auto: the card, the CPU encoder for a picture the card cannot take)
     double idle_s = 0.0;            // > 0: free the card's copy of the weights after this many idle seconds (0: keep)
+    bool unload_after_encode = true;  // true: immediately free GPU+CPU vision weights after encode (0 bytes idle)
     int threads = 0;                // CPU encoder threads (0 = all)
     int device = 0;
     int64_t max_pixels = 0;         // > 0: a smaller budget than the reader's 1024 tokens (--vision-max-pixels)
+};
+
+struct VisionStatus {
+    bool loaded = false;
+    uint64_t device_bytes = 0;
+    uint64_t host_bytes = 0;
 };
 
 struct MmPrompt {
@@ -43,6 +50,7 @@ struct MmPrompt {
 
 class Q4Vision {
 public:
+    using VisionStatus = strata::q4lite::VisionStatus;
     // the header of the file: the reader's config and tensor table.  false + err: pictures are off (the model runs text)
     bool init(const VisionOpts& o, std::string& err) {
         o_ = o;
@@ -67,6 +75,11 @@ public:
 
     // ids: the prompt with one <|image_pad|> per picture (or already expanded runs); files: the pictures in prompt order.  cells: rows of the M-RoPE table (the context size)
     bool build(const std::vector<int>& ids_in, const std::vector<std::string>& files, int cells, int D, MmPrompt& mp, std::string& err) {
+        struct AutoUnload {
+            Q4Vision* self;
+            bool enabled;
+            ~AutoUnload() { if (enabled) self->unload_device(); }
+        } auto_unload{this, o_.unload_after_encode};
         const auto t0 = std::chrono::steady_clock::now();
         ling32::VisionCfg c = cfg_;
         if (o_.max_pixels > 0) c.max_pixels = std::min<int64_t>(c.max_pixels, o_.max_pixels);
@@ -131,6 +144,11 @@ public:
     }
     // one picture, no prompt: the rows the tower produces (tests / the cosine gate)
     bool encode_file(const std::string& file, std::vector<float>& out, int& gh, int& gw, std::string& err) {
+        struct AutoUnload {
+            Q4Vision* self;
+            bool enabled;
+            ~AutoUnload() { if (enabled) self->unload_device(); }
+        } auto_unload{this, o_.unload_after_encode};
         ling32::VisionCfg c = cfg_;
         if (o_.max_pixels > 0) c.max_pixels = std::min<int64_t>(c.max_pixels, o_.max_pixels);
         ling32::PreparedImage im;
@@ -139,6 +157,28 @@ public:
         gw = im.gw / c.merge;
         MmPrompt dummy;
         return encode_one(im, out, err, dummy);
+    }
+    void unload_device() {
+        const uint64_t dev_b = gpu_ ? gpu_->device_bytes() : 0;
+        const uint64_t host_b = cpu_ ? cpu_->bytes() : 0;
+        if (gpu_) gpu_->unload();
+        cpu_.reset();
+        if (dev_b > 0 || host_b > 0) {
+            const VisionStatus st = status();
+            std::fprintf(stderr,
+                         "[vision] unloaded encoder (freed device=%.1f MiB, host=%.1f MiB; upload=%.0f ms, encode=%.0f ms; status: loaded=%s, device_bytes=%llu, host_bytes=%llu)\n",
+                         dev_b / 1048576.0, host_b / 1048576.0, gpu_stats_.upload_ms, gpu_stats_.encode_ms,
+                         st.loaded ? "true" : "false",
+                         static_cast<unsigned long long>(st.device_bytes),
+                         static_cast<unsigned long long>(st.host_bytes));
+        }
+    }
+    VisionStatus status() const {
+        VisionStatus s;
+        s.device_bytes = gpu_ ? gpu_->device_bytes() : 0;
+        s.host_bytes = cpu_ ? cpu_->bytes() : 0;
+        s.loaded = (gpu_ && gpu_->loaded()) || (cpu_ != nullptr);
+        return s;
     }
     const ling32::VisionGpuStats& gpu_stats() const { return gpu_stats_; }
 
@@ -162,8 +202,11 @@ private:
     bool encode_one(const ling32::PreparedImage& im, std::vector<float>& out, std::string& err, MmPrompt& mp) {
         if (use_gpu_) {
             if (!gpu_) {
-                gpu_.reset(new ling32::VisionGpu(o_.file, o_.device, o_.idle_s));
-                gpu_->set_on_unload([] { std::fprintf(stderr, "[vision] picture encoder idle: weights freed from the card\n"); });
+                const double idle = o_.unload_after_encode ? 0.0 : o_.idle_s;
+                gpu_.reset(new ling32::VisionGpu(o_.file, o_.device, idle));
+                if (!o_.unload_after_encode) {
+                    gpu_->set_on_unload([] { std::fprintf(stderr, "[vision] picture encoder idle: weights freed from the card\n"); });
+                }
             }
             std::string gerr;
             if (gpu_->encode(im, out, gerr, nullptr, &gpu_stats_)) return true;

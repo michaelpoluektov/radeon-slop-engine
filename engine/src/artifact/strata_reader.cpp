@@ -2,6 +2,7 @@
 // Reads both header layouts (4 KiB and 16 KiB aligned): strata_layout.hpp.
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/artifact/strata_layout.hpp"
+#include "q4/storage_io.hpp"
 
 #include <zstd.h>
 
@@ -25,6 +26,8 @@ void StrataFileReader::close() {
         std::fclose(fp_);
         fp_ = nullptr;
     }
+    strata::q4lite::DirectIO::close_fd(direct_fd_);
+    direct_is_direct_ = false;
     file_size_ = 0;
     manifest_json_.clear();
     experts_.clear();
@@ -65,6 +68,10 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
     if (!strata_parse_header_frame(frame, STRATA_PAGE_SIZE, file_size_, hdr_, err)) {
         close();
         return false;
+    }
+    {
+        std::string derr;
+        (void)strata::q4lite::DirectIO::open_ro(path, direct_fd_, direct_is_direct_, derr);
     }
 
     // Decompress ZSTD Section 0 manifest
@@ -116,8 +123,9 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         }
     }
 
-    // Load Section 3 expert directory (and optional v1.1 vram_load_order priority table when section[3].flags & 1)
-    if (hdr_.sections[3].byte_length > 0) {
+    // Load Section 3 expert directory (and optional v1.1 vram_load_order priority table when section[3].flags & 1).
+    // Vision shards store weight tensors in Section 3 rather than an expert directory.
+    if (!is_vision_shard() && hdr_.sections[3].byte_length > 0) {
         std::vector<uint8_t> s3;
         if (!read_section(3, s3, err)) {
             close();
@@ -153,9 +161,14 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
 }
 
 bool StrataFileReader::read_at(uint64_t abs_offset, void* dst, size_t bytes, std::string& err) const {
+    if (bytes == 0) return true;
     if (!fp_) {
         err = "File not open";
         return false;
+    }
+    if (direct_fd_ >= 0 && bytes >= (1ull << 20)) {
+        return strata::q4lite::DirectIO::read_parallel(direct_fd_, direct_is_direct_, abs_offset, dst, bytes,
+                                                       strata::q4lite::kDefaultIoThreads, err);
     }
     if (!seek_abs(fp_, abs_offset)) {
         err = "Seek failed at offset " + std::to_string(abs_offset);

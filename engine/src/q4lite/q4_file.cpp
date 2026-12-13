@@ -42,16 +42,23 @@ bool Q4File::open(const std::string& path, std::string& err, bool keep_text) {
     return true;
 }
 
+bool Q4File::tensor_file_offset(const TensorInfo& t, int section, uint64_t& off_out, std::string& err) const {
+    if (section != 1 && section != 2) { err = "tensor section must be 1 or 2"; return false; }
+    const auto& s = rd_.header().sections[section];
+    if (t.off > s.byte_length || t.bytes > s.byte_length - t.off) { err = "tensor " + t.name + " runs past its section"; return false; }
+    off_out = s.file_offset + t.off;
+    return true;
+}
+
 bool Q4File::read_tensor(const TensorInfo& t, int section, std::vector<uint8_t>& out, std::string& err) const {
     out.resize(static_cast<size_t>(t.bytes));
     return read_tensor(t, section, out.data(), err);
 }
 
 bool Q4File::read_tensor(const TensorInfo& t, int section, void* dst, std::string& err) const {
-    if (section != 1 && section != 2) { err = "tensor section must be 1 or 2"; return false; }
-    const auto& s = rd_.header().sections[section];
-    if (t.off + t.bytes > s.byte_length) { err = "tensor " + t.name + " runs past its section"; return false; }
-    return rd_.read_at(s.file_offset + t.off, dst, static_cast<size_t>(t.bytes), err);
+    uint64_t off = 0;
+    if (!tensor_file_offset(t, section, off, err)) return false;
+    return rd_.read_at(off, dst, static_cast<size_t>(t.bytes), err);
 }
 
 bool Q4File::read_float(const TensorInfo& t, int section, std::vector<float>& out, std::string& err) const {

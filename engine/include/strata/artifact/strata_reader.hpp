@@ -89,6 +89,7 @@ public:
     // header carries another profile value still says what it is in its manifest).
     bool is_vision_shard() const;
     uint64_t file_size() const noexcept { return file_size_; }
+    bool has_direct_io() const noexcept { return direct_fd_ >= 0 && direct_is_direct_; }
 
     bool read_section(uint32_t section_id, std::vector<uint8_t>& out, std::string& err) const;
     bool read_at(uint64_t abs_offset, void* dst, size_t bytes, std::string& err) const;
@@ -98,6 +99,8 @@ public:
 
 private:
     std::FILE* fp_ = nullptr;
+    int direct_fd_ = -1;
+    bool direct_is_direct_ = false;
     uint64_t file_size_ = 0;
     StrataHeader hdr_{};
     std::string manifest_json_;

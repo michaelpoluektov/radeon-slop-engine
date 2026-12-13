@@ -2,12 +2,18 @@
 // GELU, the position-grid interpolation.  Written for this encoder from the model's definition (nothing taken from other engines).
 #include "ling32_vision_gpu.hpp"
 
+#include "strata/artifact/strata_reader.hpp"
+#include "strata/ling32/ling32_json.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
+#include <memory>
 
 namespace strata::ling32 {
 
@@ -300,6 +306,162 @@ void VisionGpu::idle_loop() {
 
 bool VisionGpu::load_locked(std::string& err) {
     if (d_) return true;
+
+    // Fast path for Qwen4 Vision shards: validate header + manifest (<1 ms), read Section 3 in one
+    // contiguous 4T O_DIRECT transfer (~260 ms for 852 MiB), widen small BF16 biases/norms (~600 KiB),
+    // and upload in two bulk H2D transfers.
+    {
+        VisionWeights probe;
+        if (!probe.load(file_, err, /*header_only=*/true)) return false;
+        if (probe.c.qwen) {
+            artifact::StrataFileReader rd;
+            if (rd.open(file_, err)) {
+                const auto& sec = rd.header().sections[3];
+                struct Span { uint64_t off = 0, bytes = 0; };
+                std::map<std::string, Span> spans;
+                bool manifest_ok = sec.byte_length > 0;
+                if (manifest_ok) {
+                    try {
+                        const json::JVal m = json::json_parse(rd.manifest_json());
+                        const json::JVal& ts = m.at("tensors");
+                        for (size_t i = 0; i < ts.size(); ++i) {
+                            const json::JVal& t = ts[i];
+                            Span sp;
+                            sp.off = static_cast<uint64_t>(t.at("offset").i());
+                            sp.bytes = static_cast<uint64_t>((t.get("bytes") ? t.at("bytes") : t.at("nbytes")).i());
+                            spans[t.at("name").str()] = sp;
+                        }
+                    } catch (...) {
+                        manifest_ok = false;
+                    }
+                }
+                auto get_w = [&](const std::string& name, uint64_t& off_out) -> bool {
+                    auto it = spans.find(name);
+                    if (it == spans.end() || (it->second.off & 7ull) != 0 ||
+                        it->second.off > sec.byte_length || it->second.bytes > sec.byte_length - it->second.off)
+                        return false;
+                    off_out = it->second.off;
+                    return true;
+                };
+                auto get_b = [&](const std::string& name, Span& sp_out) -> bool {
+                    auto it = spans.find(name);
+                    if (it == spans.end() || (it->second.bytes & 1ull) != 0 ||
+                        it->second.off > sec.byte_length || it->second.bytes > sec.byte_length - it->second.off)
+                        return false;
+                    sp_out = it->second;
+                    return true;
+                };
+                uint64_t o_patch_w = 0, o_pos = 0, o_lp0_w = 0, o_lp2_w = 0;
+                Span s_patch_b, s_mw, s_mb, s_lp0_b, s_lp2_b;
+                struct BlkMeta {
+                    uint64_t qkv_w = 0, proj_w = 0, fc1_w = 0, fc2_w = 0;
+                    Span n1w, n1b, n2w, n2b, qkv_b, proj_b, fc1_b, fc2_b;
+                };
+                std::vector<BlkMeta> bmeta(static_cast<size_t>(probe.c.depth));
+                bool layout_ok = manifest_ok &&
+                                 get_w("model.visual.patch_embed.proj.weight", o_patch_w) &&
+                                 get_b("model.visual.patch_embed.proj.bias", s_patch_b) &&
+                                 get_w("model.visual.pos_embed.weight", o_pos) &&
+                                 get_b("model.visual.merger.norm.weight", s_mw) &&
+                                 get_b("model.visual.merger.norm.bias", s_mb) &&
+                                 get_w("model.visual.merger.linear_fc1.weight", o_lp0_w) &&
+                                 get_b("model.visual.merger.linear_fc1.bias", s_lp0_b) &&
+                                 get_w("model.visual.merger.linear_fc2.weight", o_lp2_w) &&
+                                 get_b("model.visual.merger.linear_fc2.bias", s_lp2_b);
+                for (int i = 0; layout_ok && i < probe.c.depth; ++i) {
+                    const std::string p = "model.visual.blocks." + std::to_string(i) + ".";
+                    BlkMeta& bm = bmeta[static_cast<size_t>(i)];
+                    layout_ok = get_b(p + "norm1.weight", bm.n1w) && get_b(p + "norm1.bias", bm.n1b) &&
+                                get_b(p + "norm2.weight", bm.n2w) && get_b(p + "norm2.bias", bm.n2b) &&
+                                get_w(p + "attn.qkv.weight", bm.qkv_w) && get_b(p + "attn.qkv.bias", bm.qkv_b) &&
+                                get_w(p + "attn.proj.weight", bm.proj_w) && get_b(p + "attn.proj.bias", bm.proj_b) &&
+                                get_w(p + "mlp.linear_fc1.weight", bm.fc1_w) && get_b(p + "mlp.linear_fc1.bias", bm.fc1_b) &&
+                                get_w(p + "mlp.linear_fc2.weight", bm.fc2_w) && get_b(p + "mlp.linear_fc2.bias", bm.fc2_b);
+                }
+                if (layout_ok) {
+                    void* raw_sec = nullptr;
+                    const size_t sec_sz = static_cast<size_t>(sec.byte_length);
+                    const size_t alloc_sz = (sec_sz + 4095ull) & ~size_t(4095);
+                    if (posix_memalign(&raw_sec, 4096, alloc_sz) != 0 || !raw_sec) {
+                        err = "vision gpu: failed to allocate aligned host buffer";
+                        return false;
+                    }
+                    std::unique_ptr<uint8_t, decltype(&std::free)> sec_buf(static_cast<uint8_t*>(raw_sec), &std::free);
+                    if (!rd.read_at(sec.file_offset, sec_buf.get(), sec_sz, err)) return false;
+
+                    std::vector<float> f32_host;
+                    f32_host.reserve(262144);
+                    auto widen = [&](const Span& sp) -> size_t {
+                        const size_t at = f32_host.size();
+                        const size_t n = static_cast<size_t>(sp.bytes / 2);
+                        const size_t pad = (n + 63) & ~size_t(63);
+                        f32_host.resize(at + pad, 0.0f);
+                        const uint8_t* src = sec_buf.get() + sp.off;
+                        for (size_t i = 0; i < n; ++i) {
+                            uint16_t b = 0;
+                            std::memcpy(&b, src + 2 * i, 2);
+                            const uint32_t u = static_cast<uint32_t>(b) << 16;
+                            std::memcpy(&f32_host[at + i], &u, 4);
+                        }
+                        return at;
+                    };
+                    const size_t f_patch_b = widen(s_patch_b), f_mw = widen(s_mw), f_mb = widen(s_mb),
+                                 f_lp0_b = widen(s_lp0_b), f_lp2_b = widen(s_lp2_b);
+                    struct BlkF32 { size_t n1w, n1b, n2w, n2b, qkv_b, proj_b, fc1_b, fc2_b; };
+                    std::vector<BlkF32> bf(static_cast<size_t>(probe.c.depth));
+                    for (int i = 0; i < probe.c.depth; ++i) {
+                        const BlkMeta& bm = bmeta[static_cast<size_t>(i)];
+                        bf[static_cast<size_t>(i)] = {widen(bm.n1w), widen(bm.n1b), widen(bm.n2w), widen(bm.n2b),
+                                                      widen(bm.qkv_b), widen(bm.proj_b), widen(bm.fc1_b), widen(bm.fc2_b)};
+                    }
+
+                    cfg_ = probe.c;
+                    if (!cuok(cudaSetDevice(device_), "cudaSetDevice", err)) return false;
+                    const uint64_t sec_aligned = (sec.byte_length + 255ull) & ~255ull;
+                    const uint64_t f32_bytes = static_cast<uint64_t>(f32_host.size()) * sizeof(float);
+                    const uint64_t total = sec_aligned + f32_bytes;
+                    uint8_t* arena = nullptr;
+                    if (!cuok(cudaMalloc(reinterpret_cast<void**>(&arena), total), "cudaMalloc (vision weights)", err)) return false;
+                    if (!cuok(cudaMemcpy(arena, sec_buf.get(), sec_sz, cudaMemcpyHostToDevice), "cudaMemcpy (vision section)", err)) {
+                        cudaFree(arena);
+                        return false;
+                    }
+                    sec_buf.reset();  // Release 852 MiB host staging immediately after bulk H2D copy
+                    if (f32_bytes > 0 &&
+                        !cuok(cudaMemcpy(arena + sec_aligned, f32_host.data(), static_cast<size_t>(f32_bytes), cudaMemcpyHostToDevice),
+                              "cudaMemcpy (vision biases)", err)) {
+                        cudaFree(arena);
+                        return false;
+                    }
+                    Dev* d = new Dev;
+                    d->arena = arena;
+                    d->bytes = total;
+                    auto W16 = [&](uint64_t off) { return reinterpret_cast<uint16_t*>(arena + off); };
+                    auto F32 = [&](size_t idx) { return reinterpret_cast<float*>(arena + sec_aligned) + idx; };
+                    d->patch_w = W16(o_patch_w);
+                    d->patch_b = F32(f_patch_b);
+                    d->pos = W16(o_pos);
+                    d->merger_w = F32(f_mw);
+                    d->merger_b = F32(f_mb);
+                    d->lp0_w = W16(o_lp0_w);
+                    d->lp0_b = F32(f_lp0_b);
+                    d->lp2_w = W16(o_lp2_w);
+                    d->lp2_b = F32(f_lp2_b);
+                    d->blk.reserve(static_cast<size_t>(probe.c.depth));
+                    for (int i = 0; i < probe.c.depth; ++i) {
+                        const BlkMeta& bm = bmeta[static_cast<size_t>(i)];
+                        const BlkF32& f = bf[static_cast<size_t>(i)];
+                        d->blk.push_back({F32(f.n1w), F32(f.n1b), F32(f.n2w), F32(f.n2b),
+                                          F32(f.qkv_b), F32(f.proj_b), F32(f.fc1_b), F32(f.fc2_b),
+                                          W16(bm.qkv_w), W16(bm.proj_w), W16(bm.fc1_w), W16(bm.fc2_w)});
+                    }
+                    d_ = d;
+                    return true;
+                }
+            }
+        }
+    }
+
     VisionWeights W;   // host copy, released at the end of this function
     if (!W.load(file_, err)) return false;
     cfg_ = W.c;
