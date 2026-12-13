@@ -116,24 +116,32 @@ constexpr size_t tc8_smem_bytes(int ns, int tn) {
 #endif   // !STRATA_USE_HIP: Tc8Stage
 template <int NS>
 __global__ void __launch_bounds__(256) k_split_act_i8(const float* __restrict__ x, size_t n_groups, int8_t* __restrict__ q1, int8_t* __restrict__ q2, float* __restrict__ sc_out) {
-    const size_t gi = static_cast<size_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    // 16 lanes x float4 = one 64-group (16 groups per 256-thread block, coalesced 16B loads and 4B stores)
+    const size_t gi = static_cast<size_t>(blockIdx.x) * (blockDim.x >> 4) + (threadIdx.x >> 4);
     if (gi >= n_groups) return;
-    const int lane = threadIdx.x & 31;
-    const float2 v = *reinterpret_cast<const float2*>(x + gi * 64 + lane * 2);
-    float am = fmaxf(fabsf(v.x), fabsf(v.y));
+    const int sub = threadIdx.x & 15;
+    const float4 v = reinterpret_cast<const float4*>(x + gi * 64)[sub];
+    float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 #pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(kFull, am, off));
+    for (int off = 8; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(kFull, am, off));
     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-    const float u0 = v.x * inv, u1 = v.y * inv;
-    const float r0 = rintf(u0), r1 = rintf(u1);
-    const uint32_t h = (static_cast<uint32_t>(static_cast<int>(r0)) & 0xFFu) | ((static_cast<uint32_t>(static_cast<int>(r1)) & 0xFFu) << 8);
-    *reinterpret_cast<uint16_t*>(q1 + gi * 64 + lane * 2) = static_cast<uint16_t>(h);
+    const float u0 = v.x * inv, u1 = v.y * inv, u2 = v.z * inv, u3 = v.w * inv;
+    const float r0 = rintf(u0), r1 = rintf(u1), r2 = rintf(u2), r3 = rintf(u3);
+    const uint32_t h = (static_cast<uint32_t>(static_cast<int>(r0)) & 0xFFu) |
+                       ((static_cast<uint32_t>(static_cast<int>(r1)) & 0xFFu) << 8) |
+                       ((static_cast<uint32_t>(static_cast<int>(r2)) & 0xFFu) << 16) |
+                       ((static_cast<uint32_t>(static_cast<int>(r3)) & 0xFFu) << 24);
+    reinterpret_cast<uint32_t*>(q1 + gi * 64)[sub] = h;
     if constexpr (NS >= 2) {
         const float d0 = rintf((u0 - r0) * 254.0f), d1 = rintf((u1 - r1) * 254.0f);
-        const uint32_t l = (static_cast<uint32_t>(static_cast<int>(d0)) & 0xFFu) | ((static_cast<uint32_t>(static_cast<int>(d1)) & 0xFFu) << 8);
-        *reinterpret_cast<uint16_t*>(q2 + gi * 64 + lane * 2) = static_cast<uint16_t>(l);
+        const float d2 = rintf((u2 - r2) * 254.0f), d3 = rintf((u3 - r3) * 254.0f);
+        const uint32_t l = (static_cast<uint32_t>(static_cast<int>(d0)) & 0xFFu) |
+                           ((static_cast<uint32_t>(static_cast<int>(d1)) & 0xFFu) << 8) |
+                           ((static_cast<uint32_t>(static_cast<int>(d2)) & 0xFFu) << 16) |
+                           ((static_cast<uint32_t>(static_cast<int>(d3)) & 0xFFu) << 24);
+        reinterpret_cast<uint32_t*>(q2 + gi * 64)[sub] = l;
     }
-    if (lane == 0) sc_out[gi] = NS >= 2 ? am / (127.0f * 254.0f) : am / 127.0f;
+    if (sub == 0) sc_out[gi] = NS >= 2 ? am / (127.0f * 254.0f) : am / 127.0f;
 }
 
 // grid (row blocks of 64, tiles), block 128 = 4 warps x 16 weight rows; same contract as tc_body (pairs null: dense tokens tok0 ..; K range = superblocks [sb0, sb1); out[row * out_stride + r])

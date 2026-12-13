@@ -28,6 +28,10 @@ void select_row(const float* R, const int* keep, int n, int HD, float* out, cuda
 void tail_prep(const int* win, const int* am, const int* keep, const float* R, int N, int T, int HD, const int* p0, int* ids_out, float* R_out, int* aux, cudaStream_t s);
 // *dst = *a + *b + add
 void scalar_sum(int* dst, const int* a, const int* b, int add, cudaStream_t s);
+// *dst = max(0, *a - *b)
+void scalar_sub(int* dst, const int* a, const int* b, cudaStream_t s);
+// *dst = val
+void scalar_set(int* dst, int val, cudaStream_t s);
 // report[0] = *keep, report[1 + i] = am[i] (i < 16), report[17 + j] = dr[j] (j < 8), report[25 + j] = float bits of conf[j]   (40 ints; am must hold 16 readable ints, dr 8)
 void pack_report(const int* keep, const int* am, const int* dr, const float* conf, int* report, cudaStream_t s);
 // *out = the largest softmax probability of the logits row lg[n] (the draft head's confidence in its argmax)

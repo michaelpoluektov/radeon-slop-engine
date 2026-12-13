@@ -36,6 +36,46 @@ bool cu_ok(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 
+bool mtp_gfx11_opt(int device) {
+#if defined(STRATA_USE_HIP)
+    static const int env = []() {
+        const char* e = std::getenv("STRATA_Q4_MTP_GFX11");
+        if (e && e[0] == '0') return 0;
+        if (e && e[0] == '1') return 1;
+        return -1;
+    }();
+    if (env >= 0) return env != 0;
+    cudaDeviceProp dp{};
+    if (cudaGetDeviceProperties(&dp, device < 0 ? 0 : device) == cudaSuccess &&
+        std::strncmp(dp.gcnArchName, "gfx11", 5) == 0) {
+        return true;
+    }
+#else
+    (void) device;
+#endif
+    return false;
+}
+
+int mtp_env_int(const char* name, int def) {
+    const char* e = std::getenv(name);
+    return (e && e[0]) ? std::atoi(e) : def;
+}
+
+bool mtp_env_bool(const char* name, bool def) {
+    const char* e = std::getenv(name);
+    if (!e || !e[0]) return def;
+    return e[0] != '0' && e[0] != 'f' && e[0] != 'F' && e[0] != 'n' && e[0] != 'N';
+}
+
+int mtp_prompt_tail_limit() {
+    static const int lim = []() {
+        const char* e = std::getenv("STRATA_Q4_MTP_PROMPT_TAIL");
+        if (e && e[0]) return std::max(0, std::atoi(e));
+        return 64;
+    }();
+    return lim;
+}
+
 // ---- small kernels
 // out[r][i] = x[r][i] * rsqrt(mean_i x[r][i]^2 + eps) * w[i]   (w = 1 + raw weight; one block per row, any dim)
 __global__ void rms_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, int dim, float eps, float* __restrict__ out) {
@@ -171,8 +211,8 @@ __global__ void __launch_bounds__(128) k_s8f_to_q4g64(const uint8_t* __restrict_
     uint32_t w0, w1;
     if (a & 2) {
         const uint32_t t0 = wp[0], t1 = wp[1], t2 = wp[2];
-        w0 = __funnelshift_r(t0, t1, 16);
-        w1 = __funnelshift_r(t1, t2, 16);
+        w0 = (t0 >> 16) | (t1 << 16);
+        w1 = (t1 >> 16) | (t2 << 16);
     } else {
         w0 = wp[0];
         w1 = wp[1];
@@ -522,9 +562,9 @@ void launch_mtp_q8_q8(const int8_t* q8, const float* sc, int rows, int K, const 
     else k_mtp_q8_gemv_q8<1, NT><<<dim3((rows + 3) / 4, gy), 128, 0, s>>>(q8, sc, rows, K, xq, N, out);
 }
 
-void gemv_mtp(const MtpMat& m, int rows, int K, const float* x, int N, float* out, cudaStream_t s, gpu::Q8Blk* q8tmp = nullptr) {
+void gemv_mtp(const MtpMat& m, int rows, int K, const float* x, int N, float* out, cudaStream_t s, gpu::Q8Blk* q8tmp = nullptr, bool reuse_q8 = false) {
     if (q8tmp && N >= 1 && N <= 16 && (K & 255) == 0 && (m.bits == 4 || m.bits == 8)) {
-        gpu::quant_q8(x, q8tmp, N, K, false, s);
+        if (!reuse_q8) gpu::quant_q8(x, q8tmp, N, K, false, s);
         if (m.bits == 4 && m.q4 && m.sc) {
             if (N == 1) launch_mtp_q4_q8<1>(m.q4, m.sc, rows, K, q8tmp, N, out, s);
             else if (N <= 4) launch_mtp_q4_q8<4>(m.q4, m.sc, rows, K, q8tmp, N, out, s);
@@ -636,6 +676,7 @@ struct Q4Mtp::Impl {
     Q4Cfg c;
     int device = 0;
     int halo = 0;
+    bool fast_mtp = false;      // Strix Halo or gfx11 quantized MTP trunk + Q4 draft head + 1-graph round
     int mtp_bits = 32;          // 32 = stock fp32, 4 = Q4_G64 (~28.5 MiB MALL), 8 = Q8_G64 (~54 MiB)
     // weights (fp32 + optional STRATA_HALO_Q4 quantized MALL arena)
     float* warena = nullptr;
@@ -695,6 +736,8 @@ struct Q4Mtp::Impl {
     bool use_screen = false;
     float* Rsel = nullptr;          // [hc*D] the drafter's residual streams of the selected row (input of the next draft step)
     int *d_dr = nullptr, *d_dr2 = nullptr, *d_pn = nullptr, *d_pos = nullptr, *d_report = nullptr;
+    int pos_off = 0;                // logical -> MTP KV offset for bounded prompt-tail catch-up
+    int *d_pos_off = nullptr, *d_mtp_p0 = nullptr;   // device scalars in arena ip[96], ip[104] (graph-safe across prompts)
     float* d_conf = nullptr;        // [8] the draft head's top-1 probability of each draft of the round (--mtp-conf)
     float* conf_dst = nullptr;       // where the next head pass writes its confidence (nullptr: not computed)
     bool need_conf = false;          // true only when --mtp-conf > 0; false allows lossless bit-plane draft head (the Strix Halo always computes it: its min_p gate reads it)
@@ -721,11 +764,11 @@ struct Q4Mtp::Impl {
 
     void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout) {
         gpu::hc_norm(R, w.norm, n, c.hc, c.D, c.eps, hn, s);
-        gemv_mtp(w.down, c.hc_rank, c.hcD(), hn, n, t, s, q8tmp);
+        gemv_mtp(w.down, c.hc_rank, c.hcD(), hn, n, t, s, q8tmp, false);
+        if (inject) gemv_mtp(w.inject, c.hc, c.hcD(), hn, n, raw, s, q8tmp, true);
         gpu::hc_down_act(t, n, c.hc_rank, c.hc, s);
-        gemv_mtp(w.up, c.hcD(), c.hc_rank, t, n, u, s, q8tmp);
+        gemv_mtp(w.up, c.hcD(), c.hc_rank, t, n, u, s, q8tmp, false);
         gpu::hc_mix(u, hn, n, c.hc, c.D, xout, s);
-        if (inject) gemv_mtp(w.inject, c.hc, c.hcD(), hn, n, raw, s, q8tmp);
     }
     void moe_routed(int n) {
         const int P = n * c.top_k;
@@ -769,10 +812,14 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     I.c = f.cfg();
     I.device = device;
     I.halo = halo_q4_mode(device);
+    I.fast_mtp = (I.halo != 0) || mtp_gfx11_opt(device);
     I.mtp_bits = 32;
     if (I.halo) {
         const int req = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_BITS", 8);
         I.mtp_bits = (req == 4) ? 4 : (req == 32 ? 32 : 8);
+    } else if (I.fast_mtp) {
+        const int req = mtp_env_int("STRATA_Q4_MTP_BITS", 8);
+        I.mtp_bits = (req == 4) ? 4 : (req == 16 ? 16 : (req == 32 ? 32 : 8));
     } else {
         const bool force_f32 = strata::core::q4_arch_env_on("STRATA_Q4_MTP_F32");
         if (!force_f32 && strata::core::q4_arch_flag("STRATA_Q4_MTP_BF16")) I.mtp_bits = 16;
@@ -1006,17 +1053,26 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     {
         int* ip = static_cast<int*>(take(128 * 4));
         I.d_dr = ip; I.d_pn = ip + 8; I.d_pos = ip + 16; I.d_report = ip + 24; I.d_aux = ip + 64; I.d_conf = reinterpret_cast<float*>(ip + 72); I.d_dr2 = ip + 88;
+        I.d_pos_off = ip + 96; I.d_mtp_p0 = ip + 104;
     }
-    if (I.halo == 2 && halo_q4_env_sub("STRATA_HALO_Q4_ACTQ8", true)) {
+    const bool want_actq8 = (I.halo == 2 && halo_q4_env_sub("STRATA_HALO_Q4_ACTQ8", true)) ||
+                            (!I.halo && I.fast_mtp && mtp_env_bool("STRATA_Q4_MTP_ACTQ8", true));
+    if (want_actq8) {
         const int qm = std::min<int>(I.M, 16);
         if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.q8x), static_cast<size_t>(qm) * (D / 64) * sizeof(gpu::Q8Blk)), "MTP q8x", err) ||
             !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.q8a), static_cast<size_t>(qm) * c.top_k * (c.I_moe / 64) * sizeof(gpu::Q8Blk)), "MTP q8a", err))
             return false;
         I.q8_max = qm;
     }
-    if (I.halo && halo_q4_env_sub("STRATA_HALO_Q4_MTP_Q8", true)) {
+    const bool want_q8tmp = (I.halo && halo_q4_env_sub("STRATA_HALO_Q4_MTP_Q8", true)) ||
+                            (!I.halo && I.fast_mtp && mtp_env_bool("STRATA_Q4_MTP_Q8", true));
+    if (want_q8tmp) {
         const size_t max_k = static_cast<size_t>(std::max<int>(c.hcD(), 8192));
         if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.q8tmp), static_cast<size_t>(16) * (max_k / 64) * sizeof(gpu::Q8Blk)), "MTP q8tmp", err)) return false;
+    }
+    if (!I.halo && I.fast_mtp) {
+        const int def_tail = std::max(0, std::min(8, mtp_env_int("STRATA_Q4_MTP_TAIL", 4)));
+        if (def_tail > 0 && !set_tail(def_tail, err)) return false;
     }
     if (!I.h_report && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 40 * sizeof(int)), "MTP pinned report", err)) return false;
     if (!target.embed.p) {
@@ -1077,21 +1133,33 @@ void Q4Mtp::destroy() {
     I.last_n = 0;
 }
 
+void Q4Mtp::set_pos_offset(int off) {
+    Impl& I = *p_;
+    I.pos_off = off > 0 ? off : 0;
+    if (I.d_pos_off && I.s) gpu::scalar_set(I.d_pos_off, I.pos_off, I.s);
+}
+int Q4Mtp::pos_offset() const { return p_->pos_off; }
+int Q4Mtp::stream_width() const { return p_->c.hcD(); }
+
 void Q4Mtp::reset() {
     Impl& I = *p_;
     if (!I.arena) return;
     attn_state_reset(I.as, I.ast, I.s);
+    set_pos_offset(0);
     cudaStreamSynchronize(I.s);
     I.last_n = 0;
 }
 
 uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->qarena_bytes + p_->expert_bytes + p_->arena_bytes; }
 std::string Q4Mtp::report() const {
-    char b[256];
+    char b[320];
     const double w_mib = (p_->warena_bytes + p_->qarena_bytes) / 1048576.0;
     const char* fmt = p_->qarena_bytes == 0 ? (p_->mtp_bits == 16 ? "bf16" : "fp32") : (p_->mtp_bits == 4 ? "Q4-MALL" : "Q8");
+    char hbuf[64] = "";
+    if (p_->use_screen) std::snprintf(hbuf, sizeof hbuf, ", screen head S4_K (%dK)", p_->screen_rows / 1024);
+    else if (p_->head_q4.q4 && p_->head_q4.rows > 0) std::snprintf(hbuf, sizeof hbuf, ", draft head Q4 (%dK)", p_->head_q4.rows / 1024);
     std::snprintf(b, sizeof b, "MTP: weights %.1f MiB (%s), experts %.0f MiB, scratch + KV %.0f MiB%s, load %.1f s", w_mib, fmt, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
-                  p_->use_screen ? ", screen head S4_K (64K)" : "", p_->load_seconds);
+                  hbuf, p_->load_seconds);
     return b;
 }
 
@@ -1144,10 +1212,10 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     sec("fc_hid");
     hc_read(ahc, Rm, n, true, x);
     sec("hc_attn");
-    gemv_mtp(wq, 2 * c.q_dim(), D, x, n, pq, s, q8tmp);
-    gemv_mtp(wk, c.kv_dim(), D, x, n, pk, s, q8tmp);
-    gemv_mtp(wv, c.kv_dim(), D, x, n, pv, s, q8tmp);
-    gemv_mtp(w_ix, as.ix_width(), D, x, n, pix, s, q8tmp);
+    gemv_mtp(wq, 2 * c.q_dim(), D, x, n, pq, s, q8tmp, false);
+    gemv_mtp(wk, c.kv_dim(), D, x, n, pk, s, q8tmp, true);
+    gemv_mtp(wv, c.kv_dim(), D, x, n, pv, s, q8tmp, true);
+    gemv_mtp(w_ix, as.ix_width(), D, x, n, pix, s, q8tmp, true);
     sec("qkv_gemv");
     if (mode == 0) {
         if (!attn_run(as, aw, ast, asc, pq, pk, pv, pix, n, pos0, po, s, err, aopt, nullptr)) return false;
@@ -1162,10 +1230,10 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     sec("o_inject");
     hc_read(mhc, Rm, n, true, x);
     sec("hc_mlp");
-    gemv_mtp(router, c.n_exp, D, x, n, rlog, s, q8tmp);
+    gemv_mtp(router, c.n_exp, D, x, n, rlog, s, q8tmp, false);
     gpu::route_topk(rlog, n, c.n_exp, c.top_k, c.norm_topk, ridx, rw, s);
-    gemv_mtp(sh_g, c.I_shared, D, x, n, shg, s, q8tmp);
-    gemv_mtp(sh_u, c.I_shared, D, x, n, shu, s, q8tmp);
+    gemv_mtp(sh_g, c.I_shared, D, x, n, shg, s, q8tmp, true);
+    gemv_mtp(sh_u, c.I_shared, D, x, n, shu, s, q8tmp, true);
     swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(shg, shu, n * c.I_shared, sha);
     gemv_mtp(sh_d, D, c.I_shared, sha, n, shy, s, q8tmp);
     L::gemv_f32(sh_gate, 1, D, x, n, sg, s);
@@ -1191,8 +1259,8 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
                 gpu::argmax_rows_q4(lg, 1, screen_rows, d_screen_idx, 2048, s);
                 gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
             }
-        } else if (halo && head_q4.q4 && head_q4.rows > 0) {
-            // STRATA_HALO_Q4: GPU-quantized Q4_G64 draft head from tgt->head[0..head_q4.rows-1] (2x-4x smaller than S8_K, exact tgt->head distribution, WPR=1 v_dot4)
+        } else if (fast_mtp && head_q4.q4 && head_q4.rows > 0) {
+            // STRATA_HALO_Q4 / gfx11: GPU-quantized Q4_G64 draft head from tgt->head[0..head_q4.rows-1] (2x-4x smaller than S8_K, WPR=1 v_dot4)
             gemv_mtp(head_q4, head_q4.rows, D, xlast, 1, lg, s, q8tmp);
             if (conf_dst) gpu::top1_prob(lg, head_q4.rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, head_q4.rows, d_tok_out, 2048, s);
@@ -1248,11 +1316,20 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
     if (head_q4_buf) { cudaFree(head_q4_buf); head_q4_buf = nullptr; }
     if (head_q4_sc) { cudaFree(head_q4_sc); head_q4_sc = nullptr; }
     head_q4 = MtpMat{};
-    if (!halo || !tgt || !tgt->head.p || tgt->head.code != 8 || (tgt->head.cols & 255) != 0) return;
-    if (!halo_q4_env_sub("STRATA_HALO_Q4_MTP_HEAD_Q4", true)) return;
+    if (!fast_mtp || !tgt || !tgt->head.p || tgt->head.code != 8 || (tgt->head.cols & 255) != 0) return;
+    if (halo) {
+        if (!halo_q4_env_sub("STRATA_HALO_Q4_MTP_HEAD_Q4", true)) return;
+    } else {
+        if (!mtp_env_bool("STRATA_Q4_MTP_HEAD_Q4", true)) return;
+    }
     int eff = rows > 0 ? std::min<int>(rows, c.V) : c.V;
-    const int ov = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_VOCAB", 0);
-    if (ov > 0) eff = std::min<int>(ov, c.V);
+    if (halo) {
+        const int ov = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_VOCAB", 0);
+        if (ov > 0) eff = std::min<int>(ov, c.V);
+    } else {
+        const int ov = mtp_env_int("STRATA_Q4_MTP_VOCAB", 32768);
+        if (ov > 0) eff = std::min<int>(eff, std::min<int>(ov, c.V));
+    }
     if (eff <= 0 || eff > tgt->head.rows) return;
     const int K = tgt->head.cols;
     const size_t nq = static_cast<size_t>(eff) * static_cast<size_t>(K >> 3);
@@ -1331,7 +1408,8 @@ bool Q4Mtp::spec_init(int K, std::string& err) {
 bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
     Impl& I = *p_;
     cudaStream_t s = I.s;
-    const int hp[2] = {pn, d1};
+    const int mtp_pn = std::max(0, pn - I.pos_off);
+    const int hp[2] = {mtp_pn, d1};
     const float one = 1.0f;   // the first draft's confidence is not computed by the eager step that made it
     if (!cu_ok(cudaMemcpyAsync(I.d_conf, &one, sizeof(float), cudaMemcpyHostToDevice, s), "conf H2D", err)) return false;
     if (!cu_ok(cudaMemcpyAsync(I.d_pn, &hp[0], sizeof(int), cudaMemcpyHostToDevice, s), "pn H2D", err) || !cu_ok(cudaMemcpyAsync(I.d_dr, &hp[1], sizeof(int), cudaMemcpyHostToDevice, s), "d1 H2D", err))
@@ -1396,27 +1474,29 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
     if (N < 2 || N > 16) { err = "spec: window size out of range (2..16)"; return false; }   // N = K + 1 for MTP windows; host-drafted windows (--lookup) are 2..16 wide
     auto refresh = [&](cudaStream_t st) -> bool {
         gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
-        attn_win_set_pos_dev(I.as, I.win, sd.p0, 0, N, st);
+        gpu::scalar_sub(I.d_mtp_p0, sd.p0, I.d_pos_off, st);
+        attn_win_set_pos_dev(I.as, I.win, I.d_mtp_p0, 0, N, st);
         const std::function<void(const char*)> nosec = [](const char*) {};
         I.conf_dst = (I.need_conf || I.halo) ? I.d_conf : nullptr;
         I.tok2_dst = I.d_dr2;
         if (!I.body(N, sd.R, I.d_ids, 2, 0, sd.keep, I.d_dr, nosec, err)) return false;
-        gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
+        gpu::scalar_sum(I.d_pn, I.d_mtp_p0, sd.keep, 0, st);   // the next window starts here (in MTP KV coordinates)
         return true;
     };
     // --mtp-tail T: the last T kept rows only (one drafter pass of T rows however wide the window is; the drafter's KV has gaps where earlier kept rows were not fed)
     auto refresh_tail = [&](cudaStream_t st) -> bool {
         const int HD = I.c.hcD();
-        gpu::tail_prep(sd.ids, sd.am, sd.keep, sd.R, N, I.tail, HD, sd.p0, I.d_ids, I.d_Rtail, I.d_aux, st);
+        gpu::scalar_sub(I.d_mtp_p0, sd.p0, I.d_pos_off, st);
+        gpu::tail_prep(sd.ids, sd.am, sd.keep, sd.R, N, I.tail, HD, I.d_mtp_p0, I.d_ids, I.d_Rtail, I.d_aux, st);
         attn_win_set_pos_dev(I.as, I.win, I.d_aux, 0, I.tail, st);
         const std::function<void(const char*)> nosec = [](const char*) {};
         I.conf_dst = (I.need_conf || I.halo) ? I.d_conf : nullptr;
         I.tok2_dst = I.d_dr2;
         if (!I.body(I.tail, I.d_Rtail, I.d_ids, 2, 0, I.d_aux + 1, I.d_dr, nosec, err)) return false;
-        gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
+        gpu::scalar_sum(I.d_pn, I.d_mtp_p0, sd.keep, 0, st);   // the next window starts here (in MTP KV coordinates)
         return true;
     };
-    if (I.halo && !profile && I.use_graphs) {
+    if (I.fast_mtp && !profile && I.use_graphs) {
         // STRATA_HALO_Q4: fuse refresh + all K-1 draft steps + pack_report into 1 single hipGraph per window size N!
         auto round_body = [&](cudaStream_t st) -> bool {
             if (I.tail > 0 && N > I.tail) {
@@ -1574,12 +1654,19 @@ void SpecDecoder::reset() {
 }
 
 void SpecDecoder::resume_at(int start) {
-    // the drafter's KV pool keeps the old rows of positions < start (dense attention reads them); a gap (a few plain-decoded tokens) only costs draft quality, so nothing is cleared
-    if (start == 0) reset();
-    else mtp_pos_ = start;
+    if (start == 0) {
+        reset();
+    } else if (start != mtp_pos_ || start < mtp_.pos_offset()) {
+        reset();
+        mtp_pos_ = -1;
+    }
 }
 
 bool SpecDecoder::chunk(const int* ids, int n, int done, int next_tok, std::string& err) {
+    if (mtp_prompt_tail_limit() > 0) {
+        // Bounded prompt-tail catch-up runs only on the last chunk in start(), avoiding multi-second full-prompt MTP prefill stalls.
+        return true;
+    }
     std::vector<int> nt(n);
     for (int i = 0; i + 1 < n; ++i) nt[i] = ids[i + 1];
     nt[n - 1] = next_tok;
@@ -1593,7 +1680,24 @@ bool SpecDecoder::start(const int* ids, int n, int done, int first_tok, std::str
     for (int i = 0; i + 1 < n; ++i) nt[i] = ids[i + 1];
     nt[n - 1] = first_tok;
     int d1 = 0;
-    if (!mtp_.step(eng_.streams_dev(), nt.data(), n, done, &d1, err)) return false;
+    const int lim = mtp_prompt_tail_limit();
+    if (lim <= 0) {
+        if (!mtp_.step(eng_.streams_dev(), nt.data(), n, done, &d1, err)) return false;
+    } else {
+        const bool can_continue = (done == mtp_pos_) && (done >= mtp_.pos_offset()) && (n <= lim) &&
+                                  ((done - mtp_.pos_offset()) + n <= eng_.opt.max_ctx);
+        if (can_continue) {
+            const int pos0 = done - mtp_.pos_offset();
+            if (!mtp_.step(eng_.streams_dev(), nt.data(), n, pos0, &d1, err)) return false;
+        } else {
+            const int keep_n = std::min(n, lim);
+            const int skip = n - keep_n;
+            mtp_.reset();
+            mtp_.set_pos_offset(done + skip);
+            const size_t hd = static_cast<size_t>(mtp_.stream_width());
+            if (!mtp_.step(eng_.streams_dev() + static_cast<size_t>(skip) * hd, nt.data() + skip, keep_n, 0, &d1, err)) return false;
+        }
+    }
     mtp_pos_ = done + n;
     if (!mtp_.spec_init(K_, err)) return false;
     return mtp_.spec_prime(eng_.pos(), d1, dr_, err);
@@ -1602,6 +1706,10 @@ bool SpecDecoder::start(const int* ids, int n, int done, int first_tok, std::str
 void SpecDecoder::set_lookup(const LookupCfg& cfg, size_t capacity) {
     lk_ = cfg;
     lk_.max_t = std::min(16, std::max(2, lk_.max_t));
+    if (eng_.halo_mode() == 0 && mtp_gfx11_opt(eng_.opt.device)) {
+        const int cap_t = mtp_env_int("STRATA_Q4_LOOKUP_MAX_T", 8);
+        if (cap_t >= 2 && cap_t < lk_.max_t) lk_.max_t = cap_t;
+    }
     hd_.reset(lk_.enabled() ? new HostDrafter(lk_, capacity) : nullptr);
 }
 
@@ -1822,7 +1930,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 int nt[16], d1 = 0;
                 for (int i = 0; i + 1 < keep; ++i) nt[i] = win[1 + i];
                 nt[keep - 1] = next_tok;
-                if (!mtp_.step(eng_.streams_dev(), nt, keep, pos0, &d1, err)) return false;
+                if (!mtp_.step(eng_.streams_dev(), nt, keep, std::max(0, pos0 - mtp_.pos_offset()), &d1, err)) return false;
                 mtp_pos_ = eng_.pos();
                 dr_[0] = d1;
                 if (K > 1 && !mtp_.spec_prime(eng_.pos(), d1, dr_, err)) return false;
@@ -1862,7 +1970,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
 bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    const int max_k = eng.halo_mode() != 0 ? 8 : 3;
+    const int max_k = (eng.halo_mode() != 0 || mtp_gfx11_opt(eng.opt.device)) ? 8 : 3;
     if (P < 1 || K < 1 || K > max_k) { err = "spec: P >= 1 and 1 <= K <= " + std::to_string(max_k); return false; }
     st = SpecStats();
     st.K = K;
@@ -1959,7 +2067,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
 bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err, bool force_host) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    const int max_k = eng.halo_mode() != 0 ? 8 : 3;
+    const int max_k = (eng.halo_mode() != 0 || mtp_gfx11_opt(eng.opt.device)) ? 8 : 3;
     if (P < 1 || K < 1 || K > max_k) { err = "spec: P >= 1 and 1 <= K <= " + std::to_string(max_k); return false; }
     if (!eng.window_ok(K + 1)) { err = "spec sampling needs the window graphs"; return false; }
     st = SpecStats();

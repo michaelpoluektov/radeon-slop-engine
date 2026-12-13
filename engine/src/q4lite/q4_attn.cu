@@ -24,6 +24,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -69,10 +70,272 @@ K::QsaShapes qshapes(const AttnShape& s) {
 // (chunks, kv heads, queries) and a query's partials and merge do not depend on the batch, so the output bits are the same
 // with fewer launches (STRATA_HALO_Q4_ATTN_BATCH overrides, 32..1024).
 int attn_batch_of(int max_n) {
+#if defined(STRATA_USE_HIP)
+    const int want = std::max(32, std::min(1024, halo_q4_env_sub_int("STRATA_HALO_Q4_ATTN_BATCH", 256)));
+    return std::max(32, std::min(want, max_n));
+#else
     if (!halo_q4_on()) return 32;
     const int want = std::max(32, std::min(1024, halo_q4_env_sub_int("STRATA_HALO_Q4_ATTN_BATCH", 256)));
     return std::max(32, std::min(want, max_n));
+#endif
 }
+
+#if defined(__HIPCC__)
+// Single-pass exact FP32+DPP prefill INT8-KV attention + fused sigmoid output gate for gfx11 (G = 8, HD = 256).
+// Eliminates split-K scratch partials (part_acc DRAM traffic), attn_merge_v2_kernel, 32x Q reload, 64-launch batch loop,
+// and the separate gate_apply read/write round-trip, while preserving exact FP32 q.k and p.v arithmetic.
+template <int M>
+__device__ __forceinline__ float pf_shfl_x(float v) {
+    const int x = __float_as_int(v);
+    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false));
+    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+}
+__device__ __forceinline__ float pf_warp_max(float v) {
+    v = fmaxf(v, pf_shfl_x<16>(v)); v = fmaxf(v, pf_shfl_x<8>(v)); v = fmaxf(v, pf_shfl_x<4>(v));
+    v = fmaxf(v, pf_shfl_x<2>(v));  v = fmaxf(v, pf_shfl_x<1>(v));
+    return v;
+}
+__device__ __forceinline__ float pf_warp_sum(float v) {
+    v += pf_shfl_x<16>(v); v += pf_shfl_x<8>(v); v += pf_shfl_x<4>(v);
+    v += pf_shfl_x<2>(v);  v += pf_shfl_x<1>(v);
+    return v;
+}
+// Exact reduce-scatter of 8 heads (G = 8) with pairing order xor 16, 8, 4, 2, 1 (bit-identical to reduce12).
+// After reduction, lane (2 * h) for h = 0..7 holds the exact dot product of head h.
+__device__ __forceinline__ float pf_reduce8(const float (&part)[8], int lane) {
+    float r8[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) r8[i] = part[i] + pf_shfl_x<16>(part[i]);
+    const bool b8 = (lane & 8) != 0;
+    float r4[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) r4[i] = (b8 ? r8[i + 4] : r8[i]) + pf_shfl_x<8>(b8 ? r8[i] : r8[i + 4]);
+    const bool b4 = (lane & 4) != 0;
+    float r2[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) r2[i] = (b4 ? r4[i + 2] : r4[i]) + pf_shfl_x<4>(b4 ? r4[i] : r4[i + 2]);
+    const bool b2 = (lane & 2) != 0;
+    const float r1 = (b2 ? r2[1] : r2[0]) + pf_shfl_x<2>(b2 ? r2[0] : r2[1]);
+    return r1 + pf_shfl_x<1>(r1);
+}
+__device__ __forceinline__ void pf_load8_k_i8(const K::QsaAttnPools& p, long long row, int lane, float (&k8)[8]) {
+    const float sc = __half2float(__ushort_as_half(__ldg(p.k_scale + row * 4 + (lane >> 3))));
+    const uint2 pk = *reinterpret_cast<const uint2*>(p.k_q + row * 256 + lane * 8);
+    k8[0] = static_cast<float>(static_cast<int8_t>(pk.x)) * sc;
+    k8[1] = static_cast<float>(static_cast<int8_t>(pk.x >> 8)) * sc;
+    k8[2] = static_cast<float>(static_cast<int8_t>(pk.x >> 16)) * sc;
+    k8[3] = static_cast<float>(static_cast<int8_t>(pk.x >> 24)) * sc;
+    k8[4] = static_cast<float>(static_cast<int8_t>(pk.y)) * sc;
+    k8[5] = static_cast<float>(static_cast<int8_t>(pk.y >> 8)) * sc;
+    k8[6] = static_cast<float>(static_cast<int8_t>(pk.y >> 16)) * sc;
+    k8[7] = static_cast<float>(static_cast<int8_t>(pk.y >> 24)) * sc;
+}
+__device__ __forceinline__ float pf_load1_v_i8(const K::QsaAttnPools& p, long long row, int d) {
+    const float sc = __half2float(__ushort_as_half(__ldg(p.v_scale + row * 4 + (d >> 6))));
+    return static_cast<float>(__ldg(p.v_q + row * 256 + d)) * sc;
+}
+
+template <int NC>
+__global__ void __launch_bounds__(256) k_q4_prefill_attn_i8(const float* __restrict__ q, K::QsaAttnPools p,
+                                                            const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
+                                                            const float* __restrict__ q_proj, float* __restrict__ part_acc,
+                                                            float* __restrict__ out,
+                                                            int n_kv_heads, int page_size, int cap, int max_chunks,
+                                                            long long scratch_stride) {
+    constexpr int G = 8;
+    constexpr int HD = 256;
+    constexpr int CHUNK = 64;
+    constexpr int WARPS = 8;
+    constexpr int MAX_CHUNKS = 36;
+    constexpr float kScale = 0.0625f;   // 1 / sqrt(256)
+    __shared__ __align__(16) float sq[G][HD];
+    __shared__ float sp[G][CHUNK];
+    __shared__ __align__(16) float spt[CHUNK][G];
+    __shared__ long long srow[CHUNK];
+    __shared__ float sm_c[G][MAX_CHUNKS];
+    __shared__ float sl_c[G][MAX_CHUNKS];
+
+    const int qi = static_cast<int>(blockIdx.x);
+    const int kvh = static_cast<int>(blockIdx.y);
+    const int t = static_cast<int>(threadIdx.x);
+    const int lane = t & 31, warp = t >> 5;
+    const int n_head = n_kv_heads * G;
+    const int n_ids = __ldg(steps + static_cast<size_t>(qi) * K::kStepCount + K::kStepWidth);
+
+    const size_t q_base = (static_cast<size_t>(qi) * n_head + static_cast<size_t>(kvh) * G) * (2 * HD);
+    const size_t o_base = (static_cast<size_t>(qi) * n_head + static_cast<size_t>(kvh) * G) * HD;
+    if (n_ids <= 0) {
+#pragma unroll
+        for (int h = 0; h < G; ++h) out[o_base + static_cast<size_t>(h) * HD + t] = 0.0f;
+        return;
+    }
+
+    const float* qr = q + (static_cast<size_t>(qi) * n_head + static_cast<size_t>(kvh) * G) * HD;
+    const int32_t* idr = ids + static_cast<size_t>(qi) * cap;
+    float* pa_base = part_acc + static_cast<size_t>(qi) * static_cast<size_t>(scratch_stride) +
+                     static_cast<size_t>(kvh) * static_cast<size_t>(max_chunks) * G * HD;
+
+    for (int i = t; i < G * HD; i += 256) sq[i >> 8][i & 255] = qr[i];
+    __syncthreads();
+
+    const int hd = lane >> 1;   // lane 2*h holds head h for h = 0..7
+    const int n_chunks = min(max_chunks, (n_ids + CHUNK - 1) / CHUNK);
+    float cacc[G];
+    for (int ci = 0; ci < n_chunks; ++ci) {
+        const int c0 = ci * CHUNK;
+        const int n_here = min(CHUNK, n_ids - c0);
+        if (t < CHUNK) {
+            long long r = -1;
+            if (t < n_here) {
+                const int cell = __ldg(idr + c0 + t);
+                const long long page = static_cast<long long>(__ldg(p.page_table + cell / page_size));
+                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            }
+            srow[t] = r;
+        }
+        __syncthreads();
+
+        // Scores: 8 warps x (CHUNK/WARPS / NC passes of NC cells) = 64 cells
+#pragma unroll
+        for (int i = 0; i < CHUNK / WARPS; i += NC) {
+            int cc[NC];
+            bool all_ok = true;
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                cc[j] = warp + WARPS * (i + j);
+                all_ok = all_ok && cc[j] < n_here && srow[cc[j]] >= 0;
+            }
+            if (all_ok) {
+                float kk[NC][8];
+#pragma unroll
+                for (int j = 0; j < NC; ++j) pf_load8_k_i8(p, srow[cc[j]], lane, kk[j]);
+                float pp[NC][G];
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
+                    const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+#pragma unroll
+                    for (int j = 0; j < NC; ++j)
+                        pp[j][h] = kk[j][0] * qa.x + kk[j][1] * qa.y + kk[j][2] * qa.z + kk[j][3] * qa.w +
+                                   kk[j][4] * qb.x + kk[j][5] * qb.y + kk[j][6] * qb.z + kk[j][7] * qb.w;
+                }
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    const float sj = pf_reduce8(pp[j], lane);
+                    if (lane < 16 && (lane & 1) == 0) sp[hd][cc[j]] = sj * kScale;
+                }
+            } else {
+                for (int j = 0; j < NC; ++j) {
+                    const int c = cc[j];
+                    if (c >= n_here || srow[c] < 0) {
+                        if (lane < G) sp[lane][c] = -FLT_MAX;
+                        continue;
+                    }
+                    float k8[8];
+                    pf_load8_k_i8(p, srow[c], lane, k8);
+                    float part[G];
+#pragma unroll
+                    for (int h = 0; h < G; ++h) {
+                        const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
+                        const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+                        part[h] = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                                  k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+                    }
+                    const float sj = pf_reduce8(part, lane);
+                    if (lane < 16 && (lane & 1) == 0) sp[hd][c] = sj * kScale;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Chunk softmax: exact m_c and l_c stored in LDS (1 warp per head)
+        {
+            const int h = warp;
+            const float a = sp[h][lane], b = sp[h][lane + 32];
+            const float mc = pf_warp_max(fmaxf(a, b));
+            const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - mc) : 0.0f;
+            const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - mc) : 0.0f;
+            spt[lane][h] = ea;
+            spt[lane + 32][h] = eb;
+            const float lc = pf_warp_sum(ea + eb);
+            if (lane == 0) {
+                sm_c[h][ci] = mc;
+                sl_c[h][ci] = lc;
+            }
+        }
+        __syncthreads();
+
+        // Values: thread t owns dim t for all G = 8 heads (ascending cell order, bit-identical to attn_chunk_kernel)
+#pragma unroll
+        for (int h = 0; h < G; ++h) cacc[h] = 0.0f;
+        auto fold = [&](int c, float v) {
+            const float4 pa = *reinterpret_cast<const float4*>(&spt[c][0]);
+            const float4 pb = *reinterpret_cast<const float4*>(&spt[c][4]);
+            cacc[0] = fmaf(pa.x, v, cacc[0]); cacc[1] = fmaf(pa.y, v, cacc[1]);
+            cacc[2] = fmaf(pa.z, v, cacc[2]); cacc[3] = fmaf(pa.w, v, cacc[3]);
+            cacc[4] = fmaf(pb.x, v, cacc[4]); cacc[5] = fmaf(pb.y, v, cacc[5]);
+            cacc[6] = fmaf(pb.z, v, cacc[6]); cacc[7] = fmaf(pb.w, v, cacc[7]);
+        };
+        int c = 0;
+        for (; c + 4 <= n_here; c += 4) {
+            const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
+            if ((r0 | r1 | r2 | r3) < 0) break;
+            const float v0 = pf_load1_v_i8(p, r0, t), v1 = pf_load1_v_i8(p, r1, t);
+            const float v2 = pf_load1_v_i8(p, r2, t), v3 = pf_load1_v_i8(p, r3, t);
+            fold(c, v0); fold(c + 1, v1); fold(c + 2, v2); fold(c + 3, v3);
+        }
+        for (; c < n_here; ++c) {
+            if (srow[c] < 0) continue;
+            fold(c, pf_load1_v_i8(p, srow[c], t));
+        }
+        if (ci + 1 < n_chunks) {
+#pragma unroll
+            for (int h = 0; h < G; ++h) pa_base[(static_cast<size_t>(ci) * G + h) * HD + t] = cacc[h];
+            __syncthreads();
+        }
+    }
+
+    // Exact 2-pass global-max merge (0.0 ULP bit-identical to attn_merge_kernel) + fused sigmoid output gate
+    if (n_chunks == 1) {
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const float L = (sm_c[h][0] == -FLT_MAX) ? 0.0f : sl_c[h][0];
+            const float a = L > 0.0f ? (cacc[h] / L) : 0.0f;
+            const float raw = q_proj[q_base + static_cast<size_t>(h) * (2 * HD) + HD + t];
+            out[o_base + static_cast<size_t>(h) * HD + t] = a * (1.0f / (1.0f + expf(-raw)));
+        }
+        return;
+    }
+
+    float M[G], L[G], acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        float m = -FLT_MAX;
+        for (int ci = 0; ci < n_chunks; ++ci) m = fmaxf(m, sm_c[h][ci]);
+        M[h] = m;
+        L[h] = 0.0f;
+        acc[h] = 0.0f;
+    }
+    for (int ci = 0; ci < n_chunks; ++ci) {
+        const bool last = (ci + 1 == n_chunks);
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const float mc = sm_c[h][ci];
+            if (mc == -FLT_MAX) continue;
+            const float w = __expf(mc - M[h]);
+            L[h] = fmaf(sl_c[h][ci], w, L[h]);
+            const float pv = last ? cacc[h] : pa_base[(static_cast<size_t>(ci) * G + h) * HD + t];
+            acc[h] = fmaf(pv, w, acc[h]);
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        const float a = L[h] > 0.0f ? (acc[h] / L[h]) : 0.0f;
+        const float raw = q_proj[q_base + static_cast<size_t>(h) * (2 * HD) + HD + t];
+        out[o_base + static_cast<size_t>(h) * HD + t] = a * (1.0f / (1.0f + expf(-raw)));
+    }
+}
+#endif
 
 bool halo_two_pass_on() {
     static const bool sub = halo_q4_env_sub("STRATA_HALO_Q4_TWO_PASS", true);
@@ -661,8 +924,51 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) N * s.nh, stream);   // <Hq, Hk> = <q, k>
         const K::QsaAttnPools pools = pools_of(st);
         bool done = false;
+        bool gate_done = false;
         if (opt.prompt_tc && N >= 8)
             done = K::qsa_prompt_attn_batch(sc.q, pools, sc.sel_ids, sc.steps, sc.cap, q, sc.attn, N, stream);
+#if defined(__HIPCC__)
+        const int max_chunks_pf = (sc.cap + 63) / 64;
+        if (!done && st.kv_fmt == kKvInt8 && N >= 16 && s.hd == 256 && s.nh == s.nkv * 8 &&
+            max_chunks_pf <= 36 && pools.k_q && pools.v_q && pools.k_scale && pools.v_scale) {
+            static const bool pf_1pass = []() {
+                const char* e = std::getenv("STRATA_Q4_PF_ATTN_1PASS");
+                return !(e && e[0] == '0');
+            }();
+            static const int pf_nc = []() {
+                const char* e = std::getenv("STRATA_Q4_PF_ATTN_NC");
+                return (e && std::atoi(e) == 4) ? 4 : 8;
+            }();
+            if (pf_1pass) {
+                const long long stride = static_cast<long long>(K::qsa_decode_attn_scratch_floats(sc.cap, q));
+                for (int q0 = 0; q0 < N; q0 += sc.attn_batch) {
+                    const int nb = std::min(sc.attn_batch, N - q0);
+                    const dim3 grid(static_cast<unsigned>(nb), static_cast<unsigned>(s.nkv));
+                    if (pf_nc == 4) {
+                        k_q4_prefill_attn_i8<4><<<grid, 256, 0, stream>>>(
+                            sc.q + static_cast<size_t>(q0) * s.q_width(), pools,
+                            sc.sel_ids + static_cast<size_t>(q0) * sc.cap,
+                            sc.steps + static_cast<size_t>(q0) * K::kStepCount,
+                            q_proj + static_cast<size_t>(q0) * 2 * s.q_width(),
+                            sc.attn_scratch,
+                            out + static_cast<size_t>(q0) * s.q_width(),
+                            s.nkv, static_cast<int>(q.page_size), sc.cap, max_chunks_pf, stride);
+                    } else {
+                        k_q4_prefill_attn_i8<8><<<grid, 256, 0, stream>>>(
+                            sc.q + static_cast<size_t>(q0) * s.q_width(), pools,
+                            sc.sel_ids + static_cast<size_t>(q0) * sc.cap,
+                            sc.steps + static_cast<size_t>(q0) * K::kStepCount,
+                            q_proj + static_cast<size_t>(q0) * 2 * s.q_width(),
+                            sc.attn_scratch,
+                            out + static_cast<size_t>(q0) * s.q_width(),
+                            s.nkv, static_cast<int>(q.page_size), sc.cap, max_chunks_pf, stride);
+                    }
+                }
+                done = true;
+                gate_done = true;
+            }
+        }
+#endif
         if (!done) {
             for (int t0 = 0; t0 < N; t0 += sc.attn_batch) {
                 const int nb = std::min(sc.attn_batch, N - t0);
@@ -672,7 +978,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         }
         if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) N * s.nh, stream);   // the values are stored rotated: rotate the mix back
         // 6. sigmoid output gate (second half of each q_proj head row)
-        K::native_qsa_gate_apply(sc.attn, q_proj, out, N * s.nh, s.hd, stream);
+        if (!gate_done) K::native_qsa_gate_apply(sc.attn, q_proj, out, N * s.nh, s.hd, stream);
     } catch (const std::exception& e) {
         err = std::string("attn_run: ") + e.what();
         return false;

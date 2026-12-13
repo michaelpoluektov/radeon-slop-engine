@@ -23,7 +23,7 @@ bool tc8_split(GroupWork& w, const float* x, size_t n_rows, int K, int ns, cudaS
         w.x_cap = cap;
     }
     const size_t n_groups = elems / 64;
-    const unsigned blocks = static_cast<unsigned>((n_groups + 7) / 8);
+    const unsigned blocks = static_cast<unsigned>((n_groups + 15) / 16);
     if (ns >= 2) k_split_act_i8<2><<<blocks, 256, 0, s>>>(x, n_groups, reinterpret_cast<int8_t*>(w.xh), reinterpret_cast<int8_t*>(w.xl), w.xs);
     else k_split_act_i8<1><<<blocks, 256, 0, s>>>(x, n_groups, reinterpret_cast<int8_t*>(w.xh), reinterpret_cast<int8_t*>(w.xl), w.xs);
     return true;

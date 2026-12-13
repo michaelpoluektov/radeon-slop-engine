@@ -484,8 +484,126 @@ static const __half* w2_split_impl(const float* x, size_t rows_n, int K, cudaStr
     return xh;
 }
 
+// Bit-exact fused in-register split_x + WMMA for small-row S8_K projections (rows <= 8, MODE == 2, e.g. hc_pre.inject [4 x 8192]).
+// One wave32 owns 16 tokens and all rows <= RMAX, staging only one 16x64 group in 4.6 KiB private LDS (no inter-wave barrier).
+// Produces the exact same 22-bit hi+lo group_pow2/split_x4 operands, v_wmma_f32_16x16x16_f16 instructions, and group_scale<8>
+// accumulation order as split_x_kernel<false> + gemm_sk_w2_kernel<8, 2, 2> (0.0 ULP bit-identical), while cutting DRAM traffic 3x.
+template <int RMAX>
+__global__ void __launch_bounds__(32) k_w2_s8_small_wmma(const uint8_t* __restrict__ W, int rows, int K, const float* __restrict__ x, int N,
+                                                         float* __restrict__ out, int out_stride, int accumulate) {
+    constexpr int KB = Sk<8>::kBytes;
+    constexpr int kLd = 72;   // 64 halves + 8 pad halves -> 144 B/row, conflict-free LDS
+#if defined(__GFX12__)
+    constexpr int NI = RMAX;
+#else
+    constexpr int NI = (RMAX + 1) / 2;
+#endif
+    __shared__ __align__(16) __half s_xh[16][kLd];
+    __shared__ __align__(16) __half s_xl[16][kLd];
+    __shared__ float s_isc[16];
+
+    const int lane = static_cast<int>(threadIdx.x);
+    const int tok0 = static_cast<int>(blockIdx.x) * 16;
+    const int nsb = K >> 8;
+    const int r_a = lane & 15;
+    const uint8_t* wrow = W + static_cast<size_t>(r_a < rows ? r_a : rows - 1) * nsb * KB;
+    uint32_t roff[NI];
+#pragma unroll
+    for (int i = 0; i < NI; ++i) {
+        const int r = wmma_row_of(i, lane);
+        roff[i] = static_cast<uint32_t>(static_cast<size_t>(r < rows ? r : rows - 1) * nsb * KB);
+    }
+    wacc_t tot = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    const int t_sub = lane >> 3;          // 0..3 (4 tokens per inner pass)
+    const int k_sub = (lane & 7) * 8;     // 0, 8, ..., 56 (8 consecutive floats per lane, coalesced)
+    const int tk_base[4] = {
+        min(tok0 + 0 + t_sub, N - 1),
+        min(tok0 + 4 + t_sub, N - 1),
+        min(tok0 + 8 + t_sub, N - 1),
+        min(tok0 + 12 + t_sub, N - 1),
+    };
+
+    for (int sb = 0; sb < nsb; ++sb) {
+        float Dh[NI];
+#pragma unroll
+        for (int i = 0; i < NI; ++i) {
+            const uint8_t* b = W + roff[i] + static_cast<size_t>(sb) * KB;
+            Dh[i] = __half2float(__ushort_as_half(static_cast<unsigned short>(b[0] | (b[1] << 8))));
+        }
+        const uint8_t* blk0 = wrow + static_cast<size_t>(sb) * KB;
+#pragma unroll 1
+        for (int g = 0; g < 4; ++g) {
+            const int gk0 = sb * 256 + g * 64 + k_sub;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int ti = p * 4 + t_sub;
+                const float* xp = x + static_cast<size_t>(tk_base[p]) * K + gk0;
+                float4 f0 = *reinterpret_cast<const float4*>(xp);
+                float4 f1 = *reinterpret_cast<const float4*>(xp + 4);
+                float am = fmaxf(fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w))),
+                                 fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w))));
+#pragma unroll
+                for (int m = 4; m >= 1; m >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, m, 8));
+                float sc, isc;
+                group_pow2(am, sc, isc);
+                if ((lane & 7) == 0) s_isc[ti] = isc;
+                f0.x *= sc; f0.y *= sc; f0.z *= sc; f0.w *= sc;
+                f1.x *= sc; f1.y *= sc; f1.z *= sc; f1.w *= sc;
+                uint2 hi0, mid0, lo0, hi1, mid1, lo1;
+                split_x4<false>(f0, hi0, mid0, lo0);
+                split_x4<false>(f1, hi1, mid1, lo1);
+                *reinterpret_cast<uint4*>(&s_xh[ti][k_sub]) = make_uint4(hi0.x, hi0.y, hi1.x, hi1.y);
+                *reinterpret_cast<uint4*>(&s_xl[ti][k_sub]) = make_uint4(lo0.x, lo0.y, lo1.x, lo1.y);
+            }
+#if defined(__GFX11__) || defined(__GFX12__)
+            __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+            __syncwarp();
+#endif
+            wacc_t cg = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const wfrag_t a0 = w2_afrag<8>(blk0, g * 64 + s * 16, lane);
+                const wfrag_t bh = wmma_load(&s_xh[r_a][s * 16], lane);
+                const wfrag_t bl = wmma_load(&s_xl[r_a][s * 16], lane);
+                wacc_t c0 = wmma_f16(a0, bh, wacc_t{0, 0, 0, 0, 0, 0, 0, 0});
+                c0 = wmma_f16(a0, bl, c0);
+                cg = cg + c0;
+            }
+            const float is = s_isc[r_a];
+#pragma unroll
+            for (int i = 0; i < NI; ++i) {
+                const float eff = group_scale<8>(W + roff[i] + static_cast<size_t>(sb) * KB, Dh[i], g);
+                tot[i] += (eff * is) * cg[i];
+            }
+        }
+    }
+    const int tk = tok0 + r_a;
+    if (tk < N) {
+#pragma unroll
+        for (int i = 0; i < NI; ++i) {
+            const int r = wmma_row_of(i, lane);
+            if (r < rows) {
+                float* o = out + static_cast<size_t>(tk) * out_stride + r;
+                *o = accumulate ? (*o + tot[i]) : tot[i];
+            }
+        }
+    }
+}
+
 template <int CODE, int MODE>
 static void launch_w2(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
+    if constexpr (CODE == 8 && MODE == 2) {
+        static const bool small_on = []() { const char* e = std::getenv("STRATA_W2_SMALL"); return !(e && e[0] == '0'); }();
+        if (small_on && rows >= 1 && rows <= 8 && (K & 255) == 0 && N >= 1) {
+            const unsigned blocks = static_cast<unsigned>((N + 15) / 16);
+            const int acc = accumulate ? 1 : 0;
+            if (rows <= 4) k_w2_s8_small_wmma<4><<<blocks, 32, 0, s>>>(W, rows, K, x, N, out, out_stride, acc);
+            else k_w2_s8_small_wmma<8><<<blocks, 32, 0, s>>>(W, rows, K, x, N, out, out_stride, acc);
+            return;
+        }
+    }
     size_t dl, dm;
     const __half* xh = w2_split_impl<MODE>(x, static_cast<size_t>(N), K, s, &dl, &dm);
     if constexpr (CODE == 8) {
