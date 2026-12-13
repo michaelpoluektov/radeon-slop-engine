@@ -78,7 +78,23 @@ public:
         return chosen;
     }
 
-    bool init(const AttnShape& as, int n_attn, int n_slots, int max_ctx, int kv_fmt, uint64_t non_kv_bytes, std::string& err) {
+    static uint64_t read_linux_mem_available() {
+#ifdef __linux__
+        if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+            char line[256];
+            unsigned long long kb = 0;
+            while (std::fgets(line, sizeof line, f)) {
+                if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
+            }
+            std::fclose(f);
+            return kb * 1024ull;
+        }
+#endif
+        return 0;
+    }
+
+    bool init(const AttnShape& as, int n_attn, int n_slots, int max_ctx, int kv_fmt, uint64_t non_kv_bytes,
+              std::string& err, uint64_t kv_budget_bytes = 0, int device = 0) {
         destroy();
         as_ = as;
         n_attn_ = n_attn;
@@ -92,21 +108,48 @@ public:
         for (int j = 0; j < n_pools_per_layer_; ++j) {
             macro_bytes_all += specs_[j].per_cell * kTokensPerPage * static_cast<uint64_t>(n_attn_);
         }
-        // Compute max physical macro-pages that fit safely inside free GPU UMA memory
-        size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
-            err = "StrixRadixPagedArena: cudaMemGetInfo failed";
-            return false;
+        // Compute max physical macro-pages cleanly from kv_budget_bytes / max_ctx / free UMA memory
+        uint64_t avail = 0;
+        if (kv_budget_bytes > 0) {
+            avail = kv_budget_bytes;
+        } else {
+            const int env_mib = halo_q4_env_sub_int("Q4_KV_BUDGET_MIB", 0);
+            if (env_mib > 0) {
+                avail = static_cast<uint64_t>(env_mib) << 20;
+            } else {
+                size_t fr = 0, tot = 0;
+                if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    err = "StrixRadixPagedArena: cudaMemGetInfo failed";
+                    return false;
+                }
+                int integ = 0;
+                cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, device);
+                (void) cudaGetLastError();
+                uint64_t mem_free = fr;
+                if (integ) {
+                    const uint64_t linux_avail = read_linux_mem_available();
+                    if (linux_avail > 0) {
+                        const uint64_t os_keep = 4ull << 30;
+                        const uint64_t uma_avail = linux_avail > os_keep ? (linux_avail - os_keep) : (linux_avail / 2);
+                        mem_free = std::max(mem_free, uma_avail);
+                    }
+                }
+                const uint64_t keep = integ ? (2ull << 30) : std::max<uint64_t>(4ull << 30, tot / 10);
+                avail = (mem_free > non_kv_bytes + keep)
+                            ? (mem_free - non_kv_bytes - keep)
+                            : (mem_free > non_kv_bytes ? (mem_free - non_kv_bytes) * 3 / 4 : 0);
+            }
         }
-        const uint64_t keep = std::max<uint64_t>(4ull << 30, tot / 10);
-        const uint64_t avail = (fr > non_kv_bytes + keep) ? (fr - non_kv_bytes - keep) : (fr > non_kv_bytes ? (fr - non_kv_bytes) * 3 / 4 : 0);
         const uint64_t max_logical_mp = static_cast<uint64_t>(n_slots_) * (static_cast<uint64_t>(max_ctx_) / kTokensPerPage);
         uint64_t phys_mp = macro_bytes_all > 0 ? (avail / macro_bytes_all) : 0;
-        const uint64_t cap_mp = halo_q4_env_sub_int("STRATA_HALO_Q4_RADIX_MAX_MP", 0);
+        const int env_cap1 = halo_q4_env_sub_int("Q4_KV_MAX_PAGES", 0);
+        const int env_cap2 = halo_q4_env_sub_int("STRATA_HALO_Q4_RADIX_MAX_MP", 0);
+        const uint64_t cap_mp = env_cap1 > 0 ? static_cast<uint64_t>(env_cap1)
+                                             : (env_cap2 > 0 ? static_cast<uint64_t>(env_cap2) : 0);
         if (cap_mp > 0 && phys_mp > cap_mp) phys_mp = cap_mp;
         phys_mp = std::min(max_logical_mp, phys_mp);
-        // Must hold at least 1 macro-page per slot (64 tokens/slot minimum)
-        const uint64_t min_mp = static_cast<uint64_t>(std::max(1, n_slots_));
+        const uint64_t min_mp = 1;
         if (phys_mp < min_mp) {
             err = "StrixRadixPagedArena: insufficient UMA memory for paged KV pool";
             return false;
@@ -126,7 +169,6 @@ public:
 
         cudaError_t ce = cudaMalloc(&base_, total_bytes);
         if (ce != cudaSuccess) {
-            // Back off to 80% if WDDM single-allocation limit is tighter than cudaMemGetInfo reported
             max_macro_pages_ = std::max<uint32_t>(static_cast<uint32_t>(min_mp), max_macro_pages_ * 4 / 5);
             max_qsa_pages_ = max_macro_pages_ * kQsaPagesPerMacro;
             total_bytes = 0;
@@ -159,10 +201,13 @@ public:
         free_list_.reserve(max_macro_pages_);
         for (uint32_t i = 0; i < max_macro_pages_; ++i) free_list_.push_back(max_macro_pages_ - 1 - i);
         slot_pages_.assign(static_cast<size_t>(n_slots_), {});
+        const size_t mp_per_slot = static_cast<size_t>(max_ctx_) / kTokensPerPage;
+        for (auto& sp : slot_pages_) sp.reserve(mp_per_slot);
+        pt_stage_.assign(pt_stride_, -1);
         radix_cache_.clear();
 
         std::fprintf(stderr,
-                     "q4lite halo radix: #7884-safe paged KV arena ready: %.2f GiB (%u x 64-tok pages = %llu physical tokens, "
+                     "q4lite paged KV arena ready: %.2f GiB (%u x 64-tok pages = %llu physical tokens, "
                      "%d slots x %d ctx, fmt=%s, 0 hipMemUnmap)\n",
                      pool_bytes_ / 1073741824.0, max_macro_pages_,
                      static_cast<unsigned long long>(max_macro_pages_) * kTokensPerPage,
@@ -177,10 +222,13 @@ public:
             base_ = nullptr;
         }
         pool_bytes_ = 0;
+        max_macro_pages_ = 0;
+        max_qsa_pages_ = 0;
         layer_pools_.clear();
         pages_.clear();
         free_list_.clear();
         slot_pages_.clear();
+        pt_stage_.clear();
         radix_cache_.clear();
         pt_dev_base_ = nullptr;
     }
@@ -189,28 +237,44 @@ public:
     uint64_t pool_bytes() const { return pool_bytes_; }
     uint32_t max_macro_pages() const { return max_macro_pages_; }
     uint32_t free_macro_pages() const { return static_cast<uint32_t>(free_list_.size()); }
+    uint32_t max_pages() const { return max_macro_pages_; }
+    uint32_t free_pages() const { return static_cast<uint32_t>(free_list_.size()); }
+    uint32_t used_pages() const { return max_macro_pages_ - static_cast<uint32_t>(free_list_.size()); }
+    uint32_t slot_pages(int slot) const {
+        if (!active() || slot < 0 || slot >= n_slots_) return 0;
+        return static_cast<uint32_t>(slot_pages_[static_cast<size_t>(slot)].size());
+    }
+    const std::vector<uint32_t>& page_table_host(int slot) const {
+        static const std::vector<uint32_t> kEmpty;
+        if (!active() || slot < 0 || slot >= n_slots_) return kEmpty;
+        return slot_pages_[static_cast<size_t>(slot)];
+    }
+    int kv_fmt() const { return kv_fmt_; }
+    int n_attn() const { return n_attn_; }
+    int max_ctx() const { return max_ctx_; }
     int n_pools_per_layer() const { return n_pools_per_layer_; }
+    const KvPoolSpec& pool_spec(int j) const { return specs_[j]; }
     uint8_t* const* layer_pools(int attn_idx) const { return layer_pools_.data() + static_cast<size_t>(attn_idx) * 4; }
     int32_t* slot_page_table(int slot) const { return pt_dev_base_ + static_cast<size_t>(slot) * pt_stride_; }
 
-    // Ensure slot has physical macro-pages mapped for [0, cells).
+    // Ensure slot has physical macro-pages mapped for [0, cells). Zero dynamic allocations in steady state.
     bool ensure_slot_cells(int slot, int cells, cudaStream_t stream, std::string& err) {
         if (!active() || slot < 0 || slot >= n_slots_) return true;
         const uint32_t need_mp = static_cast<uint32_t>((std::max(cells, 0) + static_cast<int>(kTokensPerPage) - 1) / static_cast<int>(kTokensPerPage));
         auto& sp = slot_pages_[static_cast<size_t>(slot)];
         if (need_mp <= sp.size()) return true;
-        if (static_cast<size_t>(need_mp) * kQsaPagesPerMacro > pt_stride_) {   // REVIEW-STRIX S4: a position past max_ctx would write into the next slot's page table
-            err = "StrixRadixPagedArena: position " + std::to_string(cells) + " is past the context the slots were sized for (" + std::to_string(max_ctx_) + ")";
+        if (static_cast<size_t>(need_mp) * kQsaPagesPerMacro > pt_stride_) {
+            err = "OOM_KV_PAGES pos=" + std::to_string(cells) + " exceeds max_ctx=" + std::to_string(max_ctx_);
             return false;
         }
         const uint32_t old_mp = static_cast<uint32_t>(sp.size());
         const uint32_t delta = need_mp - old_mp;
         if (delta > free_list_.size()) {
-            err = "StrixRadixPagedArena: out of physical 64-token KV pages (need " + std::to_string(delta) +
-                  ", free " + std::to_string(free_list_.size()) + ")";
+            err = "OOM_KV_PAGES need=" + std::to_string(delta) + " free=" + std::to_string(free_list_.size()) +
+                  " max=" + std::to_string(max_macro_pages_);
             return false;
         }
-        std::vector<int32_t> patch(static_cast<size_t>(delta) * kQsaPagesPerMacro);
+        const size_t patch_n = static_cast<size_t>(delta) * kQsaPagesPerMacro;
         for (uint32_t i = 0; i < delta; ++i) {
             const uint32_t pid = free_list_.back();
             free_list_.pop_back();
@@ -219,17 +283,79 @@ public:
             sp.push_back(pid);
             const int32_t base_qsa = static_cast<int32_t>(pid * kQsaPagesPerMacro);
             for (uint32_t j = 0; j < kQsaPagesPerMacro; ++j) {
-                patch[static_cast<size_t>(i) * kQsaPagesPerMacro + j] = base_qsa + static_cast<int32_t>(j);
+                pt_stage_[static_cast<size_t>(i) * kQsaPagesPerMacro + j] = base_qsa + static_cast<int32_t>(j);
             }
         }
-        (void) stream;
-        const cudaError_t ce = cudaMemcpy(slot_page_table(slot) + static_cast<size_t>(old_mp) * kQsaPagesPerMacro,
-                                          patch.data(), patch.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaError_t ce = cudaMemcpyAsync(slot_page_table(slot) + static_cast<size_t>(old_mp) * kQsaPagesPerMacro,
+                                         pt_stage_.data(), patch_n * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
         if (ce != cudaSuccess) {
             err = std::string("StrixRadixPagedArena: page_table H2D failed: ") + cudaGetErrorString(ce);
             return false;
         }
         return true;
+    }
+
+    // Ensure slot has private writable macro-pages covering writes to cells [pos0, pos0 + n).
+    // Performs upfront atomic OOM check so either all needed pages + CoW copies succeed or zero pages are mutated.
+    bool ensure_slot_writable_range(int slot, int pos0, int n, cudaStream_t stream, std::string& err) {
+        if (!active() || slot < 0 || slot >= n_slots_ || n <= 0) return true;
+        if (pos0 < 0) { err = "StrixRadixPagedArena: negative pos0"; return false; }
+        const int end_cells = pos0 + n;
+        const uint32_t need_mp = static_cast<uint32_t>((end_cells + static_cast<int>(kTokensPerPage) - 1) / static_cast<int>(kTokensPerPage));
+        if (static_cast<size_t>(need_mp) * kQsaPagesPerMacro > pt_stride_) {
+            err = "OOM_KV_PAGES pos=" + std::to_string(end_cells) + " exceeds max_ctx=" + std::to_string(max_ctx_);
+            return false;
+        }
+        const auto& sp = slot_pages_[static_cast<size_t>(slot)];
+        const uint32_t delta_new = need_mp > sp.size() ? (need_mp - static_cast<uint32_t>(sp.size())) : 0;
+        const uint32_t mp_lo = static_cast<uint32_t>(pos0) / kTokensPerPage;
+        const uint32_t mp_hi = static_cast<uint32_t>(end_cells - 1) / kTokensPerPage;
+        uint32_t delta_cow = 0;
+        for (uint32_t mp = mp_lo; mp <= mp_hi && mp < sp.size(); ++mp) {
+            if (pages_[sp[mp]].ref_count > 1) ++delta_cow;
+        }
+        const uint32_t total_need = delta_new + delta_cow;
+        if (total_need > free_list_.size()) {
+            err = "OOM_KV_PAGES need=" + std::to_string(total_need) + " free=" + std::to_string(free_list_.size()) +
+                  " max=" + std::to_string(max_macro_pages_);
+            return false;
+        }
+        if (delta_new > 0 && !ensure_slot_cells(slot, end_cells, stream, err)) return false;
+        for (uint32_t mp = mp_lo; mp <= mp_hi && mp < slot_pages_[static_cast<size_t>(slot)].size(); ++mp) {
+            if (!ensure_writable_page(slot, mp, stream, err)) return false;
+        }
+        return true;
+    }
+
+    // Atomically allocate exactly `n_pages` fresh physical macro-pages for `slot` (used by KV_LOAD).
+    // Fails cleanly with OOM_KV_PAGES without mutating `slot` if free + reclaimable < n_pages.
+    bool alloc_slot_pages(int slot, uint32_t n_pages, cudaStream_t stream, std::string& err) {
+        if (!active() || slot < 0 || slot >= n_slots_) {
+            err = "StrixRadixPagedArena: invalid slot";
+            return false;
+        }
+        if (static_cast<size_t>(n_pages) * kQsaPagesPerMacro > pt_stride_) {
+            err = "OOM_KV_PAGES pages=" + std::to_string(n_pages) + " exceeds max_ctx=" + std::to_string(max_ctx_);
+            return false;
+        }
+        uint32_t reclaimable = 0;
+        for (uint32_t pid : slot_pages_[static_cast<size_t>(slot)]) {
+            if (pages_[pid].ref_count == 1) ++reclaimable;
+        }
+        if (n_pages > free_list_.size() + reclaimable) {
+            err = "OOM_KV_PAGES need=" + std::to_string(n_pages) +
+                  " free=" + std::to_string(free_list_.size() + reclaimable) +
+                  " max=" + std::to_string(max_macro_pages_);
+            return false;
+        }
+        cudaStreamSynchronize(stream);
+        release_slot(slot, stream);
+        if (n_pages == 0) {
+            cudaStreamSynchronize(stream);
+            return true;
+        }
+        return ensure_slot_cells(slot, static_cast<int>(n_pages * kTokensPerPage), stream, err);
     }
 
     // Release all macro-pages of a slot back to the internal UMA freelist (0 hipMemUnmap calls!)
@@ -253,6 +379,93 @@ public:
         if (n_old > 0) {
             cudaMemsetAsync(slot_page_table(slot), 0xFF, n_old * kQsaPagesPerMacro * sizeof(int32_t), stream);
         }
+    }
+
+    // Free macro-pages strictly past ceil(new_pos / 64) back to the O(1) freelist, respecting CoW refcounts.
+    bool truncate_slot(int slot, int new_pos, cudaStream_t stream, std::string& err, uint32_t* freed_out = nullptr) {
+        if (freed_out) *freed_out = 0;
+        if (!active() || slot < 0 || slot >= n_slots_) {
+            err = "StrixRadixPagedArena: invalid slot";
+            return false;
+        }
+        if (new_pos < 0 || new_pos > max_ctx_) {
+            err = "StrixRadixPagedArena: new_pos out of range";
+            return false;
+        }
+        auto& sp = slot_pages_[static_cast<size_t>(slot)];
+        const uint32_t keep_mp = static_cast<uint32_t>((new_pos + static_cast<int>(kTokensPerPage) - 1) / static_cast<int>(kTokensPerPage));
+        const uint32_t old_mp = static_cast<uint32_t>(sp.size());
+        if (keep_mp < old_mp) {
+            cudaStreamSynchronize(stream);
+            uint32_t freed = 0;
+            for (uint32_t mp = keep_mp; mp < old_mp; ++mp) {
+                const uint32_t pid = sp[mp];
+                if (pages_[pid].ref_count == 0) continue;
+                pages_[pid].ref_count -= 1;
+                if (pages_[pid].ref_count == 0) {
+                    if (pages_[pid].prefix_hash != 0) {
+                        auto it = radix_cache_.find(pages_[pid].prefix_hash);
+                        if (it != radix_cache_.end() && it->second == pid) radix_cache_.erase(it);
+                        pages_[pid].prefix_hash = 0;
+                    }
+                    free_list_.push_back(pid);
+                    ++freed;
+                }
+            }
+            sp.resize(keep_mp);
+            const size_t clear_n = static_cast<size_t>(old_mp - keep_mp) * kQsaPagesPerMacro;
+            cudaError_t ce = cudaMemsetAsync(slot_page_table(slot) + static_cast<size_t>(keep_mp) * kQsaPagesPerMacro,
+                                             0xFF, clear_n * sizeof(int32_t), stream);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+            if (ce != cudaSuccess) {
+                err = std::string("StrixRadixPagedArena: truncate page_table clear failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            if (freed_out) *freed_out = freed;
+        }
+        // If new_pos leaves the final retained page partial and unshared, drop any stale radix_cache entry for it.
+        if (keep_mp > 0 && (new_pos % static_cast<int>(kTokensPerPage)) != 0 && keep_mp <= sp.size()) {
+            const uint32_t tail_pid = sp[keep_mp - 1];
+            if (pages_[tail_pid].ref_count == 1 && pages_[tail_pid].prefix_hash != 0) {
+                auto it = radix_cache_.find(pages_[tail_pid].prefix_hash);
+                if (it != radix_cache_.end() && it->second == tail_pid) radix_cache_.erase(it);
+                pages_[tail_pid].prefix_hash = 0;
+            }
+        }
+        return true;
+    }
+
+    // CoW-fork all mapped macro-pages from `src_slot` into `dst_slot` (zero KV copy; increments ref_count).
+    bool fork_slot(int src_slot, int dst_slot, cudaStream_t stream, std::string& err, uint32_t* shared_out = nullptr) {
+        if (shared_out) *shared_out = 0;
+        if (!active() || src_slot < 0 || src_slot >= n_slots_ || dst_slot < 0 || dst_slot >= n_slots_ || src_slot == dst_slot) {
+            err = "StrixRadixPagedArena: invalid fork slots";
+            return false;
+        }
+        cudaStreamSynchronize(stream);
+        release_slot(dst_slot, stream);
+        const auto& src_sp = slot_pages_[static_cast<size_t>(src_slot)];
+        auto& dst_sp = slot_pages_[static_cast<size_t>(dst_slot)];
+        dst_sp.assign(src_sp.begin(), src_sp.end());
+        for (uint32_t pid : dst_sp) {
+            pages_[pid].ref_count += 1;
+        }
+        if (!dst_sp.empty()) {
+            const size_t copy_bytes = dst_sp.size() * kQsaPagesPerMacro * sizeof(int32_t);
+            cudaError_t ce = cudaMemcpyAsync(slot_page_table(dst_slot), slot_page_table(src_slot),
+                                             copy_bytes, cudaMemcpyDeviceToDevice, stream);
+            if (ce != cudaSuccess) {
+                err = std::string("StrixRadixPagedArena: fork page_table D2D failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+        }
+        cudaError_t se = cudaStreamSynchronize(stream);
+        if (se != cudaSuccess) {
+            err = std::string("StrixRadixPagedArena: fork sync failed: ") + cudaGetErrorString(se);
+            return false;
+        }
+        if (shared_out) *shared_out = static_cast<uint32_t>(dst_sp.size());
+        return true;
     }
 
     // Register full 64-token prefix pages of `slot` into the CoW radix cache (called after prompt prefill completes)
@@ -289,7 +502,7 @@ public:
             return true;
         }
         if (free_list_.empty()) {
-            err = "StrixRadixPagedArena: out of physical pages during CoW fork";
+            err = "OOM_KV_PAGES need=1 free=0 max=" + std::to_string(max_macro_pages_) + " (CoW)";
             return false;
         }
         const uint32_t new_pid = free_list_.back();
@@ -306,12 +519,15 @@ public:
                                 base + static_cast<size_t>(old_pid) * chunk, chunk, cudaMemcpyDeviceToDevice, stream);
             }
         }
-        int32_t patch[kQsaPagesPerMacro];
         const int32_t base_qsa = static_cast<int32_t>(new_pid * kQsaPagesPerMacro);
-        for (uint32_t j = 0; j < kQsaPagesPerMacro; ++j) patch[j] = base_qsa + static_cast<int32_t>(j);
-        cudaStreamSynchronize(stream);
-        cudaMemcpy(slot_page_table(slot) + static_cast<size_t>(logical_mp) * kQsaPagesPerMacro,
-                   patch, sizeof(patch), cudaMemcpyHostToDevice);
+        for (uint32_t j = 0; j < kQsaPagesPerMacro; ++j) pt_stage_[j] = base_qsa + static_cast<int32_t>(j);
+        cudaError_t ce = cudaMemcpyAsync(slot_page_table(slot) + static_cast<size_t>(logical_mp) * kQsaPagesPerMacro,
+                                         pt_stage_.data(), kQsaPagesPerMacro * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+        if (ce != cudaSuccess) {
+            err = std::string("StrixRadixPagedArena: CoW page_table H2D failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
         return true;
     }
 
@@ -328,6 +544,7 @@ private:
     std::vector<PageEntry> pages_;
     std::vector<uint32_t> free_list_;
     std::vector<std::vector<uint32_t>> slot_pages_;
+    std::vector<int32_t> pt_stage_;
     std::unordered_map<uint64_t, uint32_t> radix_cache_;
 };
 

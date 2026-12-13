@@ -27,12 +27,13 @@ namespace strata::q4lite {
 inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx, S = E.slots();
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d image_solo=1 loop=0 batch_slots=%d%s",
-          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, S, cfg.extra_info.c_str());
+    const Q4Engine::KvStats kvs0 = E.kv_stats();
+    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d image_solo=1 loop=0 batch_slots=%d kv_pages=%u%s",
+          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, S, kvs0.max_pages, cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
 
     bool mm_dirty = false;   // the engine's M-RoPE table holds a picture request's positions (picture requests run alone, as the single request)
-    enum class St { Idle, Prefill, Decode };
+    enum class St { Idle, Prefill, Decode, HPrefill, HDecode };
     struct Sl {
         St st = St::Idle;
         GenReq q;
@@ -42,11 +43,17 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         std::mt19937_64 rng;
         double t_prompt0 = 0, t_dec0 = 0, prompt_ms = 0;
         std::vector<float> lg;      // the logits of the prompt's last token (the first token)
+        bool has_lg = false;        // harness mode: lg holds valid next-token logits for current slot pos
         bool stop_req = false;
         bool co = false;            // BCO: the prompt is being read for a BGEN that comes later (no request yet)
         std::vector<float> colg;    // the logits of a BCO prompt's last token, kept for that BGEN (valid while the slot holds exactly that prompt: colg_ok)
         bool colg_ok = false;
         std::string held;           // a BGEN that arrived while the slot was still reading its BCO prompt
+        std::vector<int> stop_ids;  // harness DECODE stop=... overrides
+        bool final_commit = false;  // harness DECODE: commit final emitted token before emitting DONE
+        const char* finish_reason = "length";
+        MmPrompt h_mp;
+        bool h_mm_req = false;
     };
     std::vector<Sl> sl(S);
     std::deque<int> adm;            // slots being read, oldest first
@@ -57,7 +64,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
-    auto any_decode = [&]() { for (const Sl& s : sl) if (s.st == St::Decode) return true; return false; };
+    auto any_decode = [&]() { for (const Sl& s : sl) if (s.st == St::Decode || s.st == St::HDecode) return true; return false; };
     auto any_busy = [&]() { for (const Sl& s : sl) if (s.st != St::Idle) return true; return false; };
 
     // ---- the single request (GEN): slot 0, the engine's graph decode, MTP when loaded (the loop of q4_serve.hpp, on slot 0's conversation)
@@ -291,10 +298,16 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (l.rfind("BGEN ", 0) == 0) {
             const int k = std::atoi(l.c_str() + 5);
             if (k >= 0 && k < S && sl[k].st == St::Prefill && sl[k].co) { sl[k].held = l; return 0; }   // the slot is still reading its BCO prompt: the BGEN follows it
+            if (k >= 0 && k < S) sl[k].has_lg = false;
             admit(l, false);
             return 0;
         }
-        if (l.rfind("BCO ", 0) == 0) { admit(l, true); return 0; }
+        if (l.rfind("BCO ", 0) == 0) {
+            const int k = std::atoi(l.c_str() + 4);
+            if (k >= 0 && k < S) sl[k].has_lg = false;
+            admit(l, true);
+            return 0;
+        }
         if (l.rfind("BSTOP ", 0) == 0) {
             const int k = std::atoi(l.c_str() + 6);
             if (k >= 0 && k < S) sl[k].stop_req = true;
@@ -303,14 +316,249 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (l.rfind("BYIELD ", 0) == 0) return 0;   // (a prompt being read does not give way: it finishes)
         if (l.rfind("GEN ", 0) == 0) {
             if (any_busy()) { proto("ERR GEN: batch slots busy"); return 0; }
+            sl[0].has_lg = false;
             return solo(l) ? 2 : 0;
         }
-        proto("ERR expected: GEN / BGEN / BSTOP <slot> / STOP / QUIT");
+
+        // ---- Track 3 Harness IPC protocol commands
+        HarnessCmd cmd;
+        std::string perr;
+        if (!parse_harness_cmd(l, cmd, perr)) {
+            proto("ERR %s", perr.c_str());
+            return 0;
+        }
+        if (cmd.kind == HarnessCmdKind::Quit) return 1;
+        if (cmd.kind == HarnessCmdKind::MemStats) { emit_mem_stats(E, cfg); return 0; }
+        if (cmd.kind == HarnessCmdKind::VisionStatus) { emit_vision_status(cfg); return 0; }
+        if (cmd.kind == HarnessCmdKind::Stop) {
+            if (cmd.slot < 0) {
+                for (Sl& s : sl) if (s.st != St::Idle) s.stop_req = true;
+            } else if (cmd.slot < S) {
+                sl[cmd.slot].stop_req = true;
+            } else {
+                proto("ERR STOP: slot %d out of range", cmd.slot);
+            }
+            return 0;
+        }
+        if (cmd.kind == HarnessCmdKind::SlotFork) {
+            const int src = cmd.slot, dst = cmd.dst_slot;
+            if (src < 0 || src >= S || dst < 0 || dst >= S || src == dst) {
+                proto("ERR SLOT_FORK: invalid slots %d -> %d (slots=%d)", src, dst, S);
+                return 0;
+            }
+            if (sl[src].st != St::Idle || sl[dst].st != St::Idle) {
+                proto("ERR SLOT_FORK: slot busy");
+                return 0;
+            }
+            uint32_t shared = 0;
+            std::string ferr;
+            if (!E.fork_slot(src, dst, shared, ferr)) { emit_cmd_err("SLOT_FORK", ferr); return 0; }
+            sl[dst].tok = sl[src].tok;
+            sl[dst].fed = E.slot_pos(dst);
+            sl[dst].lg = sl[src].lg;
+            sl[dst].has_lg = sl[src].has_lg;
+            sl[dst].colg_ok = false;
+            sl[dst].colg.clear();
+            if (dst == 0 && spec) spec->reset();
+            proto("OK SLOT_FORK %d %d %u", src, dst, shared);
+            return 0;
+        }
+        const int k = cmd.slot;
+        if (k < 0 || k >= S) {
+            proto("ERR slot %d out of range (slots=%d)", k, S);
+            return 0;
+        }
+        Sl& s = sl[k];
+        if (s.st != St::Idle) {
+            proto("ERR slot %d busy", k);
+            return 0;
+        }
+        if (cmd.kind == HarnessCmdKind::SlotReset) {
+            E.reset_slot(k);
+            s.tok.clear();
+            s.fed = 0;
+            s.lg.clear();
+            s.has_lg = false;
+            s.colg_ok = false;
+            s.colg.clear();
+            if (k == 0 && spec) spec->reset();
+            proto("OK SLOT_RESET %d", k);
+            return 0;
+        }
+        if (cmd.kind == HarnessCmdKind::SlotTruncate) {
+            uint32_t freed = 0;
+            std::string terr;
+            if (!E.truncate_slot(k, cmd.new_pos, freed, terr)) { emit_cmd_err("SLOT_TRUNCATE", terr); return 0; }
+            s.fed = cmd.new_pos;
+            if (static_cast<int>(s.tok.size()) > s.fed) s.tok.resize(static_cast<size_t>(s.fed));
+            s.has_lg = false;
+            s.colg_ok = false;
+            if (k == 0 && spec) spec->reset();
+            proto("OK SLOT_TRUNCATE %d %d %u", k, cmd.new_pos, freed);
+            return 0;
+        }
+        if (cmd.kind == HarnessCmdKind::GdnSave) {
+            uint64_t bytes = 0;
+            double ms = 0.0;
+            std::string serr;
+            if (!E.gdn_save(k, cmd.path, bytes, ms, serr)) { emit_cmd_err("GDN_SAVE", serr); return 0; }
+            proto("OK GDN_SAVE %d %llu %.2f", k, static_cast<unsigned long long>(bytes), ms);
+            return 0;
+        }
+        if (cmd.kind == HarnessCmdKind::GdnLoad) {
+            int pos = 0;
+            uint64_t bytes = 0;
+            double ms = 0.0;
+            std::string lerr;
+            if (!E.gdn_load(k, cmd.path, pos, bytes, ms, lerr)) { emit_cmd_err("GDN_LOAD", lerr); return 0; }
+            s.fed = pos;
+            s.tok.clear();
+            s.has_lg = false;
+            s.colg_ok = false;
+            if (k == 0 && spec) spec->reset();
+            proto("OK GDN_LOAD %d %d %.2f", k, pos, ms);
+            return 0;
+        }
+        if (cmd.kind == HarnessCmdKind::KvSave) {
+            uint32_t written = 0, total = 0;
+            uint64_t bytes = 0;
+            double ms = 0.0;
+            std::string serr;
+            if (!E.kv_save(k, cmd.path, cmd.from_page, written, total, bytes, ms, serr)) { emit_cmd_err("KV_SAVE", serr); return 0; }
+            proto("OK KV_SAVE %d %u %u %llu %.2f", k, written, total, static_cast<unsigned long long>(bytes), ms);
+            return 0;
+        }
+        if (cmd.kind == HarnessCmdKind::KvLoad) {
+            uint32_t loaded = 0;
+            int pos = 0;
+            uint64_t bytes = 0;
+            double ms = 0.0;
+            std::string lerr;
+            if (!E.kv_load(k, cmd.path, cmd.pages, loaded, pos, bytes, ms, lerr)) { emit_cmd_err("KV_LOAD", lerr); return 0; }
+            s.fed = pos;
+            s.tok.clear();
+            s.has_lg = false;
+            s.colg_ok = false;
+            if (k == 0 && spec) spec->reset();
+            proto("OK KV_LOAD %d %u %d %.2f", k, loaded, pos, ms);
+            return 0;
+        }
+        if (cmd.kind == HarnessCmdKind::Prefill) {
+            GenReq pq;
+            pq.ids = std::move(cmd.ids);
+            pq.images = std::move(cmd.images);
+            pq.has_image = !pq.images.empty();
+            if (pq.has_image && any_busy()) { proto("ERR image: batch slots busy"); return 0; }
+            const double t_pic0 = now_s();
+            MmPrompt mp;
+            const int pr = pictures_prepare(E, cfg, pq, mp);
+            if (pr < 0) return 0;
+            const bool mm_req = pr > 0;
+            if (mm_req) {
+                std::string e2;
+                bool mf = false;
+                mm_table_for(E, true, mp, mm_dirty, e2, mf);
+                if (mf) { proto("ERR image: %s", e2.c_str()); return 2; }
+            } else if (mm_dirty) {
+                std::string e2;
+                bool mf = false;
+                const MmPrompt none;
+                mm_table_for(E, false, none, mm_dirty, e2, mf);
+                if (mf) { proto("ERR image: %s", e2.c_str()); return 2; }
+                E.reset_slot(0);
+                sl[0].tok.clear(); sl[0].fed = 0; sl[0].has_lg = false; sl[0].colg_ok = false;
+            }
+            const int N = static_cast<int>(pq.ids.size());
+            if (N == 0) { proto("ERR PREFILL: empty prompt"); return 0; }
+            for (int t : pq.ids) if (t < 0 || t >= V) { proto("ERR PREFILL: token id out of range (vocab %d)", V); return 0; }
+            const int cur_pos = E.slot_pos(k);
+            if (cur_pos + N > max_ctx) { proto("ERR PREFILL: prompt exceeds context (%d + %d > %d)", cur_pos, N, max_ctx); return 0; }
+            std::string kerr;
+            if (!E.ensure_slot_kv(k, cur_pos, N, kerr)) { emit_cmd_err("PREFILL", kerr); return 0; }
+            in.clear_slot_stop(k);
+            in.stop.store(false);
+            s.q = std::move(pq);
+            s.T0 = N;
+            s.goal = N;
+            s.start = 0;
+            s.done = 0;
+            s.t_prompt0 = mm_req ? t_pic0 : now_s();
+            s.stop_req = false;
+            s.co = false;
+            s.has_lg = false;
+            s.colg_ok = false;
+            s.h_mm_req = mm_req;
+            s.h_mp = std::move(mp);
+            s.lg.clear();
+            s.st = St::HPrefill;
+            if (k == 0 && spec) spec->reset();
+            adm.push_back(k);
+            return 0;
+        }
+        if (cmd.kind == HarnessCmdKind::Decode) {
+            if (!s.has_lg) {
+                if (!E.slot_has_xlast(k)) { proto("ERR DECODE: slot %d has no prefilled state", k); return 0; }
+                std::string herr;
+                if (!E.eval_slot_head(k, &s.lg, nullptr, herr)) { emit_cmd_err("DECODE", herr); return 0; }
+                s.has_lg = true;
+            }
+            in.clear_slot_stop(k);
+            in.stop.store(false);
+            s.q = GenReq{};
+            s.q.max_new = cmd.max_new;
+            s.q.temperature = cmd.temperature;
+            s.q.top_p = cmd.top_p;
+            s.q.min_p = cmd.min_p;
+            s.q.top_k = cmd.top_k;
+            s.q.seed = cmd.seed;
+            s.rng.seed(cmd.seed ? cmd.seed : std::random_device{}());
+            s.stop_ids = std::move(cmd.stop_ids);
+            s.t_dec0 = now_s();
+            s.stop_req = false;
+            s.final_commit = false;
+            s.finish_reason = "length";
+            s.made = 0;
+            const int room = std::max(0, max_ctx - E.slot_pos(k));
+            s.limit = std::min(cmd.max_new, room);
+            if (s.limit <= 0) {
+                proto("DONE %d 0 0.0 length", k);
+                return 0;
+            }
+            if (s.lg.size() < static_cast<size_t>(V) || !finite_row(s.lg.data(), V)) {
+                s.tok.clear(); s.fed = 0; s.has_lg = false; E.reset_slot(k);
+                proto("DONE %d 0 0.0 nonfinite", k);
+                return 0;
+            }
+            const int next = pick(s.lg.data(), V, s.q, s.rng);
+            s.tok.push_back(next);
+            s.made = 1;
+            proto("T %d %d", k, next);
+            const bool stopped = is_stop_tok(next, cfg.eos, s.stop_ids);
+            const bool cancelled = in.slot_stopped(k);
+            const bool done_after = stopped || cancelled || s.made >= s.limit;
+            s.has_lg = false;
+            if (done_after) {
+                s.finish_reason = stopped ? "stop" : (cancelled ? "cancel" : "length");
+                if (E.slot_pos(k) < max_ctx) {
+                    s.final_commit = true;
+                    s.pending = next;
+                    s.st = St::HDecode;
+                } else {
+                    proto("DONE %d %d %.1f %s", k, s.made, (now_s() - s.t_dec0) * 1000.0, s.finish_reason);
+                }
+            } else {
+                s.pending = next;
+                s.st = St::HDecode;
+            }
+            return 0;
+        }
+        proto("ERR unsupported command");
         return 0;
     };
 
     std::vector<int> rows, ids, am, jk, jn, jw, jids;
     std::vector<float> lgall, jl;
+    std::vector<const float*> hcrow;
     for (;;) {
         // ---- lines: block when there is nothing to run, otherwise take what has arrived
         if (!any_busy()) {
@@ -333,16 +581,18 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         // decoding, `pass` is cfg.chunk and nothing below changes - so the decode step below comes every N prompt tokens)
         const int pass = cfg.prefill_yield_tokens > 0 ? strata::program::prefill_yield::q4_pass_tokens(cfg.chunk, cfg.prefill_yield_tokens, cfg.prefill_yield_exact, any_decode())
                                                       : cfg.chunk;
-        if (adm.size() > 1 || (adm.size() == 1 && sl[adm.front()].co)) {
-            // several prompts at once (BGEN / BCO lines that arrived together): ONE pass over the rows of all of them, so every routed expert and dense weight is read once for all the prompts.
+        bool any_adm_mm = false;
+        for (int ak : adm) if (sl[ak].h_mm_req) any_adm_mm = true;
+        if (!any_adm_mm && (adm.size() > 1 || (adm.size() == 1 && sl[adm.front()].co))) {
+            // several prompts at once (BGEN / BCO / PREFILL lines that arrived together): ONE pass over the rows of all of them, so every routed expert and dense weight is read once for all the prompts.
             // The pass holds at most one chunk of rows; the shortest remainders are served in full, the longer ones share what is left.
             std::vector<int> order(adm.begin(), adm.end());
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sl[a].goal - sl[a].done < sl[b].goal - sl[b].done; });
-            int left = pass, cnt = static_cast<int>(order.size());
+            int left = pass, cnt_rem = static_cast<int>(order.size());
             jk.clear(); jn.clear(); jw.clear(); jids.clear();
             for (int k : order) {
                 const Sl& s = sl[k];
-                const int share = std::max(1, left / cnt--);
+                const int share = std::max(1, left / cnt_rem--);
                 const int take = std::min(std::min(s.goal - s.done, share), left);
                 if (take < 1) continue;
                 left -= take;
@@ -359,9 +609,30 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             for (size_t j = 0; j < jk.size(); ++j) {
                 const int k = jk[j];
                 Sl& s = sl[k];
+                const int old_done = s.done;
                 s.done += jn[j];
-                s.fed = s.done;
-                const float* row = jw[j] ? jl.data() + static_cast<size_t>(lr++) * V : nullptr;
+                s.fed = E.slot_pos(k);
+                const int lr_idx = jw[j] ? lr++ : -1;
+                const float* row = lr_idx >= 0 ? jl.data() + static_cast<size_t>(lr_idx) * V : nullptr;
+                if (s.st == St::HPrefill) {
+                    E.update_slot_prefix_hash(k, s.q.ids.data() + old_done, jn[j]);
+                    s.tok.insert(s.tok.end(), s.q.ids.begin() + old_done, s.q.ids.begin() + s.done);
+                    s.prompt_ms = (tnow - s.t_prompt0) * 1000.0;
+                    proto("PP %d %d %.0f %.1f", s.done, s.T0, s.prompt_ms, s.done / std::max(1e-9, s.prompt_ms / 1000.0));
+                    if (jw[j]) {
+                        s.lg.assign(row, row + V);
+                        if (!E.save_slot_xlast(k, lr_idx, err)) { proto("ERR xlast: %s", err.c_str()); return 1; }
+                        s.has_lg = true;
+                        s.st = St::Idle;
+                        adm.erase(std::find(adm.begin(), adm.end(), k));
+                        proto("PREFILLED %d %d %.1f %.1f", k, s.fed, s.prompt_ms, s.T0 / std::max(1e-9, s.prompt_ms / 1000.0));
+                    } else if (s.stop_req || in.slot_stopped(k)) {
+                        s.st = St::Idle;
+                        adm.erase(std::find(adm.begin(), adm.end(), k));
+                        proto("DONE %d 0 %.1f cancel", k, s.prompt_ms);
+                    }
+                    continue;
+                }
                 if (s.co) {
                     if (!jw[j]) continue;
                     s.colg.assign(row, row + V);
@@ -387,27 +658,80 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             const int n = std::min(pass, s.T0 - s.done);
             const bool last = s.done + n >= s.T0;
             if (!last) E.hint_next(s.q.ids.data() + s.done + n, std::min(pass, s.T0 - s.done - n));
+            if (s.st == St::HPrefill && s.h_mm_req) chunk_rows(E, s.h_mp, s.done, n, hcrow);
             s.lg.clear();
-            if (!E.forward(s.q.ids.data() + s.done, n, last ? 1 : 0, last ? &s.lg : nullptr, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
-            s.done += n;
-            s.fed = s.done;
-            s.prompt_ms = (now_s() - s.t_prompt0) * 1000.0;
-            proto("PP %d %d %.0f %.1f", s.done, s.T0, s.prompt_ms, (s.done - s.start) / std::max(1e-9, s.prompt_ms / 1000.0));
-            if (last) finish_admission(k, false);
-            else if (in.stop.load() || s.stop_req) { in.stop.store(false); finish_admission(k, true); }
+            if (!E.forward(s.q.ids.data() + s.done, n, last ? 1 : 0, last ? &s.lg : nullptr, err)) {
+                if (s.st == St::HPrefill && is_oom_kv_err(err)) {
+                    proto("ERR %s", err.c_str());
+                    s.st = St::Idle;
+                    s.h_mm_req = false;
+                    adm.erase(std::find(adm.begin(), adm.end(), k));
+                } else {
+                    proto("ERR forward: %s", err.c_str());
+                    return 1;
+                }
+            } else if (s.st == St::HPrefill) {
+                E.update_slot_prefix_hash(k, s.q.ids.data() + s.done, n);
+                s.tok.insert(s.tok.end(), s.q.ids.begin() + s.done, s.q.ids.begin() + s.done + n);
+                if (last) {
+                    if (!E.save_slot_xlast(k, 0, err)) { proto("ERR xlast: %s", err.c_str()); return 1; }
+                    s.has_lg = true;
+                }
+                s.done += n;
+                s.fed = E.slot_pos(k);
+                s.prompt_ms = (now_s() - s.t_prompt0) * 1000.0;
+                proto("PP %d %d %.0f %.1f", s.done, s.T0, s.prompt_ms, s.done / std::max(1e-9, s.prompt_ms / 1000.0));
+                if (last) {
+                    s.st = St::Idle;
+                    s.h_mm_req = false;
+                    adm.erase(std::find(adm.begin(), adm.end(), k));
+                    proto("PREFILLED %d %d %.1f %.1f", k, s.fed, s.prompt_ms, s.T0 / std::max(1e-9, s.prompt_ms / 1000.0));
+                } else if (s.stop_req || in.slot_stopped(k)) {
+                    in.stop.store(false);
+                    s.st = St::Idle;
+                    s.h_mm_req = false;
+                    adm.erase(std::find(adm.begin(), adm.end(), k));
+                    proto("DONE %d 0 %.1f cancel", k, s.prompt_ms);
+                }
+            } else {
+                s.done += n;
+                s.fed = s.done;
+                s.prompt_ms = (now_s() - s.t_prompt0) * 1000.0;
+                proto("PP %d %d %.0f %.1f", s.done, s.T0, s.prompt_ms, (s.done - s.start) / std::max(1e-9, s.prompt_ms / 1000.0));
+                if (last) finish_admission(k, false);
+                else if (in.stop.load() || s.stop_req) { in.stop.store(false); finish_admission(k, true); }
+            }
         }
 
-        // ---- one decode step for every decoding slot
+        // ---- one decode step for every decoding slot (both legacy BGEN and harness DECODE)
         rows.clear();
         ids.clear();
         bool need_lg = false;
         for (int k = 0; k < S; ++k) {
             Sl& s = sl[k];
-            if (s.st != St::Decode) continue;
-            if (s.stop_req) { end_slot(k, "cancel"); continue; }
-            rows.push_back(k);
-            ids.push_back(s.pending);
-            need_lg = need_lg || s.q.temperature > 0.0f || s.q.has_penalty();
+            if (s.st != St::Decode && s.st != St::HDecode) continue;
+            if (s.st == St::Decode) {
+                if (s.stop_req) { end_slot(k, "cancel"); continue; }
+                rows.push_back(k);
+                ids.push_back(s.pending);
+                need_lg = need_lg || s.q.temperature > 0.0f || s.q.has_penalty();
+            } else {
+                if (!s.final_commit && (s.stop_req || in.slot_stopped(k))) {
+                    s.final_commit = true;
+                    s.finish_reason = "cancel";
+                }
+                std::string kerr;
+                if (!E.ensure_slot_kv(k, E.slot_pos(k), 1, kerr)) {
+                    emit_cmd_err("DECODE", kerr);
+                    proto("DONE %d %d %.1f oom", k, s.made, (now_s() - s.t_dec0) * 1000.0);
+                    s.st = St::Idle;
+                    s.final_commit = false;
+                    continue;
+                }
+                rows.push_back(k);
+                ids.push_back(s.pending);
+                need_lg = need_lg || (!s.final_commit && (s.q.temperature > 0.0f || s.q.has_penalty()));
+            }
         }
         if (rows.empty()) continue;
         const int B = static_cast<int>(rows.size());
@@ -418,6 +742,59 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             const int k = rows[r];
             Sl& s = sl[k];
             s.fed = E.slot_pos(k);
+            if (s.st == St::HDecode) {
+                if (!E.save_slot_xlast(k, r, err)) { proto("ERR xlast: %s", err.c_str()); return 1; }
+                E.update_slot_prefix_hash(k, &ids[r], 1);
+                if (s.final_commit) {
+                    if (need_lg) {
+                        float* row = lgall.data() + static_cast<size_t>(r) * V;
+                        s.lg.assign(row, row + V);
+                        s.has_lg = true;
+                    } else {
+                        s.has_lg = false;
+                    }
+                    proto("DONE %d %d %.1f %s", k, s.made, (now_s() - s.t_dec0) * 1000.0, s.finish_reason);
+                    s.st = St::Idle;
+                    s.final_commit = false;
+                    continue;
+                }
+                int next = am[r];
+                if (need_lg && (s.q.temperature > 0.0f || s.q.has_penalty())) {
+                    float* row = lgall.data() + static_cast<size_t>(r) * V;
+                    if (!finite_row(row, V)) {
+                        s.tok.clear(); s.fed = 0; s.has_lg = false; E.reset_slot(k);
+                        proto("DONE %d %d %.1f nonfinite", k, s.made, (now_s() - s.t_dec0) * 1000.0);
+                        s.st = St::Idle;
+                        continue;
+                    }
+                    apply_penalties(row, V, s.q, s.tok, cnt);
+                    next = pick(row, V, s.q, s.rng);
+                } else if (next < 0 || next >= V) {
+                    s.tok.clear(); s.fed = 0; s.has_lg = false; E.reset_slot(k);
+                    proto("DONE %d %d %.1f nonfinite", k, s.made, (now_s() - s.t_dec0) * 1000.0);
+                    s.st = St::Idle;
+                    continue;
+                }
+                s.tok.push_back(next);
+                ++s.made;
+                proto("T %d %d", k, next);
+                const bool stopped = is_stop_tok(next, cfg.eos, s.stop_ids);
+                const bool cancelled = s.stop_req || in.slot_stopped(k);
+                if (stopped || cancelled || s.made >= s.limit) {
+                    s.finish_reason = stopped ? "stop" : (cancelled ? "cancel" : "length");
+                    if (E.slot_pos(k) < max_ctx) {
+                        s.final_commit = true;
+                        s.pending = next;
+                    } else {
+                        proto("DONE %d %d %.1f %s", k, s.made, (now_s() - s.t_dec0) * 1000.0, s.finish_reason);
+                        s.st = St::Idle;
+                        s.final_commit = false;
+                    }
+                } else {
+                    s.pending = next;
+                }
+                continue;
+            }
             int next = am[r];
             if (need_lg && (s.q.temperature > 0.0f || s.q.has_penalty())) {
                 float* row = lgall.data() + static_cast<size_t>(r) * V;

@@ -41,7 +41,6 @@ public:
         as_.nh = c.n_head; as_.nkv = c.n_kv; as_.hd = c.head_dim; as_.n_rot = c.rope_dim;
         as_.ixh = c.ix_heads; as_.ixd = c.ix_dim; as_.ixb = c.ix_group; as_.ix_budget = c.ix_budget;
         maxn_ = std::max(opt.max_tokens, kGdnVerifyMax);
-        max_ctx_ = (opt.max_ctx + 3) / 4 * 4;
         D_ = c.D;
         const int nl = c.n_layers;
         // --parallel: S_ batch slots, each with its own GDN / conv / KV state (state index = il + slot * nl)
@@ -54,13 +53,23 @@ public:
         use_halo_ = halo_q4_on(opt.device);
         use_batched_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_BATCH_MIXERS", true);
         use_gdn_bf16_ = (S_ >= 2) && gdn_bf16_enabled();
-        use_radix_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_PAGED_KV", true) && S_ >= 2;
+        const char* paged_env = std::getenv("Q4_PAGED_KV");
+        const bool paged_env_ok = !(paged_env && (paged_env[0] == '0' || paged_env[0] == 'f' || paged_env[0] == 'F' || paged_env[0] == 'n' || paged_env[0] == 'N'));
+        use_radix_ = (opt.use_paged_kv && paged_env_ok && S_ >= 1) ||
+                     (use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_PAGED_KV", true) && S_ >= 2);
+        max_ctx_ = use_radix_ ? ((opt.max_ctx + 63) / 64 * 64) : ((opt.max_ctx + 3) / 4 * 4);
         int n_g = 0, n_a = 0;
-        for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
+        gdn_layers_.clear();
+        attn_layers_.clear();
+        for (int il = 0; il < nl; ++il) {
+            if (c.is_full[il]) { attn_layers_.push_back(il); ++n_a; }
+            else { gdn_layers_.push_back(il); ++n_g; }
+        }
         int kv_fmt = opt.kv_format;
         if (halo_q4_fast(opt.device) && S_ >= 2) {
             kv_fmt = StrixRadixPagedArena::pick_kv_format_for_budget(as_, n_a, S_, max_ctx_, kv_fmt, opt.device);
         }
+        kv_fmt_ = kv_fmt;
         if (!attn_set_kv_format(kv_fmt)) { err = "unknown --kv format"; return false; }
         if (!attn_global_init(as_, max_ctx_, err)) return false;
         global_ = true;
@@ -81,6 +90,8 @@ public:
                             al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4));
         max_ver_n_ = kGdnVerifyMax;
         const size_t gdn_st_b = use_gdn_bf16_ ? gdn_state_bytes_bf16(gs_) : gdn_state_bytes(gs_);
+        gdn_st_bytes_per_layer_ = gdn_st_b;
+        gdn_arena_bytes_ = static_cast<size_t>(S_) * static_cast<size_t>(n_g) * (al(gdn_st_b) + al(gdn_hist_bytes(gs_)));
         size_t per_gdn = al(gdn_st_b) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_, max_ver_n_));
         device_ = opt.device;
         const size_t attn_st_b = use_radix_ ? attn_state_bytes_paged_meta(as_, max_ctx_) : attn_state_bytes(as_, max_ctx_);
@@ -94,7 +105,7 @@ public:
         MX_CK(cudaMalloc(&arena_, total), err);
         arena_bytes_ = total;
         if (use_radix_) {
-            if (!radix_arena_.init(as_, n_a, S_, max_ctx_, kv_fmt, 0, err)) return false;
+            if (!radix_arena_.init(as_, n_a, S_, max_ctx_, kv_fmt, 0, err, opt.kv_budget_bytes, opt.device)) return false;
         }
         uint8_t* p = (uint8_t*) arena_;
         auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return (void*) r; };
@@ -355,7 +366,7 @@ public:
         if (B < 1 || B > maxn_) { err = "attn_batch: B out of range"; return false; }
         if (radix_arena_.active()) {
             for (int r = 0; r < B; ++r) {
-                if (!radix_arena_.ensure_slot_cells(slots_of[r], pos_of[r] + 1, s, err)) return false;
+                if (!radix_arena_.ensure_slot_writable_range(slots_of[r], pos_of[r], 1, s, err)) return false;
             }
         }
         const AttnLayer& W = m_->layers[il].attn;
@@ -439,7 +450,7 @@ public:
         if (N < 1 || N > maxn_) { err = "attn_seg: N out of range"; return false; }
         if (radix_arena_.active()) {
             for (int j = 0; j < nseg; ++j) {
-                if (!radix_arena_.ensure_slot_cells(slots_of[j], pos_of[j] + nn[j], s, err)) return false;
+                if (!radix_arena_.ensure_slot_writable_range(slots_of[j], pos_of[j], nn[j], s, err)) return false;
             }
         }
         const AttnLayer& W = m_->layers[il].attn;
@@ -536,7 +547,7 @@ public:
         if (pos0 != pos_[il]) { err = "attn: position " + std::to_string(pos0) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[il]) + " (after graph decode steps call set_decode_pos for each token)"; return false; }
         if (N < 1 || N > maxn_) { err = "attn: N out of range"; return false; }
         if (radix_arena_.active()) {
-            if (!radix_arena_.ensure_slot_cells(slot_, pos0 + N, s, err)) return false;
+            if (!radix_arena_.ensure_slot_writable_range(slot_, pos0, N, s, err)) return false;
         }
         const AttnLayer& W = m_->layers[il % nl_].attn;
         const Q4Cfg& c = m_->cfg;
@@ -566,7 +577,7 @@ public:
     bool set_decode_pos(int pos, cudaStream_t s, std::string& err) override {
         if (!m_ || pos < 0 || pos >= max_ctx_) { err = "set_decode_pos: position out of range (max_ctx " + std::to_string(max_ctx_) + ")"; return false; }
         if (radix_arena_.active()) {
-            if (!radix_arena_.ensure_slot_cells(slot_, pos + 1, s, err)) return false;
+            if (!radix_arena_.ensure_slot_writable_range(slot_, pos, 1, s, err)) return false;
         }
         attn_decode_set_pos(as_, dec_, pos, s);
         for (int il = base_; il < base_ + nl_ * T_; ++il) pos_[il] = pos + 1;
@@ -599,7 +610,7 @@ public:
     bool set_window_pos(int pos, int n, cudaStream_t s, std::string& err) override {
         if (!m_ || n < 1 || n > max_ver_n_ || pos < 0 || pos + n > max_ctx_) { err = "set_window_pos: out of range"; return false; }
         if (radix_arena_.active()) {
-            if (!radix_arena_.ensure_slot_cells(slot_, pos + n, s, err)) return false;
+            if (!radix_arena_.ensure_slot_writable_range(slot_, pos, n, s, err)) return false;
         }
         attn_win_set_pos(as_, win_, pos, n, s);
         return true;
@@ -767,6 +778,394 @@ public:
         return true;
     }
 
+    KvArenaStats kv_arena_stats() const override {
+        KvArenaStats st;
+        st.paged = radix_arena_.active();
+        st.kv_fmt = kv_fmt_;
+        if (radix_arena_.active()) {
+            st.used_pages = radix_arena_.used_pages();
+            st.free_pages = radix_arena_.free_pages();
+            st.max_pages = radix_arena_.max_pages();
+            st.kv_pool_bytes = radix_arena_.pool_bytes();
+        }
+        st.gdn_state_bytes = gdn_arena_bytes_;
+        st.scratch_bytes = arena_bytes_ > gdn_arena_bytes_ ? (arena_bytes_ - gdn_arena_bytes_) : 0;
+        return st;
+    }
+
+    uint32_t slot_kv_pages(int k) const override {
+        if (k < 0 || k >= S_) return 0;
+        if (radix_arena_.active()) return radix_arena_.slot_pages(k);
+        if (attn_layers_.empty()) return 0;
+        const int p = pos_[attn_layers_[0] + k * nl_ * T_];
+        return static_cast<uint32_t>((std::max(p, 0) + 63) / 64);
+    }
+
+    bool ensure_slot_writable(int k, int pos0, int n, cudaStream_t s, std::string& err) override {
+        if (!radix_arena_.active()) return true;
+        return radix_arena_.ensure_slot_writable_range(k, pos0, n, s, err);
+    }
+
+    bool truncate_slot(int k, int new_pos, cudaStream_t s, uint32_t& freed_pages, std::string& err) override {
+        freed_pages = 0;
+        if (!m_ || k < 0 || k >= S_) { err = "truncate_slot: invalid slot"; return false; }
+        if (new_pos < 0 || new_pos > max_ctx_) { err = "truncate_slot: new_pos out of range"; return false; }
+        if (radix_arena_.active()) {
+            if (!radix_arena_.truncate_slot(k, new_pos, s, err, &freed_pages)) return false;
+        }
+        const int lo = k * nl_ * T_, hi = lo + nl_ * T_;
+        for (int i = lo; i < hi; ++i) {
+            pos_[i] = new_pos;
+            gdn_[i].pending = false;
+            gdn_[i].vb.n = 0;
+            attn_[i].pending = false;
+            attn_[i].vb.n = 0;
+            if (new_pos == 0) {
+                if (gdn_state_present(gdn_[i].st)) gdn_state_reset(gs_, gdn_[i].st, s);
+                if (attn_state_present(attn_[i].st)) attn_state_reset(as_, attn_[i].st, s);
+            }
+        }
+        MX_CK(cudaStreamSynchronize(s), err);
+        if (k == 0) verify_mode_ = false;
+        return true;
+    }
+
+    static int attn_state_pool_ptrs(const AttnState& st, uint8_t* ptrs[4]) {
+        if (st.kv_fmt == kKvFp16) {
+            ptrs[0] = reinterpret_cast<uint8_t*>(st.k_pool);
+            ptrs[1] = reinterpret_cast<uint8_t*>(st.v_pool);
+            return 2;
+        }
+        if (st.kv_fmt == kKvInt8 || st.kv_fmt == kKvFp8) {
+            ptrs[0] = reinterpret_cast<uint8_t*>(st.k_q);
+            ptrs[1] = reinterpret_cast<uint8_t*>(st.v_q);
+            ptrs[2] = reinterpret_cast<uint8_t*>(st.k_scale);
+            ptrs[3] = reinterpret_cast<uint8_t*>(st.v_scale);
+            return 4;
+        }
+        if (st.kv_fmt == kKvQ4) {
+            ptrs[0] = st.k_q4;
+            ptrs[1] = st.v_q4;
+            return 2;
+        }
+        ptrs[0] = reinterpret_cast<uint8_t*>(st.k_q);
+        ptrs[1] = reinterpret_cast<uint8_t*>(st.k_scale);
+        ptrs[2] = st.v_q4;
+        return 3;
+    }
+
+    bool fork_slot(int src, int dst, int src_pos, cudaStream_t s, uint32_t& shared_pages, std::string& err) override {
+        shared_pages = 0;
+        if (!m_ || src < 0 || src >= S_ || dst < 0 || dst >= S_ || src == dst) {
+            err = "fork_slot: invalid src/dst slot";
+            return false;
+        }
+        if (src_pos < 0 || src_pos > max_ctx_) {
+            err = "fork_slot: src_pos out of range";
+            return false;
+        }
+        if (radix_arena_.active()) {
+            if (!radix_arena_.fork_slot(src, dst, s, err, &shared_pages)) return false;
+        } else {
+            shared_pages = static_cast<uint32_t>((src_pos + 63) / 64);
+        }
+        const size_t gdn_hb = gdn_hist_bytes(gs_);
+        for (int il : gdn_layers_) {
+            const int s_idx = il + src * nl_ * T_;
+            const int d_idx = il + dst * nl_ * T_;
+            const GdnState& sg = gdn_[s_idx].st;
+            GdnState& dg = gdn_[d_idx].st;
+            if (use_gdn_bf16_) {
+                MX_CK(cudaMemcpyAsync(dg.S_bf16, sg.S_bf16, gdn_st_bytes_per_layer_, cudaMemcpyDeviceToDevice, s), err);
+            } else {
+                MX_CK(cudaMemcpyAsync(dg.S, sg.S, gdn_st_bytes_per_layer_, cudaMemcpyDeviceToDevice, s), err);
+            }
+            MX_CK(cudaMemcpyAsync(dg.hist, sg.hist, gdn_hb, cudaMemcpyDeviceToDevice, s), err);
+            pos_[d_idx] = src_pos;
+            gdn_[d_idx].pending = false;
+            gdn_[d_idx].vb.n = 0;
+        }
+        const size_t max_blocks = static_cast<size_t>(max_ctx_) / 4;
+        const size_t copy_blocks = src_pos > 0 ? std::min<size_t>(max_blocks + 1, static_cast<size_t>(src_pos / 4) + 2) : 0;
+        KvPoolSpec sp[4];
+        const int np = attn_kv_pool_specs(as_, max_ctx_, sp);
+        for (int il : attn_layers_) {
+            const int s_idx = il + src * nl_ * T_;
+            const int d_idx = il + dst * nl_ * T_;
+            const AttnState& sa = attn_[s_idx].st;
+            AttnState& da = attn_[d_idx].st;
+            if (src_pos == 0) {
+                attn_state_reset(as_, da, s);
+            } else {
+                MX_CK(cudaMemcpyAsync(da.ix_tail, sa.ix_tail, static_cast<size_t>(3 * as_.ixd) * sizeof(float), cudaMemcpyDeviceToDevice, s), err);
+                MX_CK(cudaMemcpyAsync(da.ix_dead, sa.ix_dead, static_cast<size_t>(as_.ixd) * sizeof(float), cudaMemcpyDeviceToDevice, s), err);
+                MX_CK(cudaMemcpyAsync(da.ix_block_pos, sa.ix_block_pos, sizeof(int32_t), cudaMemcpyDeviceToDevice, s), err);
+                MX_CK(cudaMemcpyAsync(da.ix_pooled, sa.ix_pooled, copy_blocks * static_cast<size_t>(as_.ixd) * sizeof(float), cudaMemcpyDeviceToDevice, s), err);
+                if (sa.ix_i8 && da.ix_i8 && sa.ix_env && da.ix_env) {
+                    const size_t n_sb = (max_blocks + 16) / 16 + 1;
+                    MX_CK(cudaMemcpyAsync(da.ix_i8, sa.ix_i8, (max_blocks + 1) * 132u, cudaMemcpyDeviceToDevice, s), err);
+                    MX_CK(cudaMemcpyAsync(da.ix_env, sa.ix_env, n_sb * 260u, cudaMemcpyDeviceToDevice, s), err);
+                }
+                if (!radix_arena_.active()) {
+                    uint8_t *sp_ptrs[4] = {}, *dp_ptrs[4] = {};
+                    attn_state_pool_ptrs(sa, sp_ptrs);
+                    attn_state_pool_ptrs(da, dp_ptrs);
+                    const uint64_t n_cells = static_cast<uint64_t>((src_pos + 63) / 64) * 64ull;
+                    for (int j = 0; j < np; ++j) {
+                        MX_CK(cudaMemcpyAsync(dp_ptrs[j], sp_ptrs[j], static_cast<size_t>(sp[j].per_cell * n_cells), cudaMemcpyDeviceToDevice, s), err);
+                    }
+                }
+            }
+            pos_[d_idx] = src_pos;
+            attn_[d_idx].pending = false;
+            attn_[d_idx].vb.n = 0;
+        }
+        MX_CK(cudaStreamSynchronize(s), err);
+        if (dst == 0) verify_mode_ = false;
+        return true;
+    }
+
+    void set_slot_pos(int k, int pos) override {
+        if (!m_ || k < 0 || k >= S_) return;
+        const int lo = k * nl_ * T_, hi = lo + nl_ * T_;
+        for (int i = lo; i < hi; ++i) {
+            pos_[i] = pos;
+            gdn_[i].pending = false;
+            gdn_[i].vb.n = 0;
+            attn_[i].pending = false;
+            attn_[i].vb.n = 0;
+        }
+        if (k == 0) verify_mode_ = false;
+    }
+
+    GdnSlotLayout gdn_slot_layout() const override {
+        GdnSlotLayout l;
+        l.gdn_dtype = use_gdn_bf16_ ? 1u : 0u;
+        l.n_gdn_layers = static_cast<uint32_t>(gdn_layers_.size());
+        l.n_attn_layers = static_cast<uint32_t>(attn_layers_.size());
+        l.gdn_state_bytes = gdn_st_bytes_per_layer_;
+        l.gdn_hist_bytes = gdn_hist_bytes(gs_);
+        l.ix_tail_bytes = static_cast<uint64_t>(3 * as_.ixd + as_.ixd) * sizeof(float) + 16u;
+        l.ixd = as_.ixd;
+        return l;
+    }
+
+    bool export_gdn_slot(int k, void* gdn_dst, void* ix_dst, cudaStream_t s, std::string& err) const override {
+        if (!m_ || k < 0 || k >= S_) { err = "export_gdn_slot: invalid slot"; return false; }
+        auto* gp = static_cast<uint8_t*>(gdn_dst);
+        const size_t hb = gdn_hist_bytes(gs_);
+        for (int il : gdn_layers_) {
+            const GdnState& st = gdn_[il + k * nl_ * T_].st;
+            const void* sptr = use_gdn_bf16_ ? static_cast<const void*>(st.S_bf16) : static_cast<const void*>(st.S);
+            MX_CK(cudaMemcpyAsync(gp, sptr, gdn_st_bytes_per_layer_, cudaMemcpyDeviceToHost, s), err);
+            gp += gdn_st_bytes_per_layer_;
+            MX_CK(cudaMemcpyAsync(gp, st.hist, hb, cudaMemcpyDeviceToHost, s), err);
+            gp += hb;
+        }
+        auto* ip = static_cast<uint8_t*>(ix_dst);
+        const size_t tail_b = static_cast<size_t>(3 * as_.ixd) * sizeof(float);
+        const size_t dead_b = static_cast<size_t>(as_.ixd) * sizeof(float);
+        for (int il : attn_layers_) {
+            const AttnState& st = attn_[il + k * nl_ * T_].st;
+            MX_CK(cudaMemcpyAsync(ip, st.ix_tail, tail_b, cudaMemcpyDeviceToHost, s), err);
+            ip += tail_b;
+            MX_CK(cudaMemcpyAsync(ip, st.ix_dead, dead_b, cudaMemcpyDeviceToHost, s), err);
+            ip += dead_b;
+            std::memset(ip, 0, 16);
+            MX_CK(cudaMemcpyAsync(ip, st.ix_block_pos, sizeof(int32_t), cudaMemcpyDeviceToHost, s), err);
+            ip += 16;
+        }
+        MX_CK(cudaStreamSynchronize(s), err);
+        return true;
+    }
+
+    bool import_gdn_slot(int k, const void* gdn_src, const void* ix_src, int pos, cudaStream_t s, std::string& err) override {
+        if (!m_ || k < 0 || k >= S_) { err = "import_gdn_slot: invalid slot"; return false; }
+        if (pos < 0 || pos > max_ctx_) { err = "import_gdn_slot: pos out of range"; return false; }
+        const auto* gp = static_cast<const uint8_t*>(gdn_src);
+        const size_t hb = gdn_hist_bytes(gs_);
+        for (int il : gdn_layers_) {
+            const int idx = il + k * nl_ * T_;
+            GdnState& st = gdn_[idx].st;
+            void* sptr = use_gdn_bf16_ ? static_cast<void*>(st.S_bf16) : static_cast<void*>(st.S);
+            MX_CK(cudaMemcpyAsync(sptr, gp, gdn_st_bytes_per_layer_, cudaMemcpyHostToDevice, s), err);
+            gp += gdn_st_bytes_per_layer_;
+            MX_CK(cudaMemcpyAsync(st.hist, gp, hb, cudaMemcpyHostToDevice, s), err);
+            gp += hb;
+            pos_[idx] = pos;
+            gdn_[idx].pending = false;
+            gdn_[idx].vb.n = 0;
+        }
+        const auto* ip = static_cast<const uint8_t*>(ix_src);
+        const size_t tail_b = static_cast<size_t>(3 * as_.ixd) * sizeof(float);
+        const size_t dead_b = static_cast<size_t>(as_.ixd) * sizeof(float);
+        for (int il : attn_layers_) {
+            const int idx = il + k * nl_ * T_;
+            AttnState& st = attn_[idx].st;
+            MX_CK(cudaMemcpyAsync(st.ix_tail, ip, tail_b, cudaMemcpyHostToDevice, s), err);
+            ip += tail_b;
+            MX_CK(cudaMemcpyAsync(st.ix_dead, ip, dead_b, cudaMemcpyHostToDevice, s), err);
+            ip += dead_b;
+            MX_CK(cudaMemcpyAsync(st.ix_block_pos, ip, sizeof(int32_t), cudaMemcpyHostToDevice, s), err);
+            ip += 16;
+            pos_[idx] = pos;
+            attn_[idx].pending = false;
+            attn_[idx].vb.n = 0;
+        }
+        MX_CK(cudaStreamSynchronize(s), err);
+        if (k == 0) verify_mode_ = false;
+        return true;
+    }
+
+    KvSlotLayout kv_slot_layout() const override {
+        KvSlotLayout l;
+        l.kv_fmt = kv_fmt_;
+        l.n_attn_layers = static_cast<uint32_t>(attn_layers_.size());
+        l.page_tokens = StrixRadixPagedArena::kTokensPerPage;
+        l.ixd = as_.ixd;
+        l.paged = radix_arena_.active();
+        KvPoolSpec sp[4];
+        const int np = attn_kv_pool_specs(as_, max_ctx_, sp);
+        l.n_pools_per_layer = static_cast<uint32_t>(np);
+        uint64_t per_layer_kv = 0;
+        for (int j = 0; j < np; ++j) {
+            l.pool_macro_bytes[j] = sp[j].per_cell * l.page_tokens;
+            per_layer_kv += l.pool_macro_bytes[j];
+        }
+        l.kv_page_bytes = static_cast<uint32_t>(per_layer_kv * l.n_attn_layers);
+        l.ix_page_bytes = static_cast<uint32_t>(StrixRadixPagedArena::kQsaPagesPerMacro * static_cast<uint32_t>(as_.ixd) * sizeof(float) * l.n_attn_layers);
+        const uint32_t raw = l.kv_page_bytes + l.ix_page_bytes;
+        l.record_stride = (raw + 4095u) & ~4095u;
+        return l;
+    }
+
+    bool export_kv_pages(int k, uint32_t from_page, uint32_t n_pages, void* host_records, uint32_t record_stride,
+                         cudaStream_t s, std::string& err) const override {
+        if (!m_ || k < 0 || k >= S_) { err = "export_kv_pages: invalid slot"; return false; }
+        const KvSlotLayout lay = kv_slot_layout();
+        if (record_stride < lay.kv_page_bytes + lay.ix_page_bytes) {
+            err = "export_kv_pages: record_stride too small";
+            return false;
+        }
+        const auto& pt_host = radix_arena_.page_table_host(k);
+        if (radix_arena_.active() && from_page + n_pages > pt_host.size()) {
+            err = "export_kv_pages: requested page range exceeds slot mapped pages";
+            return false;
+        }
+        const size_t ix_chunk = static_cast<size_t>(StrixRadixPagedArena::kQsaPagesPerMacro) * static_cast<size_t>(as_.ixd) * sizeof(float);
+        for (uint32_t idx = 0; idx < n_pages; ++idx) {
+            const uint32_t logical_p = from_page + idx;
+            const uint32_t pid = radix_arena_.active() ? pt_host[logical_p] : logical_p;
+            auto* rec = static_cast<uint8_t*>(host_records) + static_cast<size_t>(idx) * record_stride;
+            size_t off = 0;
+            for (size_t a = 0; a < attn_layers_.size(); ++a) {
+                if (radix_arena_.active()) {
+                    uint8_t* const* pools = radix_arena_.layer_pools(static_cast<int>(a));
+                    for (uint32_t j = 0; j < lay.n_pools_per_layer; ++j) {
+                        const size_t chunk = static_cast<size_t>(lay.pool_macro_bytes[j]);
+                        MX_CK(cudaMemcpyAsync(rec + off, pools[j] + static_cast<size_t>(pid) * chunk, chunk, cudaMemcpyDeviceToHost, s), err);
+                        off += chunk;
+                    }
+                } else {
+                    const AttnState& st = attn_[attn_layers_[a] + k * nl_ * T_].st;
+                    uint8_t* ptrs[4] = {};
+                    attn_state_pool_ptrs(st, ptrs);
+                    for (uint32_t j = 0; j < lay.n_pools_per_layer; ++j) {
+                        const size_t chunk = static_cast<size_t>(lay.pool_macro_bytes[j]);
+                        MX_CK(cudaMemcpyAsync(rec + off, ptrs[j] + static_cast<size_t>(pid) * chunk, chunk, cudaMemcpyDeviceToHost, s), err);
+                        off += chunk;
+                    }
+                }
+            }
+            for (size_t a = 0; a < attn_layers_.size(); ++a) {
+                const AttnState& st = attn_[attn_layers_[a] + k * nl_ * T_].st;
+                const float* ix_src = st.ix_pooled + static_cast<size_t>(logical_p) * StrixRadixPagedArena::kQsaPagesPerMacro * static_cast<size_t>(as_.ixd);
+                MX_CK(cudaMemcpyAsync(rec + off, ix_src, ix_chunk, cudaMemcpyDeviceToHost, s), err);
+                off += ix_chunk;
+            }
+            if (off < record_stride) std::memset(rec + off, 0, record_stride - off);
+        }
+        MX_CK(cudaStreamSynchronize(s), err);
+        return true;
+    }
+
+    bool alloc_kv_slot_pages(int k, uint32_t n_pages, cudaStream_t s, std::string& err) override {
+        if (!m_ || k < 0 || k >= S_) { err = "alloc_kv_slot_pages: invalid slot"; return false; }
+        if (!radix_arena_.active()) {
+            if (static_cast<int>(n_pages * StrixRadixPagedArena::kTokensPerPage) > max_ctx_) {
+                err = "OOM_KV_PAGES pages exceeds max_ctx";
+                return false;
+            }
+            return true;
+        }
+        return radix_arena_.alloc_slot_pages(k, n_pages, s, err);
+    }
+
+    bool import_kv_pages(int k, uint32_t from_page, uint32_t n_pages, const void* host_records, uint32_t record_stride,
+                         cudaStream_t s, std::string& err) override {
+        if (!m_ || k < 0 || k >= S_) { err = "import_kv_pages: invalid slot"; return false; }
+        const KvSlotLayout lay = kv_slot_layout();
+        if (record_stride < lay.kv_page_bytes + lay.ix_page_bytes) {
+            err = "import_kv_pages: record_stride too small";
+            return false;
+        }
+        const auto& pt_host = radix_arena_.page_table_host(k);
+        if (radix_arena_.active() && from_page + n_pages > pt_host.size()) {
+            err = "import_kv_pages: requested page range exceeds slot mapped pages";
+            return false;
+        }
+        const size_t ix_chunk = static_cast<size_t>(StrixRadixPagedArena::kQsaPagesPerMacro) * static_cast<size_t>(as_.ixd) * sizeof(float);
+        for (uint32_t idx = 0; idx < n_pages; ++idx) {
+            const uint32_t logical_p = from_page + idx;
+            const uint32_t pid = radix_arena_.active() ? pt_host[logical_p] : logical_p;
+            const auto* rec = static_cast<const uint8_t*>(host_records) + static_cast<size_t>(idx) * record_stride;
+            size_t off = 0;
+            for (size_t a = 0; a < attn_layers_.size(); ++a) {
+                if (radix_arena_.active()) {
+                    uint8_t* const* pools = radix_arena_.layer_pools(static_cast<int>(a));
+                    for (uint32_t j = 0; j < lay.n_pools_per_layer; ++j) {
+                        const size_t chunk = static_cast<size_t>(lay.pool_macro_bytes[j]);
+                        MX_CK(cudaMemcpyAsync(pools[j] + static_cast<size_t>(pid) * chunk, rec + off, chunk, cudaMemcpyHostToDevice, s), err);
+                        off += chunk;
+                    }
+                } else {
+                    AttnState& st = attn_[attn_layers_[a] + k * nl_ * T_].st;
+                    uint8_t* ptrs[4] = {};
+                    attn_state_pool_ptrs(st, ptrs);
+                    for (uint32_t j = 0; j < lay.n_pools_per_layer; ++j) {
+                        const size_t chunk = static_cast<size_t>(lay.pool_macro_bytes[j]);
+                        MX_CK(cudaMemcpyAsync(ptrs[j] + static_cast<size_t>(pid) * chunk, rec + off, chunk, cudaMemcpyHostToDevice, s), err);
+                        off += chunk;
+                    }
+                }
+            }
+            for (size_t a = 0; a < attn_layers_.size(); ++a) {
+                AttnState& st = attn_[attn_layers_[a] + k * nl_ * T_].st;
+                float* ix_dst = st.ix_pooled + static_cast<size_t>(logical_p) * StrixRadixPagedArena::kQsaPagesPerMacro * static_cast<size_t>(as_.ixd);
+                MX_CK(cudaMemcpyAsync(ix_dst, rec + off, ix_chunk, cudaMemcpyHostToDevice, s), err);
+                off += ix_chunk;
+            }
+        }
+        MX_CK(cudaStreamSynchronize(s), err);
+        return true;
+    }
+
+    bool refresh_ix_after_load(int k, int pos, bool restore_dead_slot, cudaStream_t s, std::string& err) override {
+        if (!m_ || k < 0 || k >= S_) { err = "refresh_ix_after_load: invalid slot"; return false; }
+        if (restore_dead_slot && pos > 0) {
+            const size_t b = static_cast<size_t>(pos) / static_cast<size_t>(as_.ixb);
+            if (b <= static_cast<size_t>(max_ctx_) / 4) {
+                for (int il : attn_layers_) {
+                    AttnState& st = attn_[il + k * nl_ * T_].st;
+                    MX_CK(cudaMemcpyAsync(st.ix_pooled + b * static_cast<size_t>(as_.ixd), st.ix_dead,
+                                          static_cast<size_t>(as_.ixd) * sizeof(float), cudaMemcpyDeviceToDevice, s), err);
+                }
+            }
+        }
+        MX_CK(cudaStreamSynchronize(s), err);
+        return true;
+    }
+
 private:
     struct G { GdnWeights w; GdnState st; GdnVerifyBuf vb; bool pending = false; };
     struct A { AttnWeights w; AttnState st; AttnVerifyBuf vb; bool pending = false; };
@@ -885,6 +1284,10 @@ private:
     int maxn_ = 0, max_ctx_ = 0, D_ = 0;
     int max_ver_n_ = kGdnVerifyMax;
     int device_ = 0;
+    int kv_fmt_ = 0;
+    size_t gdn_st_bytes_per_layer_ = 0;
+    size_t gdn_arena_bytes_ = 0;
+    std::vector<int> gdn_layers_, attn_layers_;
     int64_t decode_active_blocks_ = -1;
     bool verify_mode_ = false, global_ = false;
     bool use_halo_ = false, use_batched_ = false, use_gdn_bf16_ = false, use_radix_ = false;
