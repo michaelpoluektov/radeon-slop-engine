@@ -130,10 +130,10 @@ size_t attn_verify_bytes(const AttnShape& s, int max_n = kAttnVerifyMax);
 bool attn_verify_assign(const AttnShape& s, void* base, AttnVerifyBuf& out, int max_n = kAttnVerifyMax);
 
 struct AttnOptions {
-    bool score_tc = true;              // tensor-core group scores on sm_80+ (3xTF32) when available; false: the FP32 warp kernel everywhere
-    bool prompt_tc = true;             // tensor-core prompt attention on sm_80+ when available; false: the split-K decode kernel (any arch)
+    bool score_tc = true;              // WMMA (gfx11 3xFP16) / tensor-core group scores when available; false: FP32 warp kernel
+    bool prompt_tc = true;             // tiled WMMA FlashAttention (gfx11) / tensor-core prompt attention; false: exact FP32 fallback
     bool ix_native = true;             // F16 raw-key native indexer append (llama-style rounding); false: per-token FP32 append (no rounding)
-    bool dump_sel = false;             // keep sel_ids of the last call readable in sc.sel_ids (they always are; this only skips nothing)
+    bool dump_sel = false;             // keep sel_ids of the last call readable in sc.sel_ids (disables causal-prefix select skip)
 };
 
 // N tokens at pos0 .. pos0 + N - 1; N <= sc.max_n; pos0 + N <= st.max_ctx.  With vb: the window can be undone by attn_rollback (N <= kAttnVerifyMax).
