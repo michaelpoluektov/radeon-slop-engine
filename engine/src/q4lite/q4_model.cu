@@ -1,6 +1,7 @@
 // src/q4lite/q4_model.cu - see q4_model.hpp
 #include "q4_model.hpp"
 #include "q4_arch_switches.hpp"
+#include "q4_moe.hpp"
 #include "q4_tier.hpp"
 #include "q4_halo.hpp"
 #include "q4/mem_pool.hpp"
@@ -263,6 +264,10 @@ struct LoaderImpl {
         } else if (opt.embed_on_host) {
             const TensorInfo* t = find(lm + "embed_tokens.weight");
             if (!t) return false;
+            if (!ling32::fmt_is_sk(t->fmt) || ling32::fmt_sk_code(t->fmt) != 8) { err = "embed_tokens is not S8_K"; return false; }
+            if (D % 256 != 0) { err = "embed_tokens: D not a multiple of 256"; return false; }
+            const size_t row_bytes = static_cast<size_t>(D / 256) * sk_bytes(8);
+            if (t->bytes != static_cast<uint64_t>(c.V) * row_bytes) { err = "embed_tokens: byte count"; return false; }
             if (!dry) {
                 void* hp = nullptr;
                 if (global_pool().active()) {
@@ -397,10 +402,11 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
 #endif
         L.stream_pack = ok;
 #if defined(STRATA_USE_HIP)
-        // On RDNA3/4 wave32 HIP, FP32 k_router outperforms BF16 k_router_bf16 unless explicitly requested.
+        // On bandwidth-bound 80 GB/s DDR5 UMA (gfx1103), native BF16 routers & GDN a/b gates save ~47.5 MiB/tok
+        // and ~47.5 MiB RAM with 0.0-ULP fidelity (checkpoints store these tensors in BF16).
         L.bf16_gates = strata::core::q4_arch_env_set("STRATA_Q4_BF16_GATES")
                            ? strata::core::q4_arch_flag("STRATA_Q4_BF16_GATES", /*lossy=*/true)
-                           : false;
+                           : halo_q4_is_gfx1103(device_);
 #else
         L.bf16_gates = strata::core::q4_arch_flag("STRATA_Q4_BF16_GATES", /*lossy=*/true);
 #endif
@@ -498,6 +504,16 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
             if (e != cudaSuccess) { err = cuda_err(e, "expert tables"); return false; }
         }
         d_slab_ptrs = slab_tab_;
+    }
+    if (const TensorInfo* e8t = f.man().find("sq.e8p_tables")) {
+        if (e8t->bytes == 2048) {
+            std::vector<uint8_t> e8_raw;
+            if (!f.read_tensor(*e8t, 1, e8_raw, err)) return false;
+            if (!gpu::moe_set_e8p_table(e8_raw.data())) {
+                err = "failed to upload checkpoint sq.e8p_tables";
+                return false;
+            }
+        }
     }
     const bool halo_s8f_gdn = halo_q4_fast(device_) && halo_q4_env_sub("STRATA_HALO_Q4_S8F_GDN", true);
     for (const Layer& Ly : layers) {
@@ -656,6 +672,7 @@ bool GpuModel::load_ple_hot_seed(const Q4File& f, std::string& err) {
 }
 
 void GpuModel::release() {
+    s8f_skip().clear();
     const bool pool_on = global_pool().active();
     for (void* p : packed_bufs_) {
         if (packed_from_pool_) {

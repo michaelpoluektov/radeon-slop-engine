@@ -39,6 +39,7 @@ struct EngineOptions {
     int moe_tc_mode = -1;        // activation split of the expert tensor-core kernels: 0 = hi + lo fp16 (22 bits), 1 = three terms, 4 = fp16 activations (-1 = STRATA_Q4_MOE_TC_MODE, else 0)
     bool use_paged_kv = true;    // bounded 64-token paged KV arena (StrixRadixPagedArena) on gfx1103+
     uint64_t kv_budget_bytes = 0; // optional hard cap on paged KV pool bytes (0 = derived from slots * max_ctx and free memory)
+    uint64_t kv_reserve_bytes = 0; // non-KV bytes (e.g. deferred Section 4 experts + reserve) to keep free in StaticPool when sizing paged KV
 };
 
 class Mixers;   // q4_mixers.hpp

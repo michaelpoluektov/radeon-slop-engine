@@ -37,6 +37,19 @@ __global__ void ple_hist_keep_kernel(const float* __restrict__ gvn, const float*
     const int p = *keep + k - H;
     out[i] = p >= 0 ? gvn[static_cast<size_t>(p) * ch + c] : hist[static_cast<size_t>(c) * H + (H + p)];
 }
+// Bit-exact in-place shift for H <= 16 (Qwen4: H = 9): eliminates scratch write + 295 KiB D2D memcpy.
+__global__ void ple_hist_keep_inplace_kernel(const float* __restrict__ gvn, float* __restrict__ hist, const int* __restrict__ keep, int ch, int H) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    const int kp = *keep;
+    float* hc = hist + static_cast<size_t>(c) * H;
+    float nh[16];
+    for (int k = 0; k < H; ++k) {
+        const int p = kp + k - H;
+        nh[k] = p >= 0 ? gvn[static_cast<size_t>(p) * ch + c] : hc[H + p];
+    }
+    for (int k = 0; k < H; ++k) hc[k] = nh[k];
+}
 __global__ void ple_conv_only_tree_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w,
                                           const float* __restrict__ hist, const int* __restrict__ d_parent, int N, int ch, int K, int dil) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
@@ -297,6 +310,10 @@ void ple_conv_only(float* h, const float* gv, const float* gvn, const float* w, 
 }
 void ple_hist_commit(const float* gvn, float* hist, float* scratch, const int* keep, int ch, int K, int dil, cudaStream_t s) {
     const int H = (K - 1) * dil;
+    if (H > 0 && H <= 16) {
+        ple_hist_keep_inplace_kernel<<<(ch + 255) / 256, 256, 0, s>>>(gvn, hist, keep, ch, H);
+        return;
+    }
     ple_hist_keep_kernel<<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist, scratch, keep, ch, H);
     cudaMemcpyAsync(hist, scratch, static_cast<size_t>(ch) * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
 }

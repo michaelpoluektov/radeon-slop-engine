@@ -85,9 +85,15 @@ inline bool d_s8f_on() { static const bool on = [] { const char* e = std::getenv
 inline bool g_win_gemv = false;   // set by the engine while it builds / runs a verify window (STRATA_Q4_D_WIN=0 keeps Ling's generic GEMV for windows of 5..16)
 inline int g_win_dev = -1;        // active CUDA device during verify window (used by Blackwell m16n8k32 verify dispatch)
 inline int d_gemv_nmax() { static const int on = [] { const char* e = std::getenv("STRATA_Q4_D_WIN"); return e && e[0] == '0' ? 0 : (e && e[0] == '1' ? 2 : 1); }(); return (on == 2 || (on == 1 && g_win_gemv)) ? 16 : 4; }
-// STRATA_HALO_Q4 fast form: barrier-free WPR=1 Q8_1 + v_dot4 dense S8_K / S6_K decode & verify GEMVs (default false; set by Q4Engine::init only under halo == 2).
+// STRATA_HALO_Q4 fast form: barrier-free WPR=1 Q8_1 + v_dot4 dense S8_K / S4_K..S6_K decode & verify GEMVs (default false; set by Q4Engine::init only under halo == 2).
 inline bool g_halo_dense_q8 = false;
 inline bool g_halo_s6_q8 = false;
+inline bool gemv_dense_can_pre_q8(const DevMat& m, int N) {
+    if (!m.p || m.qp || (m.cols & 255) != 0 || N < 1 || N > d_gemv_nmax()) return false;
+    if (m.code == 8) return g_halo_dense_q8 && d_s8f_on() && !(N <= 4 && s8f_skip().count(m.p));
+    if (m.code == 4 || m.code == 5 || m.code == 6) return g_halo_s6_q8;
+    return false;
+}
 inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     if (!m.p && m.qp && m.ep) {
         if (N <= d_gemv_nmax()) { gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s); return; }
@@ -99,12 +105,32 @@ inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int o
     if (N <= d_gemv_nmax() && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
     else if (g_halo_dense_q8 && d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f_q8_halo(m.p, m.rows, m.cols, x, N, out, out_stride, s);
     else if (d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f(m.p, m.rows, m.cols, x, N, out, out_stride, s);
-    else if (g_halo_s6_q8 && N <= d_gemv_nmax() && m.code == 6 && m.p && (m.cols & 255) == 0 && gpu::halo_dense_q8_ready()) {
+    else if (g_halo_s6_q8 && N <= d_gemv_nmax() && (m.code == 4 || m.code == 5 || m.code == 6) && m.p && (m.cols & 255) == 0 && gpu::halo_dense_q8_ready()) {
+#ifdef Q4_HC_HAS_SKF_Q8
+        gpu::gemv_skf_q8_halo(m.p, m.code, m.rows, m.cols, x, N, out, out_stride, s);
+#else
         ling32::gpu::quant_q8(x, gpu::halo_dense_q8_buf(), N, m.cols, false, s);
         ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, gpu::halo_dense_q8_buf(), true, N, out, out_stride, false, s);
+#endif
     }
     else if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
     else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
+}
+// Variant that reuses caller-quantized Q8_1 activations `q8x` across projections sharing the same input `x`.
+inline void gemv_dense_pre_q8(const DevMat& m, const float* x, const ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s) {
+    if (q8x && gemv_dense_can_pre_q8(m, N)) {
+        if (m.code == 8) {
+            gpu::gemv_s8f_q8_pre_halo(m.p, m.rows, m.cols, q8x, N, out, out_stride, s);
+            return;
+        }
+#ifdef Q4_HC_HAS_SKF_Q8
+        gpu::gemv_skf_q8_pre_halo(m.p, m.code, m.rows, m.cols, q8x, N, out, out_stride, s);
+#else
+        ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, q8x, true, N, out, out_stride, false, s);
+#endif
+        return;
+    }
+    gemv_dense(m, x, N, out, out_stride, s);
 }
 
 struct LoadOptions {
