@@ -50,6 +50,8 @@ target_link_libraries(q4_hip_rt INTERFACE hip::host)
 # --- CPU core: container reader, S_K codecs, GGUF/PLE direct IO, suffix drafter, vision CPU ---
 set_source_files_properties(src/artifact/gguf_reader.cpp PROPERTIES COMPILE_DEFINITIONS STRATA_GGUF_MAIN_DISABLED)
 add_library(q4_core STATIC
+  src/io/storage_io.cpp
+  src/io/embed_disk.cpp
   src/artifact/strata_reader.cpp
   src/artifact/gguf_reader.cpp
   src/artifact/dequant.cpp
@@ -131,7 +133,7 @@ target_link_libraries(qwen4-engine PRIVATE q4_gpu)
 
 # --- Lean unit tests ---
 enable_testing()
-foreach(_t q4_vision_prompt_test q4_mtp_reserve_test q4_mtp_q4math_test)
+foreach(_t q4_vision_prompt_test q4_mtp_reserve_test q4_mtp_q4math_test q4_storage_io_test)
   add_executable(${_t} tests/q4lite/${_t}.cpp)
   target_include_directories(${_t} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite")
   target_link_libraries(${_t} PRIVATE q4_core)
