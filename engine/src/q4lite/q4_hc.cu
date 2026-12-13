@@ -7,6 +7,7 @@
 // All arithmetic is float32 with the same operations as the separate kernels; only the summation order of the GEMV differs from Ling's (as gemv_s8_split).
 #include "q4_hc.hpp"
 #include "q4_gemv.hpp"
+#include "q4_halo.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 
 #include "ling32_dev.cuh"
@@ -379,9 +380,24 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_r_m(const float* __restrict__
 }
 
 // ---- STRATA_Q4_D_S8F=1, one token, cards without packed copies: the same kernels as k_s8_split2 / k_hc_up_mix over the FILE form of the S8_K matrices (262-byte superblocks; see k_s8f_split in q4_gemv.cu)
+typedef uint32_t hc_u32_a2_t __attribute__((aligned(2)));
+__device__ __forceinline__ uint32_t hc_ld32_a2(const uint8_t* p) { return *reinterpret_cast<const hc_u32_a2_t*>(p); }
+__device__ __forceinline__ float div255_hc_fast(uint32_t u) {
+    const float uf = __uint_as_float(u | 0x4B000000u) - 8388608.0f;
+    const float rcp = 1.0f / 255.0f;
+    const float q = uf * rcp;
+    const float r = fmaf(-q, 255.0f, uf);
+    return fmaf(r, rcp, q);
+}
+
 __device__ __forceinline__ void ld_s8f(const uint8_t* sbp, int g, int idx0, uint32_t ww[2], float& eff) {
     const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
-    eff = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
+    eff = Dh * div255_hc_fast(sbp[2 + g]);
+#if defined(__GFX11__)
+    const uint8_t* p = sbp + 6 + idx0;
+    ww[0] = hc_ld32_a2(p);
+    ww[1] = hc_ld32_a2(p + 4);
+#else
     const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
     const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
     if (a & 2) {
@@ -392,6 +408,7 @@ __device__ __forceinline__ void ld_s8f(const uint8_t* sbp, int g, int idx0, uint
         ww[0] = wp[0];
         ww[1] = wp[1];
     }
+#endif
 }
 
 __global__ void __launch_bounds__(128) k_s8_split2f(const uint8_t* __restrict__ wa, int rows_a, const uint8_t* __restrict__ wb, int K, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b) {
@@ -1015,7 +1032,160 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_mfn(const float* __restrict__
     }
 }
 
+// Single-barrier warp-per-d exact up_mix (DPB = 32 -> 64 blocks instead of 512, 0 second barrier, prefetches all 4 branches, bit-identical to k_hc_up_mix_mf).
+template <int DPB, int NT>
+__global__ void __launch_bounds__(256) k_hc_up_mix_exact_n(const float* __restrict__ t_all, const uint8_t* __restrict__ wu, const float* __restrict__ hn_all, int hc, int D, int N, float inv_hc,
+                                                           float* __restrict__ x_all) {
+    __shared__ float trot[NT][256];
+    const int t0 = static_cast<int>(blockIdx.y) * NT;
+    const int nt = (N - t0) < NT ? (N - t0) : NT;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    for (int h = warp; h < 2 * nt; h += 8) {
+        const int tk = h >> 1, half = h & 1;
+        const float* t = t_all + static_cast<size_t>(t0 + tk) * 256;
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = siluf_(t[half * 128 + lane * 4 + i] * inv_hc);
+        dk::fwht128_warp(v, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) trot[tk][half * 128 + lane * 4 + i] = v[i];
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int it = 0; it < DPB / 8; ++it) {
+        const int d = static_cast<int>(blockIdx.x) * DPB + it * 8 + warp;
+        uint32_t ww[4][2];
+        float eff[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) ld_s8f(wu + static_cast<size_t>(c * D + d) * 262, g, idx0, ww[c], eff[c]);
+        float sum[NT];
+#pragma unroll
+        for (int tk = 0; tk < NT; ++tk) sum[tk] = 0.0f;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+#pragma unroll
+            for (int tk = 0; tk < NT; ++tk) {
+                if (NT > 8 && tk >= nt) break;
+                float s = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[c][j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[tk][idx0 + j];
+                float acc = eff[c] * s;
+#pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+                if (lane == 0) sum[tk] = __fadd_rn(sum[tk], __fmul_rn(sigmoidf_(acc), hn_all[static_cast<size_t>(t0 + tk) * hc * D + static_cast<size_t>(c) * D + d]));
+            }
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int tk = 0; tk < NT; ++tk)
+                if (NT <= 8 || tk < nt) x_all[static_cast<size_t>(t0 + tk) * D + d] = sum[tk] / static_cast<float>(hc);
+        }
+    }
+}
+
+// Single-barrier Q8_1 v_dot4 up_mix (FAST): quantizes trot[NT][256] once in LDS, prefetches all 4 branches, uses v_dot4!
+template <int DPB, int NT>
+__global__ void __launch_bounds__(256) k_hc_up_mix_q8_n(const float* __restrict__ t_all, const uint8_t* __restrict__ wu, const float* __restrict__ hn_all, int hc, int D, int N, float inv_hc,
+                                                        float* __restrict__ x_all) {
+    __shared__ strata::ling32::gpu::Q8Blk trot_q8[NT][4];
+    const int t0 = static_cast<int>(blockIdx.y) * NT;
+    const int nt = (N - t0) < NT ? (N - t0) : NT;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int hw = lane >> 4, hl = lane & 15;
+    for (int h = warp; h < 2 * nt; h += 8) {
+        const int tk = h >> 1, half = h & 1;
+        const float* t = t_all + static_cast<size_t>(t0 + tk) * 256;
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = siluf_(t[half * 128 + lane * 4 + i] * inv_hc);
+        dk::fwht128_warp(v, lane);
+        float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+        for (int off = 8; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, off));
+        const float d = am * (1.0f / 127.0f);
+        const float inv = am > 0.0f ? (127.0f / am) : 0.0f;
+        const int q0 = max(-127, min(127, __float2int_rn(v[0] * inv)));
+        const int q1 = max(-127, min(127, __float2int_rn(v[1] * inv)));
+        const int q2 = max(-127, min(127, __float2int_rn(v[2] * inv)));
+        const int q3 = max(-127, min(127, __float2int_rn(v[3] * inv)));
+        const uint32_t pack = (static_cast<uint32_t>(q0 & 0xFF)) | (static_cast<uint32_t>(q1 & 0xFF) << 8) |
+                              (static_cast<uint32_t>(q2 & 0xFF) << 16) | (static_cast<uint32_t>(q3 & 0xFF) << 24);
+        strata::ling32::gpu::Q8Blk& ob = trot_q8[tk][half * 2 + hw];
+        *reinterpret_cast<uint32_t*>(ob.qs + hl * 4) = pack;
+        if (hl == 0) ob.d = d;
+    }
+    __syncthreads();
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8, l8 = (lane & 7) * 8;
+    // Preload trot_q8 into registers for NT <= 2 (zero LDS traffic inside loop!)
+    int2 xq_reg[NT <= 2 ? NT : 1];
+    float xd_reg[NT <= 2 ? NT : 1];
+    if constexpr (NT <= 2) {
+#pragma unroll
+        for (int tk = 0; tk < NT; ++tk) {
+            const strata::ling32::gpu::Q8Blk& xb = trot_q8[tk][g];
+            xq_reg[tk] = *reinterpret_cast<const int2*>(xb.qs + l8);
+            xd_reg[tk] = xb.d;
+        }
+    }
+#pragma unroll 1
+    for (int it = 0; it < DPB / 8; ++it) {
+        const int d = static_cast<int>(blockIdx.x) * DPB + it * 8 + warp;
+        uint32_t ww[4][2];
+        float eff[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) ld_s8f(wu + static_cast<size_t>(c * D + d) * 262, g, idx0, ww[c], eff[c]);
+        float sum[NT];
+#pragma unroll
+        for (int tk = 0; tk < NT; ++tk) sum[tk] = 0.0f;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+#pragma unroll
+            for (int tk = 0; tk < NT; ++tk) {
+                if (NT > 8 && tk >= nt) break;
+                int2 x01;
+                float xd;
+                if constexpr (NT <= 2) {
+                    x01 = xq_reg[tk];
+                    xd = xd_reg[tk];
+                } else {
+                    const strata::ling32::gpu::Q8Blk& xb = trot_q8[tk][g];
+                    x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
+                    xd = xb.d;
+                }
+                int isum = hc_dp4a(static_cast<int>(ww[c][0]), x01.x, 0);
+                isum = hc_dp4a(static_cast<int>(ww[c][1]), x01.y, isum);
+                float acc = (eff[c] * xd) * static_cast<float>(isum);
+#pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+                if (lane == 0) sum[tk] = fmaf(sigmoidf_(acc), hn_all[static_cast<size_t>(t0 + tk) * hc * D + static_cast<size_t>(c) * D + d], sum[tk]);
+            }
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int tk = 0; tk < NT; ++tk)
+                if (NT <= 8 || tk < nt) x_all[static_cast<size_t>(t0 + tk) * D + d] = sum[tk] * inv_hc;
+        }
+    }
+}
+
 void launch_hc_up_mfn(const float* t, const uint8_t* w_up, const float* hn, int hc, int D, int N, float inv_hc, float* x, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    if (halo_q4_is_gfx1103() && (D & 31) == 0 && hc == 4) {
+        constexpr int kDpb = 32;
+        switch (N) {
+            case 1: k_hc_up_mix_exact_n<kDpb, 1><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 1, inv_hc, x); return;
+            case 2: k_hc_up_mix_exact_n<kDpb, 2><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 2, inv_hc, x); return;
+            case 3: k_hc_up_mix_exact_n<kDpb, 3><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 3, inv_hc, x); return;
+            case 4: k_hc_up_mix_exact_n<kDpb, 4><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 4, inv_hc, x); return;
+            case 5: k_hc_up_mix_exact_n<kDpb, 5><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 5, inv_hc, x); return;
+            case 6: k_hc_up_mix_exact_n<kDpb, 6><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 6, inv_hc, x); return;
+            case 7: k_hc_up_mix_exact_n<kDpb, 7><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 7, inv_hc, x); return;
+            case 8: k_hc_up_mix_exact_n<kDpb, 8><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 8, inv_hc, x); return;
+            default: k_hc_up_mix_exact_n<kDpb, 16><<<dim3(D / kDpb, (N + 15) / 16), 256, 0, s>>>(t, w_up, hn, hc, D, N, inv_hc, x); return;
+        }
+    }
+#endif
     switch (N) {
         case 1: k_hc_up_mix_mf<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, w_up, hn, hc, D, inv_hc, x); break;
         case 2: k_hc_up_mix_mfn<4, 2><<<dim3(D / 4, 1), 256, 0, s>>>(t, w_up, hn, hc, D, N, inv_hc, x); break;
@@ -1029,6 +1199,26 @@ void launch_hc_up_mfn(const float* t, const uint8_t* w_up, const float* hn, int 
     }
 }
 
+void launch_hc_up_q8(const float* t, const uint8_t* w_up, const float* hn, int hc, int D, int N, float inv_hc, float* x, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    if (halo_q4_is_gfx1103() && (D & 31) == 0 && hc == 4) {
+        constexpr int kDpb = 32;
+        switch (N) {
+            case 1: k_hc_up_mix_q8_n<kDpb, 1><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 1, inv_hc, x); return;
+            case 2: k_hc_up_mix_q8_n<kDpb, 2><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 2, inv_hc, x); return;
+            case 3: k_hc_up_mix_q8_n<kDpb, 3><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 3, inv_hc, x); return;
+            case 4: k_hc_up_mix_q8_n<kDpb, 4><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 4, inv_hc, x); return;
+            case 5: k_hc_up_mix_q8_n<kDpb, 5><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 5, inv_hc, x); return;
+            case 6: k_hc_up_mix_q8_n<kDpb, 6><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 6, inv_hc, x); return;
+            case 7: k_hc_up_mix_q8_n<kDpb, 7><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 7, inv_hc, x); return;
+            case 8: k_hc_up_mix_q8_n<kDpb, 8><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 8, inv_hc, x); return;
+            default: k_hc_up_mix_q8_n<kDpb, 16><<<dim3(D / kDpb, (N + 15) / 16), 256, 0, s>>>(t, w_up, hn, hc, D, N, inv_hc, x); return;
+        }
+    }
+#endif
+    launch_hc_up_mfn(t, w_up, hn, hc, D, N, inv_hc, x, s);
+}
+
 // ---- STRATA_HALO_Q4 Stage 3 (FAST only): Q8_1 fused HC read (fuses Q8Blk quantization into k_hc_norm_rot -> v_dot4 down/inject)
 __global__ void __launch_bounds__(256) k_hc_norm_rot_q8(const float* __restrict__ h, const float* __restrict__ w, int hc, int D, float eps, float* __restrict__ hn,
                                                         strata::ling32::gpu::Q8Blk* __restrict__ rot_q8) {
@@ -1037,7 +1227,15 @@ __global__ void __launch_bounds__(256) k_hc_norm_rot_q8(const float* __restrict_
     const size_t base = (static_cast<size_t>(blockIdx.y) * hc + blockIdx.x) * D;
     const size_t wb = static_cast<size_t>(blockIdx.x) * D;
     float ss = 0.0f;
-    for (int d = threadIdx.x; d < D; d += blockDim.x) { const float v = h[base + d]; ss += v * v; }
+    const float4* h4 = reinterpret_cast<const float4*>(h + base);
+    const float4* w4 = reinterpret_cast<const float4*>(w + wb);
+    float4* hn4 = reinterpret_cast<float4*>(hn + base);
+    float4* t4 = reinterpret_cast<float4*>(tile);
+    const int D4 = D >> 2;
+    for (int d = threadIdx.x; d < D4; d += blockDim.x) {
+        const float4 v = h4[d];
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
     for (int off = 16; off >= 1; off >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, off);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (lane == 0) sh[warp] = ss;
@@ -1045,10 +1243,11 @@ __global__ void __launch_bounds__(256) k_hc_norm_rot_q8(const float* __restrict_
     float tot = 0.0f;
     for (int i = 0; i < (blockDim.x >> 5); ++i) tot += sh[i];
     const float r = rsqrtf(tot / static_cast<float>(D) + eps);
-    for (int d = threadIdx.x; d < D; d += blockDim.x) {
-        const float v = h[base + d] * r * (1.0f + w[wb + d]);
-        hn[base + d] = v;
-        tile[d] = v;
+    for (int d = threadIdx.x; d < D4; d += blockDim.x) {
+        const float4 hv = h4[d], wv = w4[d];
+        const float4 o = make_float4(hv.x * r * (1.0f + wv.x), hv.y * r * (1.0f + wv.y), hv.z * r * (1.0f + wv.z), hv.w * r * (1.0f + wv.w));
+        hn4[d] = o;
+        t4[d] = o;
     }
     __syncthreads();
     const int hw = lane >> 4, hl = lane & 15;
@@ -1096,10 +1295,9 @@ __global__ void __launch_bounds__(128) k_s8_split2f_q8_n(const uint8_t* __restri
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
             const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
-            const int x0 = *reinterpret_cast<const int*>(xb.qs + l8);
-            const int x1 = *reinterpret_cast<const int*>(xb.qs + l8 + 4);
-            int isum = hc_dp4a(static_cast<int>(ww[0]), x0, 0);
-            isum = hc_dp4a(static_cast<int>(ww[1]), x1, isum);
+            const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
+            int isum = hc_dp4a(static_cast<int>(ww[0]), x01.x, 0);
+            isum = hc_dp4a(static_cast<int>(ww[1]), x01.y, isum);
             acc[t] = fmaf(eff * xb.d, static_cast<float>(isum), acc[t]);
         }
     }
@@ -1573,6 +1771,11 @@ __global__ void __launch_bounds__(128) k_s8f_q8_halo(const uint8_t* __restrict__
                 const uint8_t* sbp = W + (static_cast<size_t>(rr) * nsb + sb) * 262;
                 const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
                 eff[r] = Dh * div255_hc(sbp[2 + g]);
+#if defined(__GFX11__)
+                const uint8_t* p = sbp + 6 + idx0;
+                ww[r][0] = hc_ld32_a2(p);
+                ww[r][1] = hc_ld32_a2(p + 4);
+#else
                 const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
                 const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
                 if (a & 2) {
@@ -1583,18 +1786,19 @@ __global__ void __launch_bounds__(128) k_s8f_q8_halo(const uint8_t* __restrict__
                     ww[r][0] = wp[0];
                     ww[r][1] = wp[1];
                 }
+#endif
             }
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 if (NT > 4 && t >= nv) break;
                 const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
-                const int x0 = *reinterpret_cast<const int*>(xb.qs + l8);
-                const int x1 = *reinterpret_cast<const int*>(xb.qs + l8 + 4);
+                const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
+                const float xd = xb.d;
 #pragma unroll
                 for (int r = 0; r < RB; ++r) {
-                    int isum = hc_dp4a(static_cast<int>(ww[r][0]), x0, 0);
-                    isum = hc_dp4a(static_cast<int>(ww[r][1]), x1, isum);
-                    acc[r][t] = fmaf(eff[r] * xb.d, static_cast<float>(isum), acc[r][t]);
+                    int isum = hc_dp4a(static_cast<int>(ww[r][0]), x01.x, 0);
+                    isum = hc_dp4a(static_cast<int>(ww[r][1]), x01.y, isum);
+                    acc[r][t] = fmaf(eff[r] * xd, static_cast<float>(isum), acc[r][t]);
                 }
             }
         }
@@ -1640,10 +1844,80 @@ __global__ void __launch_bounds__(128) k_s8f_q8_halo(const uint8_t* __restrict__
     }
 }
 
+// Single-launch in-register Q8 + v_dot4 GEMV for small-K (K <= 512, e.g. sh_down [2048, 512]): eliminates 1-block quant_q8 launch overhead!
+template <int NT, int RB>
+__global__ void __launch_bounds__(128) k_s8f_q8_inreg(const uint8_t* __restrict__ W, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * 4 + warp) * RB;
+    if (row0 >= rows) return;
+    const int nsb = K >> 8;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    float acc[RB][NT];
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
+#pragma unroll 2
+    for (int sb = 0; sb < nsb; ++sb) {
+        uint32_t ww[RB][2];
+        float eff[RB];
+#pragma unroll
+        for (int r = 0; r < RB; ++r) {
+            const int rr = min(row0 + r, rows - 1);
+            ld_s8f(W + (static_cast<size_t>(rr) * nsb + sb) * 262, g, idx0, ww[r], eff[r]);
+        }
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
+            const float4 xa = xp[0], xb = xp[1];
+            const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            float am = fmaxf(fmaxf(fmaxf(fabsf(xs[0]), fabsf(xs[1])), fmaxf(fabsf(xs[2]), fabsf(xs[3]))),
+                             fmaxf(fmaxf(fabsf(xs[4]), fabsf(xs[5])), fmaxf(fabsf(xs[6]), fabsf(xs[7]))));
+            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 1));
+            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 2));
+            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 4));
+            const float dx = am * (1.0f / 127.0f);
+            const float inv = am > 0.0f ? (127.0f / am) : 0.0f;
+            uint32_t xq0 = 0u, xq1 = 0u;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                xq0 |= (static_cast<uint32_t>(max(-127, min(127, __float2int_rn(xs[j] * inv)))) & 0xFFu) << (8 * j);
+                xq1 |= (static_cast<uint32_t>(max(-127, min(127, __float2int_rn(xs[4 + j] * inv)))) & 0xFFu) << (8 * j);
+            }
+#pragma unroll
+            for (int r = 0; r < RB; ++r) {
+                int isum = hc_dp4a(static_cast<int>(ww[r][0]), static_cast<int>(xq0), 0);
+                isum = hc_dp4a(static_cast<int>(ww[r][1]), static_cast<int>(xq1), isum);
+                acc[r][t] = fmaf(eff[r] * dx, static_cast<float>(isum), acc[r][t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) acc[r][t] += __shfl_xor_sync(0xFFFFFFFFu, acc[r][t], off);
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < RB; ++r)
+            if (row0 + r < rows)
+#pragma unroll
+                for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * out_stride + row0 + r] = acc[r][t];
+    }
+}
+
 template <int NT>
 void launch_s8f_q8(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, int nv, float* out, int out_stride, cudaStream_t s) {
     const int nsb = K >> 8;
-    constexpr int RB = (NT == 1) ? 1 : 2;
+    constexpr int RB = (NT <= 2) ? 1 : 2;
+#if defined(STRATA_USE_HIP)
+    // On 12-CU (6-WGP) gfx1103, WPR=1 with >= 48 blocks (rows >= 192*RB) already saturates the GPU with ZERO LDS and ZERO __syncthreads()!
+    if (halo_q4_is_gfx1103() && rows >= 192 * RB) {
+        k_s8f_q8_halo<1, NT, RB><<<(rows + 4 * RB - 1) / (4 * RB), 128, 0, s>>>(W, rows, K, xq, nv, out, out_stride);
+        return;
+    }
+#endif
     if (nsb >= 32) {
         k_s8f_q8_halo<4, NT, RB><<<(rows + RB - 1) / RB, 128, 0, s>>>(W, rows, K, xq, nv, out, out_stride);
     } else if (nsb >= 16) {
@@ -1677,14 +1951,14 @@ __global__ void __launch_bounds__(128) k_gemv2_swiglu_s8_q8(const uint8_t* __res
         for (int t = 0; t < NT; ++t) {
             if (NT > 4 && t >= nv) break;
             const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
-            const int x0 = *reinterpret_cast<const int*>(xb.qs + l8);
-            const int x1 = *reinterpret_cast<const int*>(xb.qs + l8 + 4);
-            int ig = hc_dp4a(static_cast<int>(wwg[0]), x0, 0);
-            ig = hc_dp4a(static_cast<int>(wwg[1]), x1, ig);
-            int iu = hc_dp4a(static_cast<int>(wwu[0]), x0, 0);
-            iu = hc_dp4a(static_cast<int>(wwu[1]), x1, iu);
-            ag[t] = fmaf(effg * xb.d, static_cast<float>(ig), ag[t]);
-            au[t] = fmaf(effu * xb.d, static_cast<float>(iu), au[t]);
+            const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
+            const float xd = xb.d;
+            int ig = hc_dp4a(static_cast<int>(wwg[0]), x01.x, 0);
+            ig = hc_dp4a(static_cast<int>(wwg[1]), x01.y, ig);
+            int iu = hc_dp4a(static_cast<int>(wwu[0]), x01.x, 0);
+            iu = hc_dp4a(static_cast<int>(wwu[1]), x01.y, iu);
+            ag[t] = fmaf(effg * xd, static_cast<float>(ig), ag[t]);
+            au[t] = fmaf(effu * xd, static_cast<float>(iu), au[t]);
         }
     }
 #pragma unroll
@@ -1729,7 +2003,7 @@ void hc_read_fused_fn_q8(const float* h, const float* norm_w, const uint8_t* w_d
     k_hc_norm_rot_q8<<<dim3(hc, N), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, xq);
     if (N <= 8) kSplitQ8[N](w_down, rank, w_inj, hc, hc * D, xq, t, raw, s);
     else k_s8_split2f_q8_tile16<<<dim3(rank + (w_inj ? hc : 0), (N + 15) / 16), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, hc, hc * D, N, xq, t, raw);
-    launch_hc_up_mfn(t, w_up, hn, hc, D, N, 1.0f / static_cast<float>(hc), x, s);
+    launch_hc_up_q8(t, w_up, hn, hc, D, N, 1.0f / static_cast<float>(hc), x, s);
 }
 
 bool hc_read_prefill_halo(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* rot_scratch,
@@ -1826,6 +2100,18 @@ void gemv_s8f_q8_pre_halo(const uint8_t* W, int rows, int K, const strata::ling3
 }
 
 void gemv_s8f_q8_halo(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    if (halo_q4_is_gfx1103() && K <= 512 && N >= 1 && N <= 4 && rows >= 128) {
+        constexpr int RB = 2;
+        const unsigned grid = static_cast<unsigned>((rows + 4 * RB - 1) / (4 * RB));
+        switch (N) {
+            case 1: k_s8f_q8_inreg<1, RB><<<grid, 128, 0, s>>>(W, rows, K, x, out, out_stride); return;
+            case 2: k_s8f_q8_inreg<2, RB><<<grid, 128, 0, s>>>(W, rows, K, x, out, out_stride); return;
+            case 3: k_s8f_q8_inreg<3, RB><<<grid, 128, 0, s>>>(W, rows, K, x, out, out_stride); return;
+            default: k_s8f_q8_inreg<4, RB><<<grid, 128, 0, s>>>(W, rows, K, x, out, out_stride); return;
+        }
+    }
+#endif
     if (!g_halo_q8_buf || N < 1 || N > 16 || N * (K >> 6) > g_halo_q8_cap) {
         gemv_s8f(W, rows, K, x, N, out, out_stride, s);
         return;

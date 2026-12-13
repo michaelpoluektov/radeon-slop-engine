@@ -16,6 +16,16 @@ namespace strata::q4lite::gpu {
 
 namespace {
 
+typedef uint32_t gemv_u32_a2_t __attribute__((aligned(2)));
+__device__ __forceinline__ uint32_t gemv_ld32_a2(const uint8_t* p) { return *reinterpret_cast<const gemv_u32_a2_t*>(p); }
+__device__ __forceinline__ float div255_gemv(uint32_t u) {
+    const float uf = __uint_as_float(u | 0x4B000000u) - 8388608.0f;
+    const float rcp = 1.0f / 255.0f;
+    const float q = uf * rcp;
+    const float r = fmaf(-q, 255.0f, uf);
+    return fmaf(r, rcp, q);
+}
+
 __device__ __forceinline__ int s8_dp4a(int a, int b, int c) {
 #if defined(STRATA_USE_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610)
     return __dp4a(a, b, c);
@@ -206,7 +216,12 @@ __global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, cons
                 if (FILE) {   // the file form: superblocks of 262 bytes, row = nsb of them
                     const uint8_t* sbp = static_cast<const uint8_t*>(qv) + (static_cast<size_t>(rr) * nsb + sb) * 262;
                     const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
-                    eff[r] = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
+                    eff[r] = Dh * div255_gemv(sbp[2 + g]);
+#if defined(__GFX11__)
+                    const uint8_t* p = sbp + 6 + idx0;
+                    w[r].x = gemv_ld32_a2(p);
+                    w[r].y = gemv_ld32_a2(p + 4);
+#else
                     const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
                     const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
                     if (a & 2) {
@@ -217,6 +232,7 @@ __global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, cons
                         w[r].x = wp[0];
                         w[r].y = wp[1];
                     }
+#endif
                 } else {
                     eff[r] = ep[static_cast<size_t>(rr) * (K >> 6) + sb * 4 + g];
                     w[r] = *reinterpret_cast<const uint2*>(static_cast<const int8_t*>(qv) + static_cast<size_t>(rr) * K + sb * 256 + idx0);
@@ -294,10 +310,15 @@ __global__ void __launch_bounds__(128) k_s8f_split(const uint8_t* __restrict__ W
         for (int sb = part; sb < nsb; sb += WPR) {
             const uint8_t* sbp = wr + static_cast<size_t>(sb) * 262;
             const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
-            const float eff = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
+            const float eff = Dh * div255_gemv(sbp[2 + g]);
+            uint32_t ww[2];
+#if defined(__GFX11__)
+            const uint8_t* p = sbp + 6 + idx0;
+            ww[0] = gemv_ld32_a2(p);
+            ww[1] = gemv_ld32_a2(p + 4);
+#else
             const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
             const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
-            uint32_t ww[2];
             if (a & 2) {
                 const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
                 ww[0] = __funnelshift_r(w0, w1, 16);
@@ -306,6 +327,7 @@ __global__ void __launch_bounds__(128) k_s8f_split(const uint8_t* __restrict__ W
                 ww[0] = wp[0];
                 ww[1] = wp[1];
             }
+#endif
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 if (NT > 4 && t >= nv) break;   // window of nv < NT tokens (NT = 8, 12, 16 pad up)
@@ -357,8 +379,13 @@ void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int
         return;
     }
     if constexpr (NT <= 4) {
-    if (nsb >= 16) k_s8f_split<4, 8, NT><<<rows, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
-    else if (nsb >= 4) k_s8f_split<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
+#if defined(STRATA_USE_HIP)
+    constexpr int kUnr = 2;   // HIP RDNA3: avoids 108-176 VGPR blowup while keeping full load pipelining
+#else
+    constexpr int kUnr = 8;
+#endif
+    if (nsb >= 16) k_s8f_split<4, kUnr, NT><<<rows, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
+    else if (nsb >= 4) k_s8f_split<2, kUnr, NT><<<(rows + 1) / 2, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
     else k_s8f_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
     }
 }

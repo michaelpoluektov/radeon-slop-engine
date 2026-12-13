@@ -70,6 +70,8 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 __device__ __forceinline__ uint32_t ld16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
+typedef uint32_t moe_u32_a2_t __attribute__((aligned(2)));
+__device__ __forceinline__ uint32_t moe_ld32_a2(const uint8_t* p) { return *reinterpret_cast<const moe_u32_a2_t*>(p); }
 __device__ __forceinline__ uint32_t swar_sub4(uint32_t x, uint32_t y) {   // per-byte x - y modulo 256
     return ((x | 0x80808080u) - (y & 0x7F7F7F7Fu)) ^ ((x ^ ~y) & 0x80808080u);
 }
@@ -109,7 +111,7 @@ __device__ __forceinline__ void dispatch_code(int code, F&& f) {
 // launched only when STRATA_Q4_CONST_LUT (or STRATA_Q4_ARCH=1) asks for a constant table (lut_mode() != 0, the host side picks the instance).
 __constant__ uint32_t c_e8p_tab[512];
 __constant__ uint32_t c_trit_tab[512];
-__device__ uint32_t g_trit_tab[512];
+__device__ __align__(16) uint32_t g_trit_tab[512];
 __constant__ int c_use_const_lut;
 
 // the host's choice of instance (read once; moe_set_e8p_table fills the constant tables only when it is not 0)
@@ -174,10 +176,15 @@ __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, i
 // bytes are the unsigned bit patterns of codes 2..6 (q = byte - half) and signed int8 integers for codes 1, 7, 8
 template <int C, int L = 0>
 __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint32_t* tab, uint32_t& w0, uint32_t& w1) {
-    if constexpr (L == 0 && C == 7) {   // the 0.2.29 code (shared table only)
+    if constexpr (L == 0 && C == 7) {   // the 0.2.29 code (or direct L1D uint2 table on gfx11)
         const uint32_t v = ld16(blk + 6 + 2 * lane);
         const uint32_t idx = v & 0xFFu, sg = v >> 8;
+#if defined(__GFX11__)
+        const uint2 m = reinterpret_cast<const uint2*>(tab)[idx];
+        const uint32_t m0 = m.x, m1 = m.y;
+#else
         const uint32_t m0 = tab[idx * 2], m1 = tab[idx * 2 + 1];
+#endif
         const uint32_t n0 = (((sg & 15u) * 0x00204081u) & 0x01010101u) * 255u;
         const uint32_t n1 = ((((sg >> 4) & 15u) * 0x00204081u) & 0x01010101u) * 255u;
         w0 = swar_sub4(m0 ^ n0, n0);
@@ -221,6 +228,47 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
         const uint64_t win = (lo >> (8 * o)) | ((hi << (63 - 8 * o)) << 1);
         w0 = static_cast<uint32_t>(win);
         w1 = static_cast<uint32_t>(win >> 32);
+#if defined(__GFX11__)
+    } else if constexpr (C == 2 || C == 3) {
+        const uint8_t* pl = blk + 6;
+        const uint32_t c01 = ld16(pl + 2 * lane);
+        const uint32_t c0 = c01 & 0xFFu, c1 = c01 >> 8;
+        const uint32_t x0 = (c0 | (c0 << 12)) & 0x000F000Fu;
+        const uint32_t x1 = (c1 | (c1 << 12)) & 0x000F000Fu;
+        uint32_t a = (x0 | (x0 << 6)) & 0x03030303u;
+        uint32_t b = (x1 | (x1 << 6)) & 0x03030303u;
+        if constexpr (C == 3) {
+            const uint32_t hb = pl[64 + lane];
+            a |= ((hb & 0xFu) * 0x00810204u) & 0x04040404u;
+            b |= ((hb >> 4) * 0x00810204u) & 0x04040404u;
+        }
+        w0 = a;
+        w1 = b;
+    } else if constexpr (C == 4 || C == 5 || C == 6) {
+        const uint8_t* pl = blk + 6;
+        const uint32_t pk = moe_ld32_a2(pl + 4 * lane);
+        const uint32_t ev = pk & 0x0F0F0F0Fu, od = (pk >> 4) & 0x0F0F0F0Fu;
+        uint32_t a = __builtin_amdgcn_perm(od, ev, 0x05010400u);
+        uint32_t b = __builtin_amdgcn_perm(od, ev, 0x07030602u);
+        if constexpr (C == 5) {
+            const uint32_t hb = pl[128 + lane];
+            a |= ((hb & 0xFu) * 0x02040810u) & 0x10101010u;
+            b |= ((hb >> 4) * 0x02040810u) & 0x10101010u;
+        } else if constexpr (C == 6) {
+            const uint32_t h01 = ld16(pl + 128 + 2 * lane);
+            const uint32_t h0 = h01 & 0xFFu, h1 = h01 >> 8;
+            const uint32_t x0 = (h0 | (h0 << 12)) & 0x000F000Fu;
+            const uint32_t x1 = (h1 | (h1 << 12)) & 0x000F000Fu;
+            a |= ((x0 | (x0 << 6)) & 0x03030303u) << 4;
+            b |= ((x1 | (x1 << 6)) & 0x03030303u) << 4;
+        }
+        w0 = a;
+        w1 = b;
+    } else if constexpr (C == 8) {
+        const uint8_t* pl = blk + 6 + 8 * lane;
+        w0 = moe_ld32_a2(pl);
+        w1 = moe_ld32_a2(pl + 4);
+#endif
     } else {
         uint32_t w[2];
         dk::load_w8<C>(blk + 6, 8 * lane, w);
@@ -241,7 +289,7 @@ __device__ __forceinline__ float qval(uint32_t wp, int j) {
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- the row dot
 // rowp[r]: the first superblock of RB rows; act[t]: the activation row of token t (float [K] or Q8Blk [K/64]); only the first ntok tokens are used.  acc[r][t] gets the butterfly-summed row dots.
-template <int C, bool Q8, int RB, int NT, int L = 0>
+template <int C, bool Q8, int RB, int NT, int L = 0, int UNR = kSbUnroll>
 __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int nsb, const void* const (&act)[NT], int ntok, int lane, const uint32_t* tab, float (&acc)[RB][NT]) {
     constexpr int SB = sb_bytes(C);
     const int g = lane >> 3, idx0 = lane * 8;
@@ -249,7 +297,7 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
     for (int r = 0; r < RB; ++r)
 #pragma unroll
         for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
-#pragma unroll kSbUnroll
+#pragma unroll UNR
     for (int sb = 0; sb < nsb; ++sb) {
         uint32_t w0[RB], w1[RB];
         float eff[RB];
@@ -286,15 +334,17 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
             for (int t = 0; t < NT; ++t) {
                 if (t < ntok) {
                     const Q8Blk& xb = static_cast<const Q8Blk*>(act[t])[sb * 4 + g];
-                    const int x0 = *reinterpret_cast<const int*>(xb.qs + (lane & 7) * 8), x1 = *reinterpret_cast<const int*>(xb.qs + (lane & 7) * 8 + 4);
+                    const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + (lane & 7) * 8);
+                    const float xd = xb.d;
+                    const float xbias = code_signed(C) ? 0.0f : -((sk_half(C) * 0.125f) * xb.s);
 #pragma unroll
                     for (int r = 0; r < RB; ++r) {
-                        int isum = q4_dp4a(static_cast<int>(w0[r]), x0, 0);
-                        isum = q4_dp4a(static_cast<int>(w1[r]), x1, isum);
+                        int isum = q4_dp4a(static_cast<int>(w0[r]), x01.x, 0);
+                        isum = q4_dp4a(static_cast<int>(w1[r]), x01.y, isum);
                         if constexpr (code_signed(C)) {
-                            acc[r][t] = fmaf(eff[r] * xb.d, static_cast<float>(isum), acc[r][t]);
+                            acc[r][t] = fmaf(eff[r] * xd, static_cast<float>(isum), acc[r][t]);
                         } else {
-                            const float tt = fmaf(xb.d, static_cast<float>(isum), -((sk_half(C) * 0.125f) * xb.s));
+                            const float tt = fmaf(xd, static_cast<float>(isum), xbias);
                             acc[r][t] = fmaf(eff[r], tt, acc[r][t]);
                         }
                     }
@@ -311,10 +361,12 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- per-pair gate/up and down
 // DN = false: gu[p][r] = W_gu(row r) . act[token], rows = 2I, K = D;  DN = true: ye[p][r] = W_dn(row r) . act[p], rows = D, K = I
-template <bool DN, bool Q8, int L = 0>
+template <bool DN, bool Q8, int L = 0, int RB = kRB, int UNR = kSbUnroll>
 __global__ void __launch_bounds__(128) k_gemv(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int rows, int K, int I,
                                               const void* __restrict__ act, float* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs, const uint32_t* __restrict__ e8p) {
+#if !defined(__GFX11__)
     __shared__ __align__(16) uint32_t s_tab[512];
+#endif
     const int p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int e = layer_base + idx[p];
     const ExpertDesc d = desc[e];
@@ -324,21 +376,75 @@ __global__ void __launch_bounds__(128) k_gemv(const uint8_t* __restrict__ sec4, 
     const size_t a_off = DN ? static_cast<size_t>(p) : static_cast<size_t>(p / top_k);
     const void* a = Q8 ? static_cast<const void*>(static_cast<const Q8Blk*>(act) + a_off * (K >> 6)) : static_cast<const void*>(static_cast<const float*>(act) + a_off * K);
     const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
-    const int row0 = (blockIdx.x * 4 + warp) * kRB;
+    const int row0 = (blockIdx.x * 4 + warp) * RB;
     dispatch_code(code, [&](auto cc) {
         constexpr int C = decltype(cc)::value;
+#if defined(__GFX11__)
+        // Direct L1D table lookup (e8p / g_trit_tab are 2 KiB vs 32 KiB L1D): zero LDS, zero __syncthreads(), max WGP occupancy!
+        const uint32_t* tab = (C == 7) ? e8p : (C == 1) ? g_trit_tab : nullptr;
+#else
         fill_tab<C, L>(s_tab, e8p, threadIdx.x, blockDim.x);
+        const uint32_t* tab = s_tab;
+#endif
         const int nsb = K >> 8;
-        const uint8_t* rp[kRB];
+        const uint8_t* rp[RB];
 #pragma unroll
-        for (int r = 0; r < kRB; ++r) rp[r] = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
-        float acc[kRB][1];
+        for (int r = 0; r < RB; ++r) rp[r] = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
+        float acc[RB][1];
         const void* ap[1] = {a};
-        row_dot<C, Q8, kRB, 1, L>(rp, nsb, ap, 1, lane, s_tab, acc);
+        row_dot<C, Q8, RB, 1, L, UNR>(rp, nsb, ap, 1, lane, tab, acc);
         if (lane == 0) {
 #pragma unroll
-            for (int r = 0; r < kRB; ++r)
+            for (int r = 0; r < RB; ++r)
                 if (row0 + r < rows) out[static_cast<size_t>(p) * rows + row0 + r] = acc[r][0];
+        }
+    });
+}
+
+// gfx1103 32-row/block chunked MoE GEMV: amortizes 1-instruction uint4 LDS e8p copy across 32 rows for C=7 (32-bank LDS ds_read_b64 vs scattered L1D!),
+// and eliminates 4x block launch overhead for C=3/4/5/6/8 (0 barriers for non-table codes).
+template <bool DN, bool Q8, int L = 0>
+__global__ void __launch_bounds__(128) k_gemv_ch4(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int rows, int K, int I,
+                                                  const void* __restrict__ act, float* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs, const uint32_t* __restrict__ e8p) {
+    __shared__ __align__(16) uint32_t s_tab[512];
+    const int p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int e = layer_base + idx[p];
+    const ExpertDesc d = desc[e];
+    const uint8_t* slab = slab_ptrs ? slab_ptrs[e] : sec4 + d.off;
+    if (!slab) return;
+    const int code = DN ? d.dn_code : d.gu_code;
+    const size_t a_off = DN ? static_cast<size_t>(p) : static_cast<size_t>(p / top_k);
+    const void* a = Q8 ? static_cast<const void*>(static_cast<const Q8Blk*>(act) + a_off * (K >> 6)) : static_cast<const void*>(static_cast<const float*>(act) + a_off * K);
+    const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
+    const int base_row = static_cast<int>(blockIdx.x) * 32 + warp * 2;
+    dispatch_code(code, [&](auto cc) {
+        constexpr int C = decltype(cc)::value;
+        const uint32_t* tab = nullptr;
+        if constexpr (C == 7) {
+            reinterpret_cast<uint4*>(s_tab)[threadIdx.x] = reinterpret_cast<const uint4*>(e8p)[threadIdx.x];
+            __syncthreads();
+            tab = s_tab;
+        } else if constexpr (C == 1) {
+            reinterpret_cast<uint4*>(s_tab)[threadIdx.x] = reinterpret_cast<const uint4*>(g_trit_tab)[threadIdx.x];
+            __syncthreads();
+            tab = s_tab;
+        }
+        const int nsb = K >> 8;
+        const void* ap[1] = {a};
+#pragma unroll 1
+        for (int ch = 0; ch < 4; ++ch) {
+            const int row0 = base_row + ch * 8;
+            if (row0 >= rows) break;
+            const uint8_t* rp[2] = {
+                wbase + static_cast<size_t>(row0) * nsb * sb_bytes(C),
+                wbase + static_cast<size_t>(min(row0 + 1, rows - 1)) * nsb * sb_bytes(C)
+            };
+            float acc[2][1];
+            row_dot<C, Q8, 2, 1, L, kSbUnroll>(rp, nsb, ap, 1, lane, tab, acc);
+            if (lane == 0) {
+                out[static_cast<size_t>(p) * rows + row0] = acc[0][0];
+                if (row0 + 1 < rows) out[static_cast<size_t>(p) * rows + row0 + 1] = acc[1][0];
+            }
         }
     });
 }
@@ -1296,8 +1402,6 @@ bool moe_set_e8p_table(const uint8_t* host_2048) {
         p = static_cast<uint32_t*>(q);
         g_e8p_dev[dev & 63] = p;
     }
-    if (lut_mode() == 0) return cudaMemcpy(p, host_2048, 2048, cudaMemcpyHostToDevice) == cudaSuccess;   // 0.2.29: the L = 0 kernels read only this copy
-    // the constant-table mode (L = 1 kernels): the constant / global tables and the mode they read
     uint32_t trit_host[512] = {};
     for (int b = 0; b < 243; ++b) {
         int x = b;
@@ -1309,6 +1413,11 @@ bool moe_set_e8p_table(const uint8_t* host_2048) {
         trit_host[2 * b] = lo;
         trit_host[2 * b + 1] = static_cast<uint32_t>((x % 3 - 1) & 0xFF);
     }
+    if (lut_mode() == 0) {
+        return cudaMemcpy(p, host_2048, 2048, cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpyToSymbol(g_trit_tab, trit_host, 2048) == cudaSuccess;
+    }
+    // the constant-table mode (L = 1 kernels): the constant / global tables and the mode they read
     const int use_const = lut_mode();
     return cudaMemcpy(p, host_2048, 2048, cudaMemcpyHostToDevice) == cudaSuccess &&
            cudaMemcpyToSymbol(c_e8p_tab, host_2048, 2048) == cudaSuccess &&
@@ -1367,6 +1476,14 @@ void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t 
 void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,
             const uint8_t* const* slab_ptrs) {
     (void)E;
+#if defined(STRATA_USE_HIP)
+    if (halo_q4_is_gfx1103()) {
+        const dim3 grid4((2 * I + 31) / 32, N * top_k);
+        if (act_q8) (lut_mode() != 0 ? k_gemv_ch4<false, true, 1> : k_gemv_ch4<false, true, 0>)<<<grid4, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
+        else (lut_mode() != 0 ? k_gemv_ch4<false, false, 1> : k_gemv_ch4<false, false, 0>)<<<grid4, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
+        return;
+    }
+#endif
     const dim3 grid((2 * I + 4 * kRB - 1) / (4 * kRB), N * top_k);
     if (act_q8) (lut_mode() != 0 ? k_gemv<false, true, 1> : k_gemv<false, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
     else (lut_mode() != 0 ? k_gemv<false, false, 1> : k_gemv<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
@@ -1381,6 +1498,14 @@ void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const 
 void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s,
             const uint8_t* const* slab_ptrs) {
     (void)E;
+#if defined(STRATA_USE_HIP)
+    if (halo_q4_is_gfx1103()) {
+        const dim3 grid4((D + 31) / 32, N * top_k);
+        if (act_q8) (lut_mode() != 0 ? k_gemv_ch4<true, true, 1> : k_gemv_ch4<true, true, 0>)<<<grid4, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
+        else (lut_mode() != 0 ? k_gemv_ch4<true, false, 1> : k_gemv_ch4<true, false, 0>)<<<grid4, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
+        return;
+    }
+#endif
     const dim3 grid((D + 4 * kRB - 1) / (4 * kRB), N * top_k);
     if (act_q8) (lut_mode() != 0 ? k_gemv<true, true, 1> : k_gemv<true, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
     else (lut_mode() != 0 ? k_gemv<true, false, 1> : k_gemv<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
@@ -2095,7 +2220,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     if (g_pf_i8_dense <= 0) return false;
     const int halo_m = halo_q4_mode(dev);
     if (rows <= 8) {
-        if (W && split_mode == 0 && halo_m == 2 && code == 8 && N >= 16) {
+        if (W && split_mode == 0 && halo_m == 2 && !halo_q4_is_gfx1103(dev) && code == 8 && N >= 16) {
             const unsigned blocks = static_cast<unsigned>((N + 3) / 4);
             const float* xf = static_cast<const float*>(x_in);
             switch (rows) {
@@ -2157,7 +2282,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
         const int nsb_d = K >> 8;
         const int nq = N >= 64 ? 4 : N >= 32 ? 2 : 1;
         const int blocks = ((rows + 127) / 128) * ((N + nq * 16 - 1) / (nq * 16));
-        const int z_target = (halo_m == 2) ? 80 : 192;   // FAST on 40-CU Strix Halo: 2 blocks/CU saturates CUs without split-K overhead
+        const int z_target = (halo_m == 2 && !halo_q4_is_gfx1103(dev)) ? 80 : 192;   // FAST on 40-CU Strix Halo: 2 blocks/CU; keep 192 on gfx1103 for exact split-K prefill parity
         int z = 1;
         while (blocks * z < z_target && z < 8 && nsb_d % (z * 2) == 0 && nsb_d / (z * 2) >= 2) z *= 2;
         float* dst_d = out;
