@@ -94,6 +94,15 @@ __global__ void select_row_kernel(const float* __restrict__ R, const int* __rest
 __global__ void scalar_sum_kernel(int* dst, const int* a, const int* b, int add) {
     if (threadIdx.x == 0) *dst = *a + (b ? *b : 0) + add;
 }
+__global__ void scalar_sub_kernel(int* dst, const int* a, const int* b) {
+    if (threadIdx.x == 0) {
+        const int v = *a - (b ? *b : 0);
+        *dst = v > 0 ? v : 0;
+    }
+}
+__global__ void scalar_set_kernel(int* dst, int val) {
+    if (threadIdx.x == 0) *dst = val;
+}
 __global__ void pack_report_kernel(const int* keep, const int* am, const int* dr, const float* conf, int* report) {
     const int i = threadIdx.x;
     if (i == 0) report[0] = *keep;
@@ -306,6 +315,8 @@ void df2_capture_tap(const float* x, float* taps_out, int N, int D, int n_taps, 
 void build_refresh_ids(const int* win, const int* am, const int* keep, int n, int* out, cudaStream_t s) { refresh_ids_kernel<<<1, 32, 0, s>>>(win, am, keep, n, out); }
 void select_row(const float* R, const int* keep, int n, int HD, float* out, cudaStream_t s) { select_row_kernel<<<(HD + 255) / 256, 256, 0, s>>>(R, keep, n, HD, out); }
 void scalar_sum(int* dst, const int* a, const int* b, int add, cudaStream_t s) { scalar_sum_kernel<<<1, 32, 0, s>>>(dst, a, b, add); }
+void scalar_sub(int* dst, const int* a, const int* b, cudaStream_t s) { scalar_sub_kernel<<<1, 32, 0, s>>>(dst, a, b); }
+void scalar_set(int* dst, int val, cudaStream_t s) { scalar_set_kernel<<<1, 32, 0, s>>>(dst, val); }
 void pack_report(const int* keep, const int* am, const int* dr, const float* conf, int* report, cudaStream_t s) { pack_report_kernel<<<1, 32, 0, s>>>(keep, am, dr, conf, report); }
 void top1_prob(const float* lg, int n, float* out, cudaStream_t s) { top1_prob_kernel<<<1, 1024, 0, s>>>(lg, n, out); }
 
