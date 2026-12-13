@@ -289,7 +289,13 @@ int main(int argc, char** argv) {
         buf << idf.rdbuf();
         o.ids_csv = buf.str();
     }
-    if (halo == 2 && !o.chunk_set && halo_q4_env_sub("STRATA_HALO_Q4_CHUNK4K", true)) o.max_tokens = 4096;
+    if (halo == 2 && !o.chunk_set) {
+        if (halo_q4_env_sub("STRATA_HALO_Q4_CHUNK4K", true)) {
+            o.max_tokens = 4096;
+        } else if (halo_q4_is_gfx1103(o.device) && halo_q4_env_sub("STRATA_HALO_Q4_CHUNK2K", true)) {
+            o.max_tokens = 2048;
+        }
+    }
     constexpr int kMaxChunk = 4096;
     if (o.max_tokens > kMaxChunk) {
         std::fprintf(stderr, "qwen4-engine: note: the prefill chunk (--max-tokens / --chunk %d) is clamped to %d tokens (attention kernel limit); longer prompts are fed in several chunks\n", o.max_tokens, kMaxChunk);
@@ -314,21 +320,51 @@ int main(int argc, char** argv) {
         popt.use_noncoherent_weights = true;
         if (!global_pool().init(popt, err)) { std::fprintf(stderr, "pool init: %s\n", err.c_str()); return 1; }
         pool_guard.owned = true;
+        // Keep chunk sizing pool-safe for larger custom checkpoints (~18-21 GiB) when --chunk was not explicitly specified.
+        if (!o.chunk_set && o.max_tokens > 1024) {
+            const uint64_t resident_est = f.section_bytes(1) + f.section_bytes(4);
+            const uint64_t cap_b = static_cast<uint64_t>(o.pool_mib) << 20;
+            if (cap_b < resident_est + (4ull << 30)) {
+                std::fprintf(stderr, "qwen4-engine: note: default prefill chunk %d -> 1024 (keeps headroom in %lld MiB pool for %.2f GiB checkpoint)\n",
+                             o.max_tokens, o.pool_mib, resident_est / 1073741824.0);
+                o.max_tokens = 1024;
+            }
+        }
     }
     if (!o.mtp.empty()) {
         uint64_t tot_b = 0;
-        const uint64_t free_b = q4_free_device_bytes(o.device, &tot_b);
+        const uint64_t free_b = global_pool().active() ? global_pool().remaining_bytes() : q4_free_device_bytes(o.device, &tot_b);
         std::error_code fec;
-        const std::uintmax_t file_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, fec);
+        uint64_t file_b = o.model.empty() ? 0 : static_cast<uint64_t>(std::filesystem::file_size(o.model, fec));
+        if (fec) file_b = 0;
+        // Disk-offloaded embed_tokens (~500 MiB) does not occupy StaticPool/VRAM.
+        const bool will_embed_disk = (o.embed_io == "disk") || (o.embed_io == "auto" && o.embed_host < 0 && o.pool_mib > 0);
+        if (will_embed_disk) {
+            if (const TensorInfo* et = f.man().find("model.language_model.embed_tokens.weight")) {
+                file_b = file_b > et->bytes ? (file_b - et->bytes) : 0;
+            }
+        }
         std::string tier_lc = man.tier;
         for (char& ch : tier_lc) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        const Q4MtpPlan plan_m = q4_mtp_plan(free_b >> 20, fec ? 0 : static_cast<uint64_t>(file_b >> 20), o.max_tokens, o.chunk_set, o.max_ctx, std::max(1, o.parallel), o.vram_reserve_mb,
-                                             tier_lc.find("ultra") != std::string::npos, halo == 2 ? kHaloLazyPerTokenMib : 0.0);
+        const double lazy_mib = (halo == 2 && !global_pool().active()) ? kHaloLazyPerTokenMib : 0.0;
+        const Q4MtpPlan plan_m = q4_mtp_plan(free_b >> 20, file_b >> 20, o.max_tokens, o.chunk_set, o.max_ctx, std::max(1, o.parallel), o.vram_reserve_mb,
+                                             tier_lc.find("ultra") != std::string::npos, lazy_mib);
         for (const std::string& n : plan_m.notes) std::fprintf(stderr, "qwen4-engine: note: %s\n", n.c_str());
         o.max_tokens = plan_m.chunk;
         if (o.parallel > plan_m.slots) o.parallel = plan_m.slots;
-        if (plan_m.drop_mtp) o.mtp.clear();
-        else o.vram_reserve_mb = plan_m.reserve_mib;
+        if (plan_m.drop_mtp) {
+            o.mtp.clear();
+        } else {
+#ifdef Q4_MTP_HAS_UMA_RESERVE
+            if (global_pool().active()) {
+                const uint64_t uma_res = q4_mtp_reserve_mib_uma(o.max_tokens, o.max_ctx, std::max(1, o.parallel), true);
+                o.vram_reserve_mb = o.vram_reserve_set ? std::max<uint64_t>(o.vram_reserve_mb, uma_res) : uma_res;
+            } else
+#endif
+            {
+                o.vram_reserve_mb = plan_m.reserve_mib;
+            }
+        }
     }
     // ---- pictures: the file's header only (a missing / foreign / truncated file = one line, pictures off, the model runs text).  The card keeps the reader's weights + one picture free of experts.
     Q4Vision vision;
@@ -363,7 +399,7 @@ int main(int argc, char** argv) {
     lo.device = o.device;
     lo.load_experts = false;
     uint64_t free0 = 0, total0 = 0;
-    cudaSetDevice(o.device);
+    (void) cudaSetDevice(o.device);
     bool integrated = false;
     free0 = q4_free_device_bytes(o.device, &total0, &integrated);
     (void)free0;
@@ -404,6 +440,15 @@ int main(int argc, char** argv) {
     eo.slots = slots_asked;
     if (slots_asked > 1 && eo.logits_rows < slots_asked) eo.logits_rows = std::max(16, slots_asked);
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
+    {
+        // Reserve deferred Section 4 experts + reserve_mb so StrixRadixPagedArena never starves resident experts on large custom checkpoints.
+        uint64_t exp_res = f.section_bytes(4);
+        if (!global_pool().active()) {
+            if (o.expert_frac >= 0.0 && o.expert_frac < 1.0) exp_res = static_cast<uint64_t>(exp_res * o.expert_frac);
+            if (o.vram_budget_gb >= 0.0) exp_res = std::min(exp_res, static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0));
+        }
+        eo.kv_reserve_bytes = exp_res + o.vram_reserve_mb * (1ull << 20);
+    }
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
     if (vision_on && !eng.enable_mm(err)) { std::fprintf(stderr, "[vision] pictures are off: %s\n", err.c_str()); vision_on = false; }   // before the first forward: the decode graphs capture the M-RoPE table's address
@@ -412,7 +457,9 @@ int main(int argc, char** argv) {
         const uint64_t freeb = q4_free_device_bytes(o.device);
         const uint64_t reserve = o.vram_reserve_mb * (1ull << 20);
         ExpertPlan plan;
-        plan.vram_budget = freeb > reserve ? freeb - reserve : 0;
+        // Under unified UMA StaticPool, WeightsNonCoherent and HostControl share the exact same cap;
+        // keep 100% of experts in fast NonCoherent memory unless --vram-budget / --expert-frac overrides.
+        plan.vram_budget = global_pool().active() ? ~0ull : (freeb > reserve ? freeb - reserve : 0);
         if (o.vram_budget_gb >= 0.0) plan.vram_budget = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
         plan.vram_frac = o.expert_frac;
         std::string how = "expert id order";
@@ -495,6 +542,7 @@ int main(int argc, char** argv) {
             while (done < ids.size()) {
                 const int n = static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done));
                 const bool last = done + n == ids.size();
+                if (!last) eng.hint_next(ids.data() + done + n, static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done - n)));
                 if (!eng.forward(ids.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) return false;
                 done += n;
             }
@@ -527,10 +575,10 @@ int main(int argc, char** argv) {
                 if (at + n >= g.size()) break;
                 const auto t0 = std::chrono::steady_clock::now();
                 if (!eng.spec_launch(g.data() + at, n, err)) { std::fprintf(stderr, "bench window: %s\n", err.c_str()); return 1; }
-                cudaStreamSynchronize(eng.stream());
+                (void) cudaStreamSynchronize(eng.stream());
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 int keep = 0;
-                cudaMemcpy(&keep, eng.spec_dev().keep, sizeof(int), cudaMemcpyDeviceToHost);
+                (void) cudaMemcpy(&keep, eng.spec_dev().keep, sizeof(int), cudaMemcpyDeviceToHost);
                 eng.spec_finish(keep);
                 at += static_cast<size_t>(std::max(1, keep));
                 if (r >= 2) { tot += ms; ++timed; full += keep == n; }
@@ -747,6 +795,7 @@ int main(int argc, char** argv) {
                     eng.reset();
                     for (int a = 0; a < jb.co;) {   // the prompt: ordinary prefill chunks
                         const int n = std::min(o.max_tokens, jb.co - a);
+                        if (a + n < jb.co) eng.hint_next(jb.ids.data() + a + n, std::min(o.max_tokens, jb.co - (a + n)));
                         if (!eng.forward(jb.ids.data() + a, n, 0, nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
                         a += n;
                     }

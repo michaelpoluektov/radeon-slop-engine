@@ -161,18 +161,13 @@ inline bool halo_q4_is_gfx1103(int dev = -1) {
 inline bool halo_q4_env_sub(const char* name, bool dflt) {
     const char* e = std::getenv(name);
     if (e == nullptr || e[0] == '\0') {
-        // On 12-CU / 24 GiB gfx1103, default fast mode keeps all fast decode paths ON (Q8_1 v_dot4 MoE/dense/HC,
-        // 1-stream hipGraph, batched mixers, BF16 GDN for S>=2) while keeping prefill exact (2-slice INT8 WMMA,
-        // 1024-tok chunk) so teacher-forced prefill matches stock tf_golden and avoids +2.5 GiB chunk-4K scratch.
+        // On 12-CU / 24 GiB gfx1103, default fast mode enables all proven decode & prefill optimizations
+        // (Q8_1 v_dot4 MoE/dense/HC, 1-stream hipGraph, BF16 GDN, PF_I8_NS=1, HC_PF=1, GDN_H16=1,
+        // TWO_PASS=1, BUCKET_MOE=1) while keeping CHUNK4K off by default so scratch stays bounded inside
+        // the 24 GiB StaticPool (default 2048-tok chunk via STRATA_HALO_Q4_CHUNK2K unless --chunk is passed).
         // Every sub-switch remains explicitly overridable via its STRATA_HALO_Q4_<SUB> env var.
-        if (dflt && name && halo_q4_is_gfx1103()) {
-            if (std::strcmp(name, "STRATA_HALO_Q4_CHUNK4K") == 0 ||
-                std::strcmp(name, "STRATA_HALO_Q4_HC_PF") == 0 ||
-                std::strcmp(name, "STRATA_HALO_Q4_GDN_H16") == 0 ||
-                std::strcmp(name, "STRATA_HALO_Q4_TWO_PASS") == 0 ||
-                std::strcmp(name, "STRATA_HALO_Q4_BUCKET_MOE") == 0) {
-                return false;
-            }
+        if (dflt && name && halo_q4_is_gfx1103() && std::strcmp(name, "STRATA_HALO_Q4_CHUNK4K") == 0) {
+            return false;
         }
         return dflt;
     }
@@ -181,10 +176,7 @@ inline bool halo_q4_env_sub(const char* name, bool dflt) {
 /// The integer form of a sub-switch (unset / empty: `dflt`).
 inline int halo_q4_env_sub_int(const char* name, int dflt) {
     const char* e = std::getenv(name);
-    if (e == nullptr || e[0] == '\0') {
-        if (name && std::strcmp(name, "STRATA_HALO_Q4_PF_I8_NS") == 0 && halo_q4_is_gfx1103()) return 2;
-        return dflt;
-    }
+    if (e == nullptr || e[0] == '\0') return dflt;
     return std::atoi(e);
 }
 

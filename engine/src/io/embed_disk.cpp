@@ -30,9 +30,10 @@ constexpr int kTotalWorkers = 4;               // Thread 0 = caller, threads 1..
 constexpr int kBgWorkers = kTotalWorkers - 1;
 constexpr int kPrefillParallelMinN = 16;       // Use dedup + parallel gather for batches N >= 16
 constexpr int kPrefillParallelMinUnique = 4;   // Wake workers when at least 4 unique disk misses
-constexpr int kTileCap = 1024;                 // Fixed tile size for zero-alloc dedup in gather_rows
-constexpr int kDedupCap = 2048;                // Power of 2 >= 2 * kTileCap
+constexpr int kTileCap = 2048;                 // Fixed tile size for zero-alloc dedup in gather_rows (1 pass for 2K chunks)
+constexpr int kDedupCap = 4096;                // Power of 2 >= 2 * kTileCap
 constexpr uint32_t kDedupMask = static_cast<uint32_t>(kDedupCap - 1);
+constexpr int kAsyncMaxN = 4096;               // Max rows per zero-alloc async prefetch call
 
 inline uint32_t mix_token_id(int32_t key) noexcept {
     uint32_t h = static_cast<uint32_t>(key) * 2654435761u;
@@ -118,9 +119,36 @@ struct EmbedDiskStore::Impl {
     std::atomic<int> job_err_id{-1};
     std::atomic<bool> job_eof{false};
 
+    // Persistent async prefetch thread (zero heap allocs after init())
+    std::mutex async_mu;
+    std::condition_variable cv_async_start;
+    std::condition_variable cv_async_done;
+    std::thread async_thread;
+    bool async_started = false;
+    bool async_stop = false;
+    bool async_busy = false;
+    bool async_done = false;
+    bool async_ok = true;
+    int async_n = 0;
+    uint8_t* async_dst = nullptr;
+    int async_ids[kAsyncMaxN]{};
+    char async_err[256]{};
+
     ~Impl() { shutdown(); }
 
     void shutdown() {
+        if (async_started) {
+            {
+                std::lock_guard<std::mutex> lk(async_mu);
+                async_stop = true;
+            }
+            cv_async_start.notify_all();
+            if (async_thread.joinable()) async_thread.join();
+            async_started = false;
+            async_stop = false;
+            async_busy = false;
+            async_done = false;
+        }
         if (workers_started) {
             {
                 std::lock_guard<std::mutex> lk(work_mu);
@@ -323,6 +351,165 @@ struct EmbedDiskStore::Impl {
         }
         return true;
     }
+
+    bool gather_rows_locked(const int* ids, int N, uint8_t* dst, std::string& err) {
+        std::lock_guard<std::mutex> api_lk(api_mu);
+        const size_t rb = row_bytes;
+
+        // Fast path: single-token decode (N == 1) and small batches (N < 16) — zero worker wakeups, zero allocs.
+        if (N < kPrefillParallelMinN) {
+            for (int i = 0; i < N; ++i) {
+                const int id = ids[i];
+                if (id < 0 || id >= vocab_size) {
+                    err = "EmbedDiskStore::gather_rows: token id " + std::to_string(id) + " out of range";
+                    return false;
+                }
+                uint8_t* out_row = dst + static_cast<size_t>(i) * rb;
+                const int32_t slot = ht_find(id);
+                if (slot != -1) {
+                    move_to_front(slot);
+                    ++hits;
+                    std::memcpy(out_row, slab.data() + static_cast<size_t>(slot) * rb, rb);
+                } else {
+                    ++misses;
+                    int eno = 0;
+                    bool eof = false;
+                    if (!read_row_disk(0, id, out_row, eno, eof)) {
+                        err = eof ? ("EmbedDiskStore: unexpected EOF reading token " + std::to_string(id))
+                                  : ("EmbedDiskStore: pread failed for token " + std::to_string(id) + ": " +
+                                     std::strerror(eno));
+                        return false;
+                    }
+                    lru_put(id, out_row);
+                }
+            }
+            return true;
+        }
+
+        // Prefill path (N >= 16): tiled cache probe + zero-alloc miss dedup + 4-thread parallel O_DIRECT gather.
+        for (int base = 0; base < N; base += kTileCap) {
+            const int tile_n = std::min(kTileCap, N - base);
+            uint8_t* tile_dst = dst + static_cast<size_t>(base) * rb;
+            int n_miss = 0;
+            int n_unique = 0;
+
+            for (int i = 0; i < tile_n; ++i) {
+                const int id = ids[base + i];
+                if (id < 0 || id >= vocab_size) {
+                    for (int k = 0; k < n_unique; ++k) dedup_key[dedup_touched[k]] = -1;
+                    err = "EmbedDiskStore::gather_rows: token id " + std::to_string(id) + " out of range";
+                    return false;
+                }
+                const int32_t slot = ht_find(id);
+                if (slot != -1) {
+                    move_to_front(slot);
+                    ++hits;
+                    std::memcpy(tile_dst + static_cast<size_t>(i) * rb, slab.data() + static_cast<size_t>(slot) * rb, rb);
+                    continue;
+                }
+
+                // Dedup miss within this tile using O(1) open-addressing table.
+                uint32_t h = mix_token_id(id) & kDedupMask;
+                while (dedup_key[h] != -1 && dedup_key[h] != id) h = (h + 1u) & kDedupMask;
+                if (dedup_key[h] == id) {
+                    ++hits;  // Coalesced with earlier miss in this same batch
+                    miss_pos[n_miss] = i;
+                    miss_to_unique[n_miss] = dedup_val[h];
+                    ++n_miss;
+                } else {
+                    ++misses;
+                    const int u = n_unique++;
+                    dedup_key[h] = id;
+                    dedup_val[h] = u;
+                    dedup_touched[u] = h;
+                    unique_id[u] = id;
+                    unique_first_pos[u] = i;
+                    miss_pos[n_miss] = i;
+                    miss_to_unique[n_miss] = u;
+                    ++n_miss;
+                }
+            }
+
+            // Reset only the buckets touched in this tile (O(n_unique)).
+            for (int k = 0; k < n_unique; ++k) dedup_key[dedup_touched[k]] = -1;
+
+            if (n_unique == 0) continue;
+
+            // Read all unique misses into their first-occurrence output row in tile_dst.
+            if (n_unique >= kPrefillParallelMinUnique) {
+                if (!dispatch_parallel(unique_id, unique_first_pos, n_unique, tile_dst, err)) return false;
+            } else {
+                for (int u = 0; u < n_unique; ++u) {
+                    int eno = 0;
+                    bool eof = false;
+                    uint8_t* out_row = tile_dst + static_cast<size_t>(unique_first_pos[u]) * rb;
+                    if (!read_row_disk(0, unique_id[u], out_row, eno, eof)) {
+                        err = eof ? ("EmbedDiskStore: unexpected EOF reading token " + std::to_string(unique_id[u]))
+                                  : ("EmbedDiskStore: pread failed for token " + std::to_string(unique_id[u]) + ": " +
+                                     std::strerror(eno));
+                        return false;
+                    }
+                }
+            }
+
+            // Populate LRU cache and scatter duplicate miss rows in-memory.
+            for (int u = 0; u < n_unique; ++u) {
+                const uint8_t* row_ptr = tile_dst + static_cast<size_t>(unique_first_pos[u]) * rb;
+                lru_put(unique_id[u], row_ptr);
+            }
+            for (int m = 0; m < n_miss; ++m) {
+                const int u = miss_to_unique[m];
+                const int pos = miss_pos[m];
+                if (pos != unique_first_pos[u]) {
+                    std::memcpy(tile_dst + static_cast<size_t>(pos) * rb,
+                                tile_dst + static_cast<size_t>(unique_first_pos[u]) * rb, rb);
+                }
+            }
+        }
+        return true;
+    }
+
+    void async_loop() {
+        for (;;) {
+            int n = 0;
+            uint8_t* dst = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(async_mu);
+                cv_async_start.wait(lk, [&] { return async_stop || async_busy; });
+                if (async_stop && !async_busy) return;
+                n = async_n;
+                dst = async_dst;
+            }
+            std::string lerr;
+            const bool ok = gather_rows_locked(async_ids, n, dst, lerr);
+            {
+                std::lock_guard<std::mutex> lk(async_mu);
+                async_ok = ok;
+                if (!ok) {
+                    const size_t copy_n = std::min(lerr.size(), sizeof(async_err) - 1);
+                    std::memcpy(async_err, lerr.data(), copy_n);
+                    async_err[copy_n] = '\0';
+                } else {
+                    async_err[0] = '\0';
+                }
+                async_busy = false;
+                async_done = true;
+            }
+            cv_async_done.notify_all();
+        }
+    }
+
+    bool wait_async_internal(std::string* err_out) {
+        std::unique_lock<std::mutex> lk(async_mu);
+        cv_async_done.wait(lk, [&] { return !async_busy; });
+        if (!async_done) return true;
+        async_done = false;
+        if (!async_ok) {
+            if (err_out) *err_out = async_err;
+            return false;
+        }
+        return true;
+    }
 };
 
 EmbedDiskStore::~EmbedDiskStore() { close(); }
@@ -389,6 +576,8 @@ bool EmbedDiskStore::init(const std::string& model_path, uint64_t embed_file_off
         impl->bg_threads[i] = std::thread([impl, tid = i + 1]() { impl->worker_loop(tid); });
     }
     impl->workers_started = true;
+    impl->async_thread = std::thread([impl]() { impl->async_loop(); });
+    impl->async_started = true;
 
     p_ = impl;
     return true;
@@ -409,123 +598,42 @@ bool EmbedDiskStore::gather_rows(const int* ids, int N, uint8_t* dst, std::strin
         err = "EmbedDiskStore::gather_rows: store not initialized or invalid args";
         return false;
     }
+    (void) p_->wait_async_internal(nullptr);
+    return p_->gather_rows_locked(ids, N, dst, err);
+}
 
-    std::lock_guard<std::mutex> api_lk(p_->api_mu);
-    Impl& S = *p_;
-    const size_t rb = S.row_bytes;
-
-    // Fast path: single-token decode (N == 1) and small batches (N < 16) — zero worker wakeups, zero allocs.
-    if (N < kPrefillParallelMinN) {
-        for (int i = 0; i < N; ++i) {
-            const int id = ids[i];
-            if (id < 0 || id >= S.vocab_size) {
-                err = "EmbedDiskStore::gather_rows: token id " + std::to_string(id) + " out of range";
-                return false;
-            }
-            uint8_t* out_row = dst + static_cast<size_t>(i) * rb;
-            const int32_t slot = S.ht_find(id);
-            if (slot != -1) {
-                S.move_to_front(slot);
-                ++S.hits;
-                std::memcpy(out_row, S.slab.data() + static_cast<size_t>(slot) * rb, rb);
-            } else {
-                ++S.misses;
-                int eno = 0;
-                bool eof = false;
-                if (!S.read_row_disk(0, id, out_row, eno, eof)) {
-                    err = eof ? ("EmbedDiskStore: unexpected EOF reading token " + std::to_string(id))
-                              : ("EmbedDiskStore: pread failed for token " + std::to_string(id) + ": " +
-                                 std::strerror(eno));
-                    return false;
-                }
-                S.lru_put(id, out_row);
-            }
-        }
-        return true;
+bool EmbedDiskStore::gather_rows_async(const int* ids, int N, uint8_t* dst, std::string& err) {
+    if (N < 0 || N > kAsyncMaxN) {
+        err = "EmbedDiskStore::gather_rows_async: N out of range";
+        return false;
     }
-
-    // Prefill path (N >= 16): tiled cache probe + zero-alloc miss dedup + 4-thread parallel O_DIRECT gather.
-    for (int base = 0; base < N; base += kTileCap) {
-        const int tile_n = std::min(kTileCap, N - base);
-        uint8_t* tile_dst = dst + static_cast<size_t>(base) * rb;
-        int n_miss = 0;
-        int n_unique = 0;
-
-        for (int i = 0; i < tile_n; ++i) {
-            const int id = ids[base + i];
-            if (id < 0 || id >= S.vocab_size) {
-                for (int k = 0; k < n_unique; ++k) S.dedup_key[S.dedup_touched[k]] = -1;
-                err = "EmbedDiskStore::gather_rows: token id " + std::to_string(id) + " out of range";
-                return false;
-            }
-            const int32_t slot = S.ht_find(id);
-            if (slot != -1) {
-                S.move_to_front(slot);
-                ++S.hits;
-                std::memcpy(tile_dst + static_cast<size_t>(i) * rb, S.slab.data() + static_cast<size_t>(slot) * rb, rb);
-                continue;
-            }
-
-            // Dedup miss within this tile using O(1) open-addressing table.
-            uint32_t h = mix_token_id(id) & kDedupMask;
-            while (S.dedup_key[h] != -1 && S.dedup_key[h] != id) h = (h + 1u) & kDedupMask;
-            if (S.dedup_key[h] == id) {
-                ++S.hits;  // Coalesced with earlier miss in this same batch
-                S.miss_pos[n_miss] = i;
-                S.miss_to_unique[n_miss] = S.dedup_val[h];
-                ++n_miss;
-            } else {
-                ++S.misses;
-                const int u = n_unique++;
-                S.dedup_key[h] = id;
-                S.dedup_val[h] = u;
-                S.dedup_touched[u] = h;
-                S.unique_id[u] = id;
-                S.unique_first_pos[u] = i;
-                S.miss_pos[n_miss] = i;
-                S.miss_to_unique[n_miss] = u;
-                ++n_miss;
-            }
-        }
-
-        // Reset only the buckets touched in this tile (O(n_unique)).
-        for (int k = 0; k < n_unique; ++k) S.dedup_key[S.dedup_touched[k]] = -1;
-
-        if (n_unique == 0) continue;
-
-        // Read all unique misses into their first-occurrence output row in tile_dst.
-        if (n_unique >= kPrefillParallelMinUnique) {
-            if (!S.dispatch_parallel(S.unique_id, S.unique_first_pos, n_unique, tile_dst, err)) return false;
-        } else {
-            for (int u = 0; u < n_unique; ++u) {
-                int eno = 0;
-                bool eof = false;
-                uint8_t* out_row = tile_dst + static_cast<size_t>(S.unique_first_pos[u]) * rb;
-                if (!S.read_row_disk(0, S.unique_id[u], out_row, eno, eof)) {
-                    err = eof ? ("EmbedDiskStore: unexpected EOF reading token " + std::to_string(S.unique_id[u]))
-                              : ("EmbedDiskStore: pread failed for token " + std::to_string(S.unique_id[u]) + ": " +
-                                 std::strerror(eno));
-                    return false;
-                }
-            }
-        }
-
-        // Populate LRU cache and scatter duplicate miss rows in-memory.
-        for (int u = 0; u < n_unique; ++u) {
-            const uint8_t* row_ptr = tile_dst + static_cast<size_t>(S.unique_first_pos[u]) * rb;
-            S.lru_put(S.unique_id[u], row_ptr);
-        }
-        for (int m = 0; m < n_miss; ++m) {
-            const int u = S.miss_to_unique[m];
-            const int pos = S.miss_pos[m];
-            if (pos != S.unique_first_pos[u]) {
-                std::memcpy(tile_dst + static_cast<size_t>(pos) * rb,
-                            tile_dst + static_cast<size_t>(S.unique_first_pos[u]) * rb, rb);
-            }
-        }
+    if (!p_ || p_->fd < 0) {
+        err = "EmbedDiskStore::gather_rows_async: store not initialized";
+        return false;
     }
-
+    if (N == 0) return true;
+    if (!ids || !dst) {
+        err = "EmbedDiskStore::gather_rows_async: invalid ids or dst";
+        return false;
+    }
+    (void) p_->wait_async_internal(nullptr);
+    {
+        std::lock_guard<std::mutex> lk(p_->async_mu);
+        std::memcpy(p_->async_ids, ids, static_cast<size_t>(N) * sizeof(int));
+        p_->async_dst = dst;
+        p_->async_n = N;
+        p_->async_ok = true;
+        p_->async_err[0] = '\0';
+        p_->async_done = false;
+        p_->async_busy = true;
+    }
+    p_->cv_async_start.notify_one();
     return true;
+}
+
+bool EmbedDiskStore::gather_rows_wait(std::string& err) {
+    if (!p_) return true;
+    return p_->wait_async_internal(&err);
 }
 
 bool EmbedDiskStore::read_contiguous(int start_row, int count, uint8_t* dst, std::string& err) const {

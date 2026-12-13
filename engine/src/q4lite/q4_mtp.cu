@@ -725,6 +725,9 @@ struct Q4Mtp::Impl {
     int K = 2;
     bool use_graphs = true;
     bool from_pool = false;
+    bool h_report_from_pool = false;
+    bool screen_from_pool = false;
+    bool rtail_from_pool = false;
     int head_rows = 0;              // 0: the full vocabulary
     // embed_tokens on the host (12 GB cards): the drafter keeps its own device copy of the first emb_rows rows (S8_K); other ids embed as id 0 (only the draft quality suffers)
     uint8_t* emb_dev = nullptr;
@@ -776,9 +779,16 @@ struct Q4Mtp::Impl {
         const int P = n * c.top_k;
         if (n >= 16 && have_gw) {
             gpu::grouped_route(gw, ridx, P, s);
-            gpu::grouped_gu(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, xr, gu, s);
-            gpu::moe_act(sec4, d_experts, 0, ridx, gu, n, c.top_k, c.I_moe, 0.0f, false, act, false, s, slab_tab);
-            gpu::grouped_dn(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, act, ye, s);
+            if (q8_max > 0 && n <= q8_max) {
+                gpu::quant_q8(xr, q8x, n, c.D, false, s);
+                gpu::grouped_gu_q8(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, q8x, gu, s);
+                gpu::moe_act(sec4, d_experts, 0, ridx, gu, n, c.top_k, c.I_moe, 0.0f, false, q8a, true, s, slab_tab);
+                gpu::grouped_dn_q8(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, q8a, ye, s);
+            } else {
+                gpu::grouped_gu(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, xr, gu, s);
+                gpu::moe_act(sec4, d_experts, 0, ridx, gu, n, c.top_k, c.I_moe, 0.0f, false, act, false, s, slab_tab);
+                gpu::grouped_dn(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, act, ye, s);
+            }
         } else if (q8_max > 0 && n <= q8_max) {
             gpu::quant_q8(xr, q8x, n, c.D, false, s);
             gpu::moe_gu(sec4, d_experts, 0, ridx, n, c.top_k, c.n_exp, c.D, c.I_moe, q8x, true, gu, s, slab_tab);
@@ -1091,10 +1101,20 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         const int def_tail = std::max(0, std::min(8, mtp_env_int("STRATA_Q4_MTP_TAIL", 4)));
         if (def_tail > 0 && !set_tail(def_tail, err)) return false;
     }
-    if (!I.h_report && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 40 * sizeof(int)), "MTP pinned report", err)) return false;
+    if (!I.h_report) {
+        if (I.from_pool && global_pool().active()) {
+            void* hr = global_pool().alloc(ArenaKind::HostControl, 40 * sizeof(int), 64, "MTP pinned report", err);
+            if (!hr) return false;
+            I.h_report = static_cast<int*>(hr);
+            I.h_report_from_pool = true;
+        } else {
+            if (!cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 40 * sizeof(int)), "MTP pinned report", err)) return false;
+            I.h_report_from_pool = false;
+        }
+    }
     if (!target.embed.p) {
         const int rows = std::min(c.V, target.embed_disk.active() ? 32768 : 65536);
-        const size_t rb = static_cast<size_t>(c.D / 256) * 262;
+        const size_t rb = static_cast<size_t>(c.D / 256) * sk_bytes(target.embed.code ? target.embed.code : 8);
         if (!mtp_init_alloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(rows) * rb, ArenaKind::DeviceMutable, "MTP embedding rows") ||
             !mtp_init_alloc(reinterpret_cast<void**>(&I.d_embids), static_cast<size_t>(I.M) * sizeof(int), ArenaKind::Scratch, "MTP ids"))
             return false;
@@ -1108,7 +1128,12 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         I.emb_rows = rows;
     }
     if (!gpu::moe_init(eo.device)) { err = "moe_init failed (MTP)"; return false; }
+#ifdef Q4_MOE_HAS_DENSE_RESERVE
+    const size_t mtp_max_x = std::max<size_t>(M * static_cast<size_t>(c.D), M * static_cast<size_t>(c.top_k) * static_cast<size_t>(c.I_moe));
+    if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp, mtp_max_x)) { err = "grouped_alloc failed (MTP)"; return false; }
+#else
     if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed (MTP)"; return false; }
+#endif
     I.have_gw = true;
     reset();
     return cu_ok(cudaDeviceSynchronize(), "MTP init", err);
@@ -1127,10 +1152,6 @@ void Q4Mtp::destroy() {
     for (int& v : I.gstate_ref_t) v = 0;
     for (int& v : I.gstate_round) v = 0;
     for (int& v : I.gstate_round_t) v = 0;
-    if (I.d_Rtail) { cudaFree(I.d_Rtail); I.d_Rtail = nullptr; }
-    I.tail = 0;
-    for (int& v : I.gstate_step) v = 0;
-    for (int& v : I.gstate_ref) v = 0;
     auto mtp_free = [&](void* ptr, ArenaKind kind) {
         if (!ptr) return;
         if (I.from_pool) {
@@ -1139,16 +1160,43 @@ void Q4Mtp::destroy() {
             cudaFree(ptr);
         }
     };
+    if (I.d_Rtail) {
+        if (I.rtail_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::Scratch, I.d_Rtail); }
+        else cudaFree(I.d_Rtail);
+        I.d_Rtail = nullptr;
+        I.rtail_from_pool = false;
+    }
+    I.tail = 0;
+    for (int& v : I.gstate_step) v = 0;
+    for (int& v : I.gstate_ref) v = 0;
     if (I.head_q4_buf) { mtp_free(I.head_q4_buf, ArenaKind::DeviceMutable); I.head_q4_buf = nullptr; }
     if (I.head_q4_sc) { mtp_free(I.head_q4_sc, ArenaKind::DeviceMutable); I.head_q4_sc = nullptr; }
     I.head_q4 = MtpMat{};
-    if (I.h_report) { cudaFreeHost(I.h_report); I.h_report = nullptr; }
-    if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
+    if (I.h_report) {
+        if (I.h_report_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::HostControl, I.h_report); }
+        else cudaFreeHost(I.h_report);
+        I.h_report = nullptr;
+        I.h_report_from_pool = false;
+    }
+    if (I.screen_buf) {
+        if (I.screen_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::DeviceMutable, I.screen_buf); }
+        else cudaFree(I.screen_buf);
+        I.screen_buf = nullptr;
+    }
     if (I.emb_dev) { mtp_free(I.emb_dev, ArenaKind::DeviceMutable); I.emb_dev = nullptr; }
     if (I.d_embids) { mtp_free(I.d_embids, ArenaKind::Scratch); I.d_embids = nullptr; }
     I.emb_rows = 0;
-    if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
-    if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
+    if (I.d_screen_ids) {
+        if (I.screen_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::DeviceMutable, I.d_screen_ids); }
+        else cudaFree(I.d_screen_ids);
+        I.d_screen_ids = nullptr;
+    }
+    if (I.d_screen_idx) {
+        if (I.screen_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::Scratch, I.d_screen_idx); }
+        else cudaFree(I.d_screen_idx);
+        I.d_screen_idx = nullptr;
+    }
+    I.screen_from_pool = false;
     I.use_screen = false;
     I.screen_rows = 0;
     if (I.arena) { mtp_free(I.arena, ArenaKind::Scratch); I.arena = nullptr; }
@@ -1421,12 +1469,26 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
     std::vector<uint8_t> raw;
     if (!f.read_tensor(*ti, 2, raw, err)) return false;
     const size_t id_bytes = static_cast<size_t>(rows) * 4;
-    if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_ids), id_bytes), "screen ids", err) || !cu_ok(cudaMemcpy(I.d_screen_ids, raw.data(), id_bytes, cudaMemcpyHostToDevice), "screen ids H2D", err) ||
-        !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_idx), 8), "screen idx", err))
+    const bool use_pool = I.from_pool && global_pool().active();
+    auto salloc = [&](void** ptr, size_t bytes, ArenaKind kind, const char* tag) -> bool {
+        if (use_pool) {
+            void* p = global_pool().alloc(kind, bytes, 256, tag, err);
+            if (!p) return false;
+            *ptr = p;
+            return true;
+        }
+        return cu_ok(cudaMalloc(ptr, bytes), tag, err);
+    };
+    I.screen_from_pool = use_pool;
+    if (!salloc(reinterpret_cast<void**>(&I.d_screen_ids), id_bytes, ArenaKind::DeviceMutable, "screen ids") ||
+        !cu_ok(cudaMemcpy(I.d_screen_ids, raw.data(), id_bytes, cudaMemcpyHostToDevice), "screen ids H2D", err) ||
+        !salloc(reinterpret_cast<void**>(&I.d_screen_idx), 8, ArenaKind::Scratch, "screen idx"))
         return false;
     if (!f.read_tensor(*th, 2, raw, err)) return false;
     const size_t head_bytes = static_cast<size_t>(rows) * row_bytes;
-    if (!cu_ok(cudaMalloc(&I.screen_buf, head_bytes), "screen head", err) || !cu_ok(cudaMemcpy(I.screen_buf, raw.data(), head_bytes, cudaMemcpyHostToDevice), "screen head H2D", err)) return false;
+    if (!salloc(&I.screen_buf, head_bytes, ArenaKind::DeviceMutable, "screen head") ||
+        !cu_ok(cudaMemcpy(I.screen_buf, raw.data(), head_bytes, cudaMemcpyHostToDevice), "screen head H2D", err))
+        return false;
     I.screen.p = static_cast<const uint8_t*>(I.screen_buf);
     I.screen.code = 4;
     I.screen.rows = rows;
@@ -1508,7 +1570,18 @@ bool Q4Mtp::set_tail(int T, std::string& err) {
     Impl& I = *p_;
     if (!I.arena) { err = "Q4Mtp::set_tail before init"; return false; }
     if (T < 0 || T > 8) { err = "--mtp-tail: 0..8"; return false; }
-    if (T > 0 && I.d_Rtail == nullptr && !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_Rtail), static_cast<size_t>(8) * I.c.hcD() * sizeof(float)), "MTP tail rows", err)) return false;
+    if (T > 0 && I.d_Rtail == nullptr) {
+        const size_t rtail_bytes = static_cast<size_t>(8) * I.c.hcD() * sizeof(float);
+        if (I.from_pool && global_pool().active()) {
+            void* p = global_pool().alloc(ArenaKind::Scratch, rtail_bytes, 256, "MTP tail rows", err);
+            if (!p) return false;
+            I.d_Rtail = static_cast<float*>(p);
+            I.rtail_from_pool = true;
+        } else {
+            if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_Rtail), rtail_bytes), "MTP tail rows", err)) return false;
+            I.rtail_from_pool = false;
+        }
+    }
     I.tail = T;
     return true;
 }
@@ -1799,7 +1872,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     const bool halo_pld_on = !host_src && halo_pld_ != nullptr;
     const int maxN = host_src ? std::max(K + 1, lk_.max_t) : ((halo_pld_ != nullptr) ? std::max(K + 1, 16) : K + 1);
     static const bool gpu_sample_on = strata::core::q4_arch_flag("STRATA_Q4_SPEC_GPU");
-    const bool use_gpu_sample = use_graph && sampled && !force_host && gpu_sample_on && maxN <= gpu::SpecGpuSamplerWs::kMaxN;
+    const bool use_gpu_sample = use_graph && sampled && !force_host && gpu_sample_on && !global_pool().sealed() && maxN <= gpu::SpecGpuSamplerWs::kMaxN;
     int win[16], rep[40];
     std::vector<float> win_lg, copy;
     std::vector<int> scratch, hist;
@@ -2031,6 +2104,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
         for (int done = 0; done < P;) {
             const int n = std::min(maxt, P - done);
             const bool last = done + n == P;
+            if (!last) eng.hint_next(prompt + done + n, std::min(maxt, P - done - n));
             if (!eng.forward(prompt + done, n, last ? 1 : 0, nullptr, err, last ? am : nullptr)) return false;
             if (last) {
                 cur = am[0];
@@ -2064,6 +2138,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
     for (int done = 0; done < P;) {
         const int n = std::min(maxt, P - done);
         const bool last = done + n == P;
+        if (!last) eng.hint_next(prompt + done + n, std::min(maxt, P - done - n));
         if (!eng.forward(prompt + done, n, last ? 1 : 0, nullptr, err, last ? am : nullptr)) return false;
         std::vector<int> nt(n);
         for (int i = 0; i + 1 < n; ++i) nt[i] = prompt[done + i + 1];
@@ -2134,6 +2209,7 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     for (int done = 0; done < P;) {
         const int n = std::min(maxt, P - done);
         const bool last = done + n == P;
+        if (!last) eng.hint_next(prompt + done + n, std::min(maxt, P - done - n));
         if (!eng.forward(prompt + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) return false;
         if (last) {
             make_dist(lg.data(), V, sp, seq, copy, scratch, dist);

@@ -75,6 +75,12 @@ public:
     // Gathers N S8_K rows for token `ids[0..N)` into `dst` (size >= N * row_bytes).
     bool gather_rows(const int* ids, int N, uint8_t* dst, std::string& err);
 
+    // Zero-alloc async prefetch for prefill chunk overlap (up to 4096 rows): kicks off gather on a
+    // persistent background coordinator thread (using the 4-thread O_DIRECT pool) and returns immediately.
+    // Call gather_rows_wait() before consuming `dst`.
+    bool gather_rows_async(const int* ids, int N, uint8_t* dst, std::string& err);
+    bool gather_rows_wait(std::string& err);
+
     // Reads `count` contiguous rows starting at `start_row` via 4T O_DIRECT without polluting the LRU.
     bool read_contiguous(int start_row, int count, uint8_t* dst, std::string& err) const;
 
