@@ -185,14 +185,24 @@ public:
 
 private:
     uint8_t* arena_ = nullptr;
+    uint8_t* arena_host_ = nullptr;    // CPU-writable mapped pointer for arena_ (WeightsNonCoherent)
     size_t arena_size_ = 0;
     uint8_t* sec4_ = nullptr;
+    uint8_t* sec4_host_ = nullptr;     // CPU-writable mapped pointer for sec4_ (WeightsNonCoherent)
     uint8_t* h_embed_buf_ = nullptr;
     uint8_t* h_sec4_ = nullptr;        // pinned host block of the experts that do not fit the card (load_experts)
     uint8_t* ple_seed_buf_ = nullptr;  // STRATA_HALO_Q4: device Q8_0 hot-seed PLE buffer
     int device_ = 0;
     std::vector<void*> packed_bufs_;
     const uint8_t** slab_tab_ = nullptr;
+    bool arena_from_pool_ = false;
+    bool sec4_from_pool_ = false;
+    bool d_experts_from_pool_ = false;
+    bool slab_tab_from_pool_ = false;
+    bool h_embed_from_pool_ = false;
+    bool h_sec4_from_pool_ = false;
+    bool ple_seed_from_pool_ = false;
+    bool packed_from_pool_ = false;
     friend struct LoaderImpl;
 };
 

@@ -1,0 +1,513 @@
+// engine/src/pool/mem_pool.cpp - Hard-bounded static memory pool and allocation guard.
+#include "q4/mem_pool.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+
+namespace strata::q4lite {
+
+namespace {
+
+constexpr size_t kMinAlign = 256;
+constexpr size_t kHipGuaranteedAlign = 4096;
+constexpr size_t kMaxSlices = 4096;
+
+inline bool is_pow2(size_t x) noexcept { return x != 0 && (x & (x - 1)) == 0; }
+
+inline bool align_up_checked(size_t n, size_t a, size_t& out) noexcept {
+    if (n > SIZE_MAX - (a - 1)) return false;
+    out = (n + a - 1) & ~(a - 1);
+    return true;
+}
+
+inline uint64_t bytes_to_mib_ceil(uint64_t b) noexcept {
+    return b == 0 ? 0 : ((b + (1ULL << 20) - 1) >> 20);
+}
+
+enum class Backing : uint8_t {
+    None = 0,
+    HipDevice = 1,
+    HipHostMapped = 2,
+    HostAligned = 3,
+};
+
+struct SliceEntry {
+    bool used = false;
+    ArenaKind kind = ArenaKind::DeviceMutable;
+    Backing backing = Backing::None;
+    void* raw_ptr = nullptr;
+    void* dev_ptr = nullptr;
+    void* host_ptr = nullptr;
+    size_t alloc_bytes = 0;
+    char tag[48] = {};
+};
+
+void release_backing(Backing backing, void* raw_ptr) noexcept {
+    if (!raw_ptr) return;
+    switch (backing) {
+        case Backing::HipDevice:
+            (void)cudaFree(raw_ptr);
+            break;
+        case Backing::HipHostMapped:
+            (void)cudaFreeHost(raw_ptr);
+            break;
+        case Backing::HostAligned:
+            std::free(raw_ptr);
+            break;
+        case Backing::None:
+            break;
+    }
+}
+
+bool ptr_aligned(const void* p, size_t align) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & (align - 1)) == 0;
+}
+
+}  // namespace
+
+const char* arena_kind_name(ArenaKind k) {
+    switch (k) {
+        case ArenaKind::WeightsNonCoherent: return "WeightsNonCoherent";
+        case ArenaKind::DeviceMutable: return "DeviceMutable";
+        case ArenaKind::KvPages: return "KvPages";
+        case ArenaKind::GdnSlots: return "GdnSlots";
+        case ArenaKind::Scratch: return "Scratch";
+        case ArenaKind::VisionTransient: return "VisionTransient";
+        case ArenaKind::HostControl: return "HostControl";
+        default: return "Unknown";
+    }
+}
+
+struct StaticPool::Impl {
+    mutable std::mutex mu;
+    PoolAllocOptions opt;
+    uint64_t cap_bytes = 0;
+    uint64_t used_bytes = 0;
+    uint64_t peak_bytes = 0;
+    uint64_t arena_used[static_cast<int>(ArenaKind::Count)] = {};
+    int kv_used_pages = 0;
+    int kv_free_pages = 0;
+    uint64_t untracked_allocs = 0;
+    bool sealed = false;
+    size_t live_slices = 0;
+    SliceEntry slices[kMaxSlices];
+};
+
+StaticPool::~StaticPool() { destroy(); }
+
+bool StaticPool::init(const PoolAllocOptions& opt, std::string& err) {
+    destroy();
+    if (opt.cap_bytes == 0) {
+        err = "OOM_POOL: cap_bytes must be > 0";
+        return false;
+    }
+    const cudaError_t e = cudaSetDevice(opt.device);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        err = std::string("OOM_POOL: cudaSetDevice failed: ") + cudaGetErrorString(e);
+        return false;
+    }
+    Impl* impl = new Impl();
+    impl->opt = opt;
+    impl->cap_bytes = static_cast<uint64_t>(opt.cap_bytes);
+    p_ = impl;
+    return true;
+}
+
+void StaticPool::destroy() {
+    Impl* impl = p_;
+    if (!impl) return;
+    {
+        std::lock_guard<std::mutex> lk(impl->mu);
+        for (size_t i = 0; i < kMaxSlices; ++i) {
+            SliceEntry& s = impl->slices[i];
+            if (!s.used) continue;
+            release_backing(s.backing, s.raw_ptr);
+            s = SliceEntry{};
+        }
+        impl->live_slices = 0;
+        impl->used_bytes = 0;
+        for (int k = 0; k < static_cast<int>(ArenaKind::Count); ++k) impl->arena_used[k] = 0;
+        impl->kv_used_pages = 0;
+        impl->kv_free_pages = 0;
+        impl->sealed = false;
+    }
+    p_ = nullptr;
+    delete impl;
+}
+
+bool StaticPool::active() const { return p_ != nullptr; }
+
+void* StaticPool::alloc(ArenaKind kind, size_t bytes, size_t align, const char* tag, std::string& err,
+                        void** host_ptr_out) {
+    if (host_ptr_out) *host_ptr_out = nullptr;
+    Impl* impl = p_;
+    if (!impl) {
+        err = "OOM_POOL: pool is not initialized";
+        return nullptr;
+    }
+    const int ki = static_cast<int>(kind);
+    if (ki < 0 || ki >= static_cast<int>(ArenaKind::Count)) {
+        err = "OOM_POOL: invalid arena kind";
+        return nullptr;
+    }
+    if (bytes == 0) {
+        err = "OOM_POOL: zero-byte allocation";
+        return nullptr;
+    }
+    if (align < kMinAlign) align = kMinAlign;
+    if (!is_pow2(align)) {
+        err = "OOM_POOL: alignment must be a power of 2";
+        return nullptr;
+    }
+
+    size_t base_bytes = 0;
+    if (!align_up_checked(bytes, kMinAlign, base_bytes)) {
+        err = "OOM_POOL: allocation size overflow";
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lk(impl->mu);
+
+    if (impl->sealed && kind != ArenaKind::VisionTransient) {
+        ++impl->untracked_allocs;
+        if (impl->opt.strict_seal) {
+            err = "ERR OOM_POOL: pool is sealed";
+            return nullptr;
+        }
+    }
+
+    // Reserve extra alignment slack only if caller requires alignment > page size on a HIP alloc.
+    const bool hip_pad = (kind != ArenaKind::HostControl) && (align > kHipGuaranteedAlign);
+    size_t charge_bytes = base_bytes;
+    if (hip_pad) {
+        if (base_bytes > SIZE_MAX - align) {
+            err = "OOM_POOL: allocation size overflow";
+            return nullptr;
+        }
+        charge_bytes = base_bytes + align;
+    }
+
+    const uint64_t rem = impl->cap_bytes > impl->used_bytes ? impl->cap_bytes - impl->used_bytes : 0;
+    if (static_cast<uint64_t>(charge_bytes) > rem) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "OOM_POOL: %s (%s) requested %zu bytes (%zu MiB), remaining %llu bytes (%llu MiB) of cap %llu MiB",
+                      tag ? tag : "unnamed", arena_kind_name(kind), charge_bytes, charge_bytes >> 20,
+                      static_cast<unsigned long long>(rem), static_cast<unsigned long long>(rem >> 20),
+                      static_cast<unsigned long long>(impl->cap_bytes >> 20));
+        err = buf;
+        return nullptr;
+    }
+
+    // Locate a free fixed-table slot before touching HIP/OS allocators (zero dynamic heap growth).
+    size_t slot_idx = kMaxSlices;
+    for (size_t i = 0; i < kMaxSlices; ++i) {
+        if (!impl->slices[i].used) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx == kMaxSlices) {
+        err = "OOM_POOL: slice table exhausted";
+        return nullptr;
+    }
+
+    void* raw = nullptr;
+    void* dev_p = nullptr;
+    void* host_p = nullptr;
+    Backing backing = Backing::None;
+
+    if (kind == ArenaKind::HostControl) {
+        bool host_ok = false;
+        if (align <= kHipGuaranteedAlign) {
+            (void)cudaSetDevice(impl->opt.device);
+#if defined(STRATA_USE_HIP)
+            const hipError_t he = hipHostMalloc(&raw, charge_bytes, hipHostMallocPortable | hipHostMallocMapped);
+            if (he == hipSuccess && raw != nullptr && ptr_aligned(raw, align)) {
+                void* mapped_dev = nullptr;
+                if (hipHostGetDevicePointer(&mapped_dev, raw, 0) == hipSuccess && mapped_dev != nullptr) {
+                    dev_p = mapped_dev;
+                } else {
+                    (void)hipGetLastError();
+                    dev_p = raw;
+                }
+                host_p = raw;
+                backing = Backing::HipHostMapped;
+                host_ok = true;
+            } else {
+                (void)hipGetLastError();
+                if (raw) {
+                    (void)cudaFreeHost(raw);
+                    raw = nullptr;
+                }
+            }
+#else
+            const cudaError_t ce = cudaHostAlloc(&raw, charge_bytes, cudaHostAllocPortable | cudaHostAllocMapped);
+            if (ce == cudaSuccess && raw != nullptr && ptr_aligned(raw, align)) {
+                void* mapped_dev = nullptr;
+                if (cudaHostGetDevicePointer(&mapped_dev, raw, 0) == cudaSuccess && mapped_dev != nullptr) {
+                    dev_p = mapped_dev;
+                } else {
+                    (void)cudaGetLastError();
+                    dev_p = raw;
+                }
+                host_p = raw;
+                backing = Backing::HipHostMapped;
+                host_ok = true;
+            } else {
+                (void)cudaGetLastError();
+                if (raw) {
+                    (void)cudaFreeHost(raw);
+                    raw = nullptr;
+                }
+            }
+#endif
+        }
+        if (!host_ok) {
+            if (posix_memalign(&raw, align, charge_bytes) != 0 || raw == nullptr) {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf), "OOM_POOL: posix_memalign failed for %s (%zu MiB)",
+                              tag ? tag : "unnamed", charge_bytes >> 20);
+                err = buf;
+                return nullptr;
+            }
+            dev_p = raw;
+            host_p = raw;
+            backing = Backing::HostAligned;
+        }
+    } else {
+        const cudaError_t se = cudaSetDevice(impl->opt.device);
+        if (se != cudaSuccess) {
+            (void)cudaGetLastError();
+            err = std::string("OOM_POOL: cudaSetDevice failed: ") + cudaGetErrorString(se);
+            return nullptr;
+        }
+
+        if (kind == ArenaKind::WeightsNonCoherent && impl->opt.use_noncoherent_weights) {
+#if defined(STRATA_USE_HIP)
+            unsigned int flags = hipHostMallocMapped;
+#ifdef hipHostMallocNonCoherent
+            flags |= hipHostMallocNonCoherent;
+#endif
+            hipError_t he = hipHostMalloc(&raw, charge_bytes, flags);
+            if (he == hipSuccess && raw != nullptr) {
+                he = hipHostGetDevicePointer(&dev_p, raw, 0);
+                if (he == hipSuccess && dev_p != nullptr) {
+                    host_p = raw;
+                    backing = Backing::HipHostMapped;
+                } else {
+                    (void)hipGetLastError();
+                    (void)cudaFreeHost(raw);
+                    raw = nullptr;
+                    dev_p = nullptr;
+                }
+            } else {
+                (void)hipGetLastError();
+                raw = nullptr;
+            }
+#endif
+        }
+
+        if (backing == Backing::None) {
+            const cudaError_t ce = cudaMalloc(&raw, charge_bytes);
+            if (ce != cudaSuccess || raw == nullptr) {
+                (void)cudaGetLastError();
+                char buf[256];
+                std::snprintf(buf, sizeof(buf), "OOM_POOL: cudaMalloc failed for %s (%zu MiB): %s",
+                              tag ? tag : "unnamed", charge_bytes >> 20, cudaGetErrorString(ce));
+                err = buf;
+                return nullptr;
+            }
+            dev_p = raw;
+            host_p = nullptr;
+            backing = Backing::HipDevice;
+        }
+
+        // Apply alignment adjustment if driver alignment < requested align.
+        if (!ptr_aligned(dev_p, align)) {
+            if (!hip_pad) {
+                // Unexpected sub-page alignment from driver: retry with explicit padding if cap permits.
+                release_backing(backing, raw);
+                raw = dev_p = host_p = nullptr;
+                backing = Backing::None;
+                if (base_bytes > SIZE_MAX - align || static_cast<uint64_t>(base_bytes + align) > rem) {
+                    err = "OOM_POOL: insufficient cap for alignment padding";
+                    return nullptr;
+                }
+                charge_bytes = base_bytes + align;
+                const cudaError_t ce = cudaMalloc(&raw, charge_bytes);
+                if (ce != cudaSuccess || raw == nullptr) {
+                    (void)cudaGetLastError();
+                    err = std::string("OOM_POOL: cudaMalloc retry failed: ") + cudaGetErrorString(ce);
+                    return nullptr;
+                }
+                dev_p = raw;
+                backing = Backing::HipDevice;
+            }
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(dev_p);
+            const size_t off = (align - (addr & (align - 1))) & (align - 1);
+            dev_p = static_cast<uint8_t*>(dev_p) + off;
+            if (host_p) host_p = static_cast<uint8_t*>(host_p) + off;
+        }
+    }
+
+    SliceEntry& s = impl->slices[slot_idx];
+    s.used = true;
+    s.kind = kind;
+    s.backing = backing;
+    s.raw_ptr = raw;
+    s.dev_ptr = dev_p;
+    s.host_ptr = host_p;
+    s.alloc_bytes = charge_bytes;
+    std::snprintf(s.tag, sizeof(s.tag), "%s", tag ? tag : "");
+
+    ++impl->live_slices;
+    impl->used_bytes += charge_bytes;
+    if (impl->used_bytes > impl->peak_bytes) impl->peak_bytes = impl->used_bytes;
+    impl->arena_used[ki] += charge_bytes;
+
+    if (host_ptr_out) *host_ptr_out = host_p;
+    return (kind == ArenaKind::HostControl) ? host_p : dev_p;
+}
+
+void StaticPool::free_slice(ArenaKind kind, void* ptr) {
+    Impl* impl = p_;
+    if (!impl || !ptr) return;
+    const int ki = static_cast<int>(kind);
+    if (ki < 0 || ki >= static_cast<int>(ArenaKind::Count)) return;
+
+    std::lock_guard<std::mutex> lk(impl->mu);
+    for (size_t i = 0; i < kMaxSlices; ++i) {
+        SliceEntry& s = impl->slices[i];
+        if (!s.used || s.kind != kind) continue;
+        if (s.dev_ptr == ptr || s.host_ptr == ptr || s.raw_ptr == ptr) {
+            release_backing(s.backing, s.raw_ptr);
+            impl->used_bytes = impl->used_bytes >= s.alloc_bytes ? impl->used_bytes - s.alloc_bytes : 0;
+            impl->arena_used[ki] = impl->arena_used[ki] >= s.alloc_bytes ? impl->arena_used[ki] - s.alloc_bytes : 0;
+            s = SliceEntry{};
+            if (impl->live_slices > 0) --impl->live_slices;
+            return;
+        }
+    }
+}
+
+void StaticPool::reset_arena(ArenaKind kind) {
+    Impl* impl = p_;
+    if (!impl) return;
+    const int ki = static_cast<int>(kind);
+    if (ki < 0 || ki >= static_cast<int>(ArenaKind::Count)) return;
+
+    std::lock_guard<std::mutex> lk(impl->mu);
+    for (size_t i = 0; i < kMaxSlices; ++i) {
+        SliceEntry& s = impl->slices[i];
+        if (!s.used || s.kind != kind) continue;
+        release_backing(s.backing, s.raw_ptr);
+        impl->used_bytes = impl->used_bytes >= s.alloc_bytes ? impl->used_bytes - s.alloc_bytes : 0;
+        s = SliceEntry{};
+        if (impl->live_slices > 0) --impl->live_slices;
+    }
+    impl->arena_used[ki] = 0;
+    if (kind == ArenaKind::KvPages) {
+        impl->kv_used_pages = 0;
+        impl->kv_free_pages = 0;
+    }
+}
+
+void StaticPool::seal() {
+    Impl* impl = p_;
+    if (!impl) return;
+    std::lock_guard<std::mutex> lk(impl->mu);
+    impl->sealed = true;
+}
+
+void StaticPool::unseal() {
+    Impl* impl = p_;
+    if (!impl) return;
+    std::lock_guard<std::mutex> lk(impl->mu);
+    impl->sealed = false;
+}
+
+bool StaticPool::sealed() const {
+    Impl* impl = p_;
+    if (!impl) return false;
+    std::lock_guard<std::mutex> lk(impl->mu);
+    return impl->sealed;
+}
+
+void StaticPool::set_kv_page_counts(int used_pages, int free_pages) {
+    Impl* impl = p_;
+    if (!impl) return;
+    std::lock_guard<std::mutex> lk(impl->mu);
+    impl->kv_used_pages = used_pages;
+    impl->kv_free_pages = free_pages;
+}
+
+void StaticPool::record_untracked_alloc() {
+    Impl* impl = p_;
+    if (!impl) return;
+    std::lock_guard<std::mutex> lk(impl->mu);
+    ++impl->untracked_allocs;
+}
+
+uint64_t StaticPool::cap_bytes() const {
+    Impl* impl = p_;
+    if (!impl) return 0;
+    std::lock_guard<std::mutex> lk(impl->mu);
+    return impl->cap_bytes;
+}
+
+uint64_t StaticPool::remaining_bytes() const {
+    Impl* impl = p_;
+    if (!impl) return 0;
+    std::lock_guard<std::mutex> lk(impl->mu);
+    return impl->cap_bytes > impl->used_bytes ? impl->cap_bytes - impl->used_bytes : 0;
+}
+
+PoolStats StaticPool::stats() const {
+    PoolStats out;
+    Impl* impl = p_;
+    if (!impl) return out;
+    std::lock_guard<std::mutex> lk(impl->mu);
+    out.cap_bytes = impl->cap_bytes;
+    out.used_bytes = impl->used_bytes;
+    out.peak_bytes = impl->peak_bytes;
+    for (int k = 0; k < static_cast<int>(ArenaKind::Count); ++k) out.arena_used[k] = impl->arena_used[k];
+    out.kv_used_pages = impl->kv_used_pages;
+    out.kv_free_pages = impl->kv_free_pages;
+    out.untracked_allocs = impl->untracked_allocs;
+    out.sealed = impl->sealed;
+    return out;
+}
+
+std::string StaticPool::format_mem_stats() const {
+    const PoolStats s = stats();
+    char buf[384];
+    std::snprintf(
+        buf, sizeof(buf),
+        "MEM total_mib=%llu used_mib=%llu weights_mib=%llu kv_used_pages=%d kv_free_pages=%d "
+        "gdn_mib=%llu scratch_mib=%llu vision_mib=%llu untracked_allocs=%llu",
+        static_cast<unsigned long long>(s.cap_bytes >> 20),
+        static_cast<unsigned long long>(bytes_to_mib_ceil(s.used_bytes)),
+        static_cast<unsigned long long>(bytes_to_mib_ceil(s.arena_used[static_cast<int>(ArenaKind::WeightsNonCoherent)])),
+        s.kv_used_pages,
+        s.kv_free_pages,
+        static_cast<unsigned long long>(bytes_to_mib_ceil(s.arena_used[static_cast<int>(ArenaKind::GdnSlots)])),
+        static_cast<unsigned long long>(bytes_to_mib_ceil(s.arena_used[static_cast<int>(ArenaKind::Scratch)])),
+        static_cast<unsigned long long>(bytes_to_mib_ceil(s.arena_used[static_cast<int>(ArenaKind::VisionTransient)])),
+        static_cast<unsigned long long>(s.untracked_allocs));
+    return std::string(buf);
+}
+
+StaticPool& global_pool() {
+    static StaticPool pool;
+    return pool;
+}
+
+}  // namespace strata::q4lite
