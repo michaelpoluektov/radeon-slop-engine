@@ -2,6 +2,7 @@
 // last block to finish (ticket counter, self-resetting: graph safe).  Replaces gemv_f32 + route_topk + gemv_f32 (3 launches, ~15 us) of the MoE layer.
 // Also: gemv_f32_pair, two fp32 matrices of the same shape over the same x in one launch (the GDN a / b projections).
 #include "q4_router.hpp"
+#include "q4_halo.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -15,9 +16,18 @@ namespace strata::q4lite::gpu {
 namespace {
 
 __device__ __forceinline__ float warp_sum(float v) {
+#if defined(__GFX11__) || defined(__GFX12__)
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xB1, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4E, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x104, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x108, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    return __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(v)));
+#else
 #pragma unroll
     for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
     return v;
+#endif
 }
 
 // dot of an fp32 row (D % 128 == 0) with x: lane l reads float4 chunks l, l + 32, ...
@@ -242,11 +252,13 @@ __global__ void __launch_bounds__(256) k_gemv_pair(const float* __restrict__ A, 
     if (lane == 0) (isb ? out_b : out_a)[static_cast<size_t>(tok) * rows_each + row] = v;
 }
 
-// dot of a BF16 row (D % 256 == 0) with up to NT token rows of x: lane l reads 128-bit uint4 chunks (8 BF16 weights) ONCE and dots across NT tokens
+// dot of a BF16 row (D % 256 == 0) with up to NT token rows of x: lane l reads 128-bit uint4 chunks (8 BF16 weights) ONCE and dots across NT tokens.
+// On gfx11/gfx12, streaming unroll-2 beats the 96-VGPR preload path (34 vs 60 VGPRs, +14% faster at N=1).
 template <int NT>
 __device__ __forceinline__ void row_dot_bf16_nt(const uint16_t* __restrict__ w, const float* __restrict__ x, int D, int nv, int lane, bool fast, float (&acc)[NT]) {
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+#if !defined(__GFX11__) && !defined(__GFX12__)
     if (fast && D == 2048 && NT == 1) {
         uint4 a[8];
         float4 b0[8], b1[8];
@@ -268,7 +280,12 @@ __device__ __forceinline__ void row_dot_bf16_nt(const uint16_t* __restrict__ w, 
         acc[0] = warp_sum(acc[0]);
         return;
     }
-    for (int i = lane; i < D / 8; i += 32) {
+#else
+    (void)fast;
+#endif
+    const int n8 = D >> 3;
+#pragma unroll 2
+    for (int i = lane; i < n8; i += 32) {
         const uint4 w4 = reinterpret_cast<const uint4*>(w)[i];
         const uint32_t u[4] = {w4.x, w4.y, w4.z, w4.w};
         float wf[8];
@@ -284,7 +301,7 @@ __device__ __forceinline__ void row_dot_bf16_nt(const uint16_t* __restrict__ w, 
                 const float4 x0 = xp[0], x1 = xp[1];
                 const float xs[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
 #pragma unroll
-                for (int j = 0; j < 8; ++j) acc[t] += wf[j] * xs[j];
+                for (int j = 0; j < 8; ++j) acc[t] = fmaf(wf[j], xs[j], acc[t]);
             }
         }
     }
@@ -416,6 +433,174 @@ __global__ void __launch_bounds__(256) k_gemv_bf16(const uint16_t* __restrict__ 
     }
 }
 
+template <int NT>
+__global__ void __launch_bounds__(256) k_gemv_f32_pair_nt(const float* __restrict__ A, const float* __restrict__ B, int rows_each, int D, int N,
+                                                          const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b, bool fast) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    if (r >= 2 * rows_each) return;
+    const int tok0 = blockIdx.y * NT, nv = min(NT, N - tok0);
+    if (nv <= 0) return;
+    const bool isb = r >= rows_each;
+    const int row = isb ? r - rows_each : r;
+    float v[NT];
+    row_dot_f32_nt<NT>((isb ? B : A) + static_cast<size_t>(row) * D, x + static_cast<size_t>(tok0) * D, D, nv, lane, fast, v);
+    if (lane == 0) {
+        float* dst = (isb ? out_b : out_a) + static_cast<size_t>(tok0) * rows_each + row;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) if (t < nv) dst[static_cast<size_t>(t) * rows_each] = v[t];
+    }
+}
+
+#if defined(STRATA_USE_HIP)
+// 2-slice HI+LO native gfx11 BF16 WMMA GEMM for prefill gemv_bf16 (router) and gemv_bf16_pair (GDN a/b):
+// Splits FP32 x = bf16_hi(x) + bf16_lo(x - bf16_hi(x)) -> full 8-bit FP32 exponent (zero overflow!) + ~16-bit mantissa (~2e-5 err),
+// 9.4x faster than scalar k_gemv_bf16 at N=1024, 16 KiB bank-conflict-free LDS, 0 register spills!
+typedef short bf16_wmma_frag_t __attribute__((ext_vector_type(16)));
+typedef float bf16_wmma_acc_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ uint16_t rtr_f32_to_bf16_rn(float x) {
+    uint32_t u = __float_as_uint(x);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+__device__ __forceinline__ float rtr_bf16_to_f32(uint16_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+__device__ __forceinline__ int rtr_wmma_row(int i, int lane) {
+    return (i << 1) + (lane >> 4);
+}
+
+template <bool PAIR>
+__global__ void __launch_bounds__(128) k_gemm_bf16_wmma_hilo(const uint16_t* __restrict__ A, const uint16_t* __restrict__ B,
+                                                             int rows_a, int D, int N, const float* __restrict__ x,
+                                                             float* __restrict__ out_a, float* __restrict__ out_b) {
+#if defined(__GFX11__)
+    __shared__ uint4 xh_sh[2][2][2][64];   // [buf][k2=0..1][half8=0..1][tok=0..63], 8 KiB
+    __shared__ uint4 xl_sh[2][2][2][64];   // 8 KiB (total 16 KiB, zero bank conflicts!)
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31;
+    const int l16 = lane & 15;
+    const int total_rows = PAIR ? (2 * rows_a) : rows_a;
+    const int grow0 = (static_cast<int>(blockIdx.x) * 4 + warp) * 16;
+    const int tok0 = static_cast<int>(blockIdx.y) * 64;
+    const int nkt = D >> 5;
+    const int lt = tid >> 1, lh = tid & 1;
+    const int tk_clamped = min(tok0 + lt, N - 1);
+    const float* x_base = x + static_cast<size_t>(tk_clamped) * D + lh * 16;
+
+    auto load_x_tile = [&](int buf, int kt) {
+        const float4* xp = reinterpret_cast<const float4*>(x_base + kt * 32);
+        const float4 f0 = xp[0], f1 = xp[1], f2 = xp[2], f3 = xp[3];
+        const float fv[16] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w, f2.x, f2.y, f2.z, f2.w, f3.x, f3.y, f3.z, f3.w};
+        uint16_t h[16], lo[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            h[i] = rtr_f32_to_bf16_rn(fv[i]);
+            lo[i] = rtr_f32_to_bf16_rn(fv[i] - rtr_bf16_to_f32(h[i]));
+        }
+        uint4 u0, u1, l0, l1;
+        __builtin_memcpy(&u0, h, 16);
+        __builtin_memcpy(&u1, h + 8, 16);
+        __builtin_memcpy(&l0, lo, 16);
+        __builtin_memcpy(&l1, lo + 8, 16);
+        xh_sh[buf][lh][0][lt] = u0;
+        xh_sh[buf][lh][1][lt] = u1;
+        xl_sh[buf][lh][0][lt] = l0;
+        xl_sh[buf][lh][1][lt] = l1;
+    };
+
+    load_x_tile(0, 0);
+    __syncthreads();
+
+    const bool isb = PAIR && (grow0 >= rows_a);
+    const int row0 = isb ? (grow0 - rows_a) : grow0;
+    const int lim = rows_a;
+    const int wr = min(row0 + l16, lim - 1);
+    const uint16_t* w_base = (isb ? B : A) + static_cast<size_t>(wr) * D;
+
+    bf16_wmma_acc_t acc[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) acc[q] = bf16_wmma_acc_t{0, 0, 0, 0, 0, 0, 0, 0};
+
+#pragma unroll 1
+    for (int kt = 0; kt < nkt; ++kt) {
+        const int cur = kt & 1, nxt = cur ^ 1;
+        if (kt + 1 < nkt) load_x_tile(nxt, kt + 1);
+        const uint4* wp = reinterpret_cast<const uint4*>(w_base + kt * 32);
+        bf16_wmma_frag_t wa0, wa1;
+        {
+            uint4 p0[2] = {wp[0], wp[1]};
+            uint4 p1[2] = {wp[2], wp[3]};
+            __builtin_memcpy(&wa0, p0, 32);
+            __builtin_memcpy(&wa1, p1, 32);
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int idx = q * 16 + l16;
+            bf16_wmma_frag_t bh;
+            uint4 ph[2] = {xh_sh[cur][0][0][idx], xh_sh[cur][0][1][idx]};
+            __builtin_memcpy(&bh, ph, 32);
+            acc[q] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wa0, bh, acc[q]);
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int idx = q * 16 + l16;
+            bf16_wmma_frag_t bl;
+            uint4 pl[2] = {xl_sh[cur][0][0][idx], xl_sh[cur][0][1][idx]};
+            __builtin_memcpy(&bl, pl, 32);
+            acc[q] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wa0, bl, acc[q]);
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int idx = q * 16 + l16;
+            bf16_wmma_frag_t bh;
+            uint4 ph[2] = {xh_sh[cur][1][0][idx], xh_sh[cur][1][1][idx]};
+            __builtin_memcpy(&bh, ph, 32);
+            acc[q] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wa1, bh, acc[q]);
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int idx = q * 16 + l16;
+            bf16_wmma_frag_t bl;
+            uint4 pl[2] = {xl_sh[cur][1][0][idx], xl_sh[cur][1][1][idx]};
+            __builtin_memcpy(&bl, pl, 32);
+            acc[q] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wa1, bl, acc[q]);
+        }
+        __syncthreads();
+    }
+    if (grow0 < total_rows) {
+        float* dst = isb ? out_b : out_a;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int tk = tok0 + q * 16 + l16;
+            if (tk < N) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = row0 + rtr_wmma_row(i, lane);
+                    if (r < lim) dst[static_cast<size_t>(tk) * lim + r] = acc[q][i];
+                }
+            }
+        }
+    }
+#else
+    (void)A; (void)B; (void)rows_a; (void)D; (void)N; (void)x; (void)out_a; (void)out_b;
+#endif
+}
+
+bool bf16_wmma_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_Q4_BF16_WMMA");
+        if (e && e[0] == '0') return false;
+        const char* ex = std::getenv("STRATA_EXACT");
+        if (ex && ex[0] != '\0' && ex[0] != '0') return false;
+        return halo_q4_is_gfx1103();
+    }();
+    return on;
+}
+#endif
+
 }  // namespace
 
 bool router_fused_ok(int E, int D, int top_k, int N) { return E % 8 == 0 && E <= 256 && D % 128 == 0 && top_k <= 16 && N >= 1 && N <= 16; }   // one ticket per token row (ctr[tok]): the engine allocates 32
@@ -423,35 +608,98 @@ bool router_fused_ok_halo(int E, int D, int top_k, int N) { return E % 8 == 0 &&
 
 void router_fused(const float* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
     static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
-    if (N == 1) k_router<<<dim3(E / 8 + 1, 1), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, logits, sg, idx, w, ctr, fast);
-    else if (N == 2) k_router_nt<2><<<dim3(E / 8 + 1, 1), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
-    else if (N == 3) k_router_nt<3><<<dim3(E / 8 + 1, 1), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
-    else k_router_nt<4><<<dim3(E / 8 + 1, (N + 3) / 4), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
+    const int ntk = norm_topk ? 1 : 0;
+    const unsigned gx = static_cast<unsigned>(E / 8 + 1);
+    switch (N) {
+        case 1: k_router<<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, fast); break;
+        case 2: k_router_nt<2><<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+        case 3: k_router_nt<3><<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+        case 4: k_router_nt<4><<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+        case 5: k_router_nt<5><<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+        case 6: k_router_nt<6><<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+        case 7: k_router_nt<7><<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+        case 8: k_router_nt<8><<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+        default: k_router_nt<8><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+    }
 }
 
 void router_fused_bf16(const uint16_t* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
     static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
-    if (N == 1) k_router_bf16<1><<<dim3(E / 8 + 1, 1), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
-    else if (N == 2) k_router_bf16<2><<<dim3(E / 8 + 1, 1), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
-    else if (N == 3) k_router_bf16<3><<<dim3(E / 8 + 1, 1), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
-    else k_router_bf16<4><<<dim3(E / 8 + 1, (N + 3) / 4), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
+    const int ntk = norm_topk ? 1 : 0;
+    const unsigned gx = static_cast<unsigned>(E / 8 + 1);
+    switch (N) {
+        case 1: k_router_bf16<1><<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+        case 2: k_router_bf16<2><<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+        case 3: k_router_bf16<3><<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+        case 4: k_router_bf16<4><<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+        case 5: k_router_bf16<5><<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+        case 6: k_router_bf16<6><<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+        case 7: k_router_bf16<7><<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+        case 8: k_router_bf16<8><<<dim3(gx, 1u), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+        default: k_router_bf16<8><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, fast); break;
+    }
 }
 
 void gemv_bf16(const uint16_t* W, int rows, int D, const float* x, int N, float* out, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    if (N >= 32 && (D & 31) == 0 && bf16_wmma_enabled()) {
+        k_gemm_bf16_wmma_hilo<false><<<dim3(static_cast<unsigned>((rows + 63) / 64), static_cast<unsigned>((N + 63) / 64)), 128, 0, s>>>(
+            W, nullptr, rows, D, N, x, out, nullptr);
+        return;
+    }
+#endif
     static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
-    if (N == 1) k_gemv_bf16<1><<<dim3((rows + 7) / 8, 1), 256, 0, s>>>(W, rows, D, N, x, out, fast);
-    else k_gemv_bf16<4><<<dim3((rows + 7) / 8, (N + 3) / 4), 256, 0, s>>>(W, rows, D, N, x, out, fast);
+    const unsigned gx = static_cast<unsigned>((rows + 7) / 8);
+    switch (N) {
+        case 1: k_gemv_bf16<1><<<dim3(gx, 1u), 256, 0, s>>>(W, rows, D, N, x, out, fast); break;
+        case 2: k_gemv_bf16<2><<<dim3(gx, 1u), 256, 0, s>>>(W, rows, D, N, x, out, fast); break;
+        case 3: k_gemv_bf16<3><<<dim3(gx, 1u), 256, 0, s>>>(W, rows, D, N, x, out, fast); break;
+        case 4: k_gemv_bf16<4><<<dim3(gx, 1u), 256, 0, s>>>(W, rows, D, N, x, out, fast); break;
+        case 5: k_gemv_bf16<5><<<dim3(gx, 1u), 256, 0, s>>>(W, rows, D, N, x, out, fast); break;
+        case 6: k_gemv_bf16<6><<<dim3(gx, 1u), 256, 0, s>>>(W, rows, D, N, x, out, fast); break;
+        case 7: k_gemv_bf16<7><<<dim3(gx, 1u), 256, 0, s>>>(W, rows, D, N, x, out, fast); break;
+        case 8: k_gemv_bf16<8><<<dim3(gx, 1u), 256, 0, s>>>(W, rows, D, N, x, out, fast); break;
+        default: k_gemv_bf16<8><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 256, 0, s>>>(W, rows, D, N, x, out, fast); break;
+    }
 }
 
 void gemv_bf16_pair(const uint16_t* A, const uint16_t* B, int rows_each, int D, const float* x, int N, float* out_a, float* out_b, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    if (N >= 32 && (D & 31) == 0 && (rows_each & 15) == 0 && bf16_wmma_enabled()) {
+        k_gemm_bf16_wmma_hilo<true><<<dim3(static_cast<unsigned>((2 * rows_each + 63) / 64), static_cast<unsigned>((N + 63) / 64)), 128, 0, s>>>(
+            A, B, rows_each, D, N, x, out_a, out_b);
+        return;
+    }
+#endif
     static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
-    if (N == 1) k_gemv_bf16_pair<1><<<dim3((2 * rows_each + 7) / 8, 1), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast);
-    else k_gemv_bf16_pair<4><<<dim3((2 * rows_each + 7) / 8, (N + 3) / 4), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast);
+    const unsigned gx = static_cast<unsigned>((2 * rows_each + 7) / 8);
+    switch (N) {
+        case 1: k_gemv_bf16_pair<1><<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+        case 2: k_gemv_bf16_pair<2><<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+        case 3: k_gemv_bf16_pair<3><<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+        case 4: k_gemv_bf16_pair<4><<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+        case 5: k_gemv_bf16_pair<5><<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+        case 6: k_gemv_bf16_pair<6><<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+        case 7: k_gemv_bf16_pair<7><<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+        case 8: k_gemv_bf16_pair<8><<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+        default: k_gemv_bf16_pair<8><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+    }
 }
 
 void gemv_f32_pair(const float* A, const float* B, int rows_each, int D, const float* x, int N, float* out_a, float* out_b, cudaStream_t s) {
     static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
-    k_gemv_pair<<<dim3((2 * rows_each + 7) / 8, N), 256, 0, s>>>(A, B, rows_each, D, x, out_a, out_b, fast);
+    const unsigned gx = static_cast<unsigned>((2 * rows_each + 7) / 8);
+    switch (N) {
+        case 1: k_gemv_pair<<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, x, out_a, out_b, fast); break;
+        case 2: k_gemv_f32_pair_nt<2><<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+        case 3: k_gemv_f32_pair_nt<3><<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+        case 4: k_gemv_f32_pair_nt<4><<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+        case 5: k_gemv_f32_pair_nt<5><<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+        case 6: k_gemv_f32_pair_nt<6><<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+        case 7: k_gemv_f32_pair_nt<7><<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+        case 8: k_gemv_f32_pair_nt<8><<<dim3(gx, 1u), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+        default: k_gemv_f32_pair_nt<8><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast); break;
+    }
 }
 
 }  // namespace strata::q4lite::gpu

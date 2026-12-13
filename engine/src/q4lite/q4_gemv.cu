@@ -17,7 +17,9 @@ namespace strata::q4lite::gpu {
 namespace {
 
 typedef uint32_t gemv_u32_a2_t __attribute__((aligned(2)));
+typedef uint64_t gemv_u64_a2_t __attribute__((aligned(2)));
 __device__ __forceinline__ uint32_t gemv_ld32_a2(const uint8_t* p) { return *reinterpret_cast<const gemv_u32_a2_t*>(p); }
+__device__ __forceinline__ uint64_t gemv_ld64_a2(const uint8_t* p) { return *reinterpret_cast<const gemv_u64_a2_t*>(p); }
 __device__ __forceinline__ float div255_gemv(uint32_t u) {
     const float uf = __uint_as_float(u | 0x4B000000u) - 8388608.0f;
     const float rcp = 1.0f / 255.0f;
@@ -215,13 +217,16 @@ __global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, cons
                 const int rr = min(row0 + r, rows - 1);
                 if (FILE) {   // the file form: superblocks of 262 bytes, row = nsb of them
                     const uint8_t* sbp = static_cast<const uint8_t*>(qv) + (static_cast<size_t>(rr) * nsb + sb) * 262;
+#if defined(__GFX11__) || defined(__GFX12__)
+                    const uint64_t hdr = gemv_ld64_a2(sbp);
+                    const float Dh = __half2float(__ushort_as_half(static_cast<unsigned short>(hdr & 0xFFFFu)));
+                    eff[r] = Dh * div255_gemv(static_cast<uint32_t>((hdr >> (16 + (g << 3))) & 0xFFu));
+                    const uint64_t w64 = gemv_ld64_a2(sbp + 6 + idx0);
+                    w[r].x = static_cast<uint32_t>(w64);
+                    w[r].y = static_cast<uint32_t>(w64 >> 32);
+#else
                     const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
                     eff[r] = Dh * div255_gemv(sbp[2 + g]);
-#if defined(__GFX11__)
-                    const uint8_t* p = sbp + 6 + idx0;
-                    w[r].x = gemv_ld32_a2(p);
-                    w[r].y = gemv_ld32_a2(p + 4);
-#else
                     const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
                     const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
                     if (a & 2) {
@@ -309,14 +314,17 @@ __global__ void __launch_bounds__(128) k_s8f_split(const uint8_t* __restrict__ W
 #pragma unroll UNR
         for (int sb = part; sb < nsb; sb += WPR) {
             const uint8_t* sbp = wr + static_cast<size_t>(sb) * 262;
+            uint32_t ww[2];
+#if defined(__GFX11__) || defined(__GFX12__)
+            const uint64_t hdr = gemv_ld64_a2(sbp);
+            const float Dh = __half2float(__ushort_as_half(static_cast<unsigned short>(hdr & 0xFFFFu)));
+            const float eff = Dh * div255_gemv(static_cast<uint32_t>((hdr >> (16 + (g << 3))) & 0xFFu));
+            const uint64_t w64 = gemv_ld64_a2(sbp + 6 + idx0);
+            ww[0] = static_cast<uint32_t>(w64);
+            ww[1] = static_cast<uint32_t>(w64 >> 32);
+#else
             const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
             const float eff = Dh * div255_gemv(sbp[2 + g]);
-            uint32_t ww[2];
-#if defined(__GFX11__)
-            const uint8_t* p = sbp + 6 + idx0;
-            ww[0] = gemv_ld32_a2(p);
-            ww[1] = gemv_ld32_a2(p + 4);
-#else
             const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
             const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
             if (a & 2) {
