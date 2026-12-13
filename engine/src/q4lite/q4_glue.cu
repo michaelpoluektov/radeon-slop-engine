@@ -204,14 +204,30 @@ __global__ void ple_hist_kernel(const float* __restrict__ gvn, const float* __re
     const int p = N + k - H;   // position in the concatenated [hist(H), batch(N)] sequence minus H
     out[i] = p >= 0 ? gvn[static_cast<size_t>(p) * ch + c] : hist[static_cast<size_t>(c) * H + (H + p)];
 }
+// In-place per-channel PLE conv history shift (H <= 16; Qwen4 has H = (4-1)*3 = 9): bit-exact to ple_hist_kernel + D2D copy, eliminates 295 KiB D2D memcpy per step.
+__global__ void ple_hist_inplace_kernel(const float* __restrict__ gvn, float* __restrict__ hist, int N, int ch, int H) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    float nh[16];
+    float* hc = hist + static_cast<size_t>(c) * H;
+    for (int k = 0; k < H; ++k) {
+        const int p = N + k - H;
+        nh[k] = p >= 0 ? gvn[static_cast<size_t>(p) * ch + c] : hc[H + p];
+    }
+    for (int k = 0; k < H; ++k) hc[k] = nh[k];
+}
 }  // namespace
 
 void ple_gate(const float* key_n, const float* q_n, const float* value, int N, int hc, int D, float* gv, cudaStream_t s) { ple_gate_kernel<<<dim3(hc, N), 256, 0, s>>>(key_n, q_n, value, hc, D, gv); }
 void ple_conv_add(float* h, const float* gv, const float* gvn, const float* w, float* hist, float* scratch, int N, int ch, int K, int dil, cudaStream_t s) {
     const int H = (K - 1) * dil;
     ple_conv_kernel<<<dim3((ch + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, N, ch, K, dil);
-    ple_hist_kernel<<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist, scratch, N, ch, H);
-    cudaMemcpyAsync(hist, scratch, static_cast<size_t>(ch) * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    if (H <= 16) {
+        ple_hist_inplace_kernel<<<(ch + 255) / 256, 256, 0, s>>>(gvn, hist, N, ch, H);
+    } else {
+        ple_hist_kernel<<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist, scratch, N, ch, H);
+        cudaMemcpyAsync(hist, scratch, static_cast<size_t>(ch) * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    }
 }
 
 void hc_norm(const float* h, const float* w, int N, int hc, int D, float eps, float* hn, cudaStream_t s) { hc_norm_kernel<<<dim3(N, hc), 256, 0, s>>>(h, w, hc, D, eps, hn); }

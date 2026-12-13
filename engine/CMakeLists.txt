@@ -86,24 +86,20 @@ set(Q4_GPU_SOURCES
   # Shared S_K + Vision GPU kernels
   src/ling32/ling32_kernels.cu
   src/ling32/ling32_layers.cu
-  src/ling32/ling32_moe_tc.cu
   src/ling32/ling32_vision_gpu.cu
   # GDN + QSA mixer kernels
   src/kernels/cuda/qsa.cu
   src/kernels/cuda/qsa_decode_attn.cu
   src/kernels/cuda/qsa_prompt_attn.cu
   src/kernels/cuda/qsa_select.cu
-  src/kernels/cuda/qsa_pattn.cu
   src/kernels/cuda/fused_gdn.cu
   src/kernels/cuda/verify_kernels.cu
   src/kernels/cuda/rope.cu
   src/kernels/cuda/kv_q8.cu
   src/kernels/cuda/kv_q4.cu
-  src/kernels/cuda/kv_stream.cu
   src/kernels/cuda/native_rope.cu
   src/kernels/cuda/native_qsa.cu
   src/kernels/cuda/native_qsa_indexer.cu
-  src/kernels/cuda/native_qsa_score.cu
   src/prefill/gdn_chunk.cu
   # Qwen4 engine (gfx1103)
   src/q4lite/q4_model.cu

@@ -31,6 +31,8 @@
 #include <unordered_map>
 #include <vector>
 
+#define Q4_RADIX_HAS_BUDGET_HELPERS 1
+
 namespace strata::q4lite {
 
 class StrixRadixPagedArena {
@@ -45,15 +47,30 @@ public:
 
     ~StrixRadixPagedArena() { destroy(); }
 
+    // Compute a safe KV arena budget when Q4Engine::init() runs BEFORE GpuModel::load_experts()
+    // inside a fixed StaticPool (prevents large --max-ctx from starving 18-21 GiB custom-pack experts).
+    static uint64_t compute_kv_budget_bytes(uint64_t pool_rem_bytes, uint64_t future_experts_bytes,
+                                            uint64_t future_reserve_bytes) {
+        const uint64_t need_after = future_experts_bytes + future_reserve_bytes;
+        return pool_rem_bytes > need_after ? (pool_rem_bytes - need_after) : 0;
+    }
+
     // Choose KV format when STRATA_HALO_Q4 fast mode is active and S * max_ctx would exceed UMA memory.
     // Exact mode (EXACT=1) and switch-off NEVER alter the requested kv_format.
     static int pick_kv_format_for_budget(const AttnShape& as, int n_attn, int S, int max_ctx, int req_fmt, int dev) {
         if (!halo_q4_fast(dev) || !halo_q4_env_sub("STRATA_HALO_Q4_KV_AUTO", true) || S < 2) return req_fmt;
-        size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { (void) cudaGetLastError(); return req_fmt; }
+        uint64_t budget = 0;
+        if (global_pool().active()) {
+            const uint64_t rem = global_pool().remaining_bytes();
+            const uint64_t keep = std::min<uint64_t>(2ull << 30, rem / 4);
+            budget = rem > keep ? (rem - keep) : (rem * 3 / 4);
+        } else {
+            size_t fr = 0, tot = 0;
+            if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { (void) cudaGetLastError(); return req_fmt; }
+            const uint64_t headroom = std::max<uint64_t>(8ull << 30, tot / 6);
+            budget = fr > headroom ? fr - headroom : (fr * 3 / 4);
+        }
         const uint64_t total_tok = static_cast<uint64_t>(S) * static_cast<uint64_t>(max_ctx);
-        const uint64_t headroom = std::max<uint64_t>(8ull << 30, tot / 6);
-        const uint64_t budget = fr > headroom ? fr - headroom : (fr * 3 / 4);
         auto bytes_per_tok = [&](int fmt) -> uint64_t {
             const uint64_t nkv = as.nkv, hd = as.hd;
             uint64_t per_layer = 0;
@@ -110,6 +127,11 @@ public:
             macro_bytes_all += specs_[j].per_cell * kTokensPerPage * static_cast<uint64_t>(n_attn_);
         }
         // Compute max physical macro-pages cleanly from kv_budget_bytes / StaticPool / free UMA memory
+        auto al256 = [](size_t x) { return (x + 255) & ~size_t(255); };
+        const size_t pt_entries_per_slot = static_cast<size_t>(max_ctx_) / 4;
+        const uint64_t pt_bytes = al256(static_cast<size_t>(n_slots_) * pt_entries_per_slot * sizeof(int32_t));
+        const uint64_t align_overhead = static_cast<uint64_t>(n_attn_) * static_cast<uint64_t>(n_pools_per_layer_) * 256ull;
+
         uint64_t avail = 0;
         if (kv_budget_bytes > 0) {
             avail = kv_budget_bytes;
@@ -147,8 +169,15 @@ public:
                             : (mem_free > non_kv_bytes ? (mem_free - non_kv_bytes) * 3 / 4 : 0);
             }
         }
+        if (global_pool().active()) {
+            const uint64_t rem = global_pool().remaining_bytes();
+            const uint64_t pool_cap = rem > non_kv_bytes ? (rem - non_kv_bytes) : 0;
+            if (avail > pool_cap) avail = pool_cap;
+        }
+        const uint64_t fixed_overhead = pt_bytes + align_overhead;
+        const uint64_t page_avail = avail > fixed_overhead ? (avail - fixed_overhead) : 0;
         const uint64_t max_logical_mp = static_cast<uint64_t>(n_slots_) * (static_cast<uint64_t>(max_ctx_) / kTokensPerPage);
-        uint64_t phys_mp = macro_bytes_all > 0 ? (avail / macro_bytes_all) : 0;
+        uint64_t phys_mp = macro_bytes_all > 0 ? (page_avail / macro_bytes_all) : 0;
         const int env_cap1 = halo_q4_env_sub_int("Q4_KV_MAX_PAGES", 0);
         const int env_cap2 = halo_q4_env_sub_int("STRATA_HALO_Q4_RADIX_MAX_MP", 0);
         const uint64_t cap_mp = env_cap1 > 0 ? static_cast<uint64_t>(env_cap1)
@@ -163,15 +192,13 @@ public:
         max_macro_pages_ = static_cast<uint32_t>(phys_mp);
         max_qsa_pages_ = max_macro_pages_ * kQsaPagesPerMacro;
 
-        auto al256 = [](size_t x) { return (x + 255) & ~size_t(255); };
-        const size_t pt_entries_per_slot = static_cast<size_t>(max_ctx_) / 4;
         size_t total_bytes = 0;
         for (int a = 0; a < n_attn_; ++a) {
             for (int j = 0; j < n_pools_per_layer_; ++j) {
                 total_bytes += al256(static_cast<size_t>(specs_[j].per_cell) * max_macro_pages_ * kTokensPerPage);
             }
         }
-        total_bytes += al256(static_cast<size_t>(n_slots_) * pt_entries_per_slot * sizeof(int32_t));
+        total_bytes += pt_bytes;
 
         if (global_pool().active()) {
             base_ = global_pool().alloc(ArenaKind::KvPages, total_bytes, 256, "kv_paged_arena", err);
@@ -218,6 +245,7 @@ public:
         for (auto& sp : slot_pages_) sp.reserve(mp_per_slot);
         pt_stage_.assign(pt_stride_, -1);
         radix_cache_.clear();
+        sync_pool_kv_counts();
 
         std::fprintf(stderr,
                      "q4lite paged KV arena ready: %.2f GiB (%u x 64-tok pages = %llu physical tokens, "
@@ -312,6 +340,7 @@ public:
             err = std::string("StrixRadixPagedArena: page_table H2D failed: ") + cudaGetErrorString(ce);
             return false;
         }
+        sync_pool_kv_counts();
         return true;
     }
 
@@ -398,6 +427,7 @@ public:
         if (n_old > 0) {
             cudaMemsetAsync(slot_page_table(slot), 0xFF, n_old * kQsaPagesPerMacro * sizeof(int32_t), stream);
         }
+        sync_pool_kv_counts();
     }
 
     // Free macro-pages strictly past ceil(new_pos / 64) back to the O(1) freelist, respecting CoW refcounts.
@@ -451,6 +481,7 @@ public:
                 pages_[tail_pid].prefix_hash = 0;
             }
         }
+        sync_pool_kv_counts();
         return true;
     }
 
@@ -547,10 +578,17 @@ public:
             err = std::string("StrixRadixPagedArena: CoW page_table H2D failed: ") + cudaGetErrorString(ce);
             return false;
         }
+        sync_pool_kv_counts();
         return true;
     }
 
 private:
+    void sync_pool_kv_counts() const {
+        if (base_from_pool_ && global_pool().active()) {
+            global_pool().set_kv_page_counts(used_pages(), max_macro_pages_);
+        }
+    }
+
     AttnShape as_{};
     int n_attn_ = 0, n_slots_ = 0, max_ctx_ = 0, kv_fmt_ = 0, n_pools_per_layer_ = 0;
     KvPoolSpec specs_[4]{};

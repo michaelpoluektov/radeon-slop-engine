@@ -91,7 +91,14 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     if (total != f.section_bytes(4)) { err = "expert bytes do not add up to Section 4"; return false; }
 
     // ---- which experts go to the card: the hottest ones that fit the budget
-    uint64_t budget = plan.vram_frac >= 0.0 ? static_cast<uint64_t>(plan.vram_frac * static_cast<double>(total)) : plan.vram_budget;
+    // On UMA with StaticPool active, WeightsNonCoherent (vram) and HostControl (host) draw from the SAME hard pool cap:
+    // splitting experts across both saves zero StaticPool bytes while demoting tail experts to slower coherent HostControl.
+    // Keep 100% of experts in WeightsNonCoherent (unless plan.vram_frac >= 0 explicitly requests a split for testing),
+    // or fail cleanly with OOM_POOL if all experts + descriptor tables exceed remaining_bytes().
+    const bool use_pool = global_pool().active();
+    uint64_t budget = plan.vram_frac >= 0.0
+                          ? static_cast<uint64_t>(plan.vram_frac * static_cast<double>(total))
+                          : (use_pool ? total : plan.vram_budget);
     if (budget > total) budget = total;
     std::vector<uint32_t> order = plan.order;
     if (order.size() != n) { order.resize(n); std::iota(order.begin(), order.end(), 0u); }
@@ -124,7 +131,6 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     }
     cudaError_t e = cudaSuccess;
     uint8_t* h_dev = nullptr;   // the device-side address of the pinned block
-    const bool use_pool = global_pool().active();
     if (use_pool) {
         const uint64_t need_sec4 = vram_bytes ? align_up(vram_bytes) : 0;
         const uint64_t need_host = host_bytes ? align_up(host_bytes) : 0;
