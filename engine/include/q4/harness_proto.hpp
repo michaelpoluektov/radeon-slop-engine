@@ -122,16 +122,17 @@ inline bool parse_harness_cmd(const std::string& line, HarnessCmd& out, std::str
     if (op == "STOP") {
         out.kind = HarnessCmdKind::Stop;
         out.slot = -1;  // -1 = all slots / active slot
-        if (w.size() >= 2 && !parse_int_strict(w[1], out.slot)) { err = "STOP: bad slot"; return false; }
+        if (w.size() > 2) { err = "expected: STOP [<slot>]"; return false; }
+        if (w.size() == 2 && (!parse_int_strict(w[1], out.slot) || out.slot < 0)) { err = "STOP: bad slot"; return false; }
         return true;
     }
     if (op == "SLOT_RESET") {
-        if (w.size() != 2 || !parse_int_strict(w[1], out.slot)) { err = "expected: SLOT_RESET <slot>"; return false; }
+        if (w.size() != 2 || !parse_int_strict(w[1], out.slot) || out.slot < 0) { err = "expected: SLOT_RESET <slot>"; return false; }
         out.kind = HarnessCmdKind::SlotReset;
         return true;
     }
     if (op == "SLOT_TRUNCATE") {
-        if (w.size() != 3 || !parse_int_strict(w[1], out.slot) || !parse_int_strict(w[2], out.new_pos) || out.new_pos < 0) {
+        if (w.size() != 3 || !parse_int_strict(w[1], out.slot) || out.slot < 0 || !parse_int_strict(w[2], out.new_pos) || out.new_pos < 0) {
             err = "expected: SLOT_TRUNCATE <slot> <new_pos>";
             return false;
         }
@@ -139,7 +140,7 @@ inline bool parse_harness_cmd(const std::string& line, HarnessCmd& out, std::str
         return true;
     }
     if (op == "SLOT_FORK") {
-        if (w.size() != 3 || !parse_int_strict(w[1], out.slot) || !parse_int_strict(w[2], out.dst_slot)) {
+        if (w.size() != 3 || !parse_int_strict(w[1], out.slot) || out.slot < 0 || !parse_int_strict(w[2], out.dst_slot) || out.dst_slot < 0) {
             err = "expected: SLOT_FORK <src_slot> <dst_slot>";
             return false;
         }
@@ -147,7 +148,7 @@ inline bool parse_harness_cmd(const std::string& line, HarnessCmd& out, std::str
         return true;
     }
     if (op == "GDN_SAVE" || op == "GDN_LOAD") {
-        if (w.size() != 3 || !parse_int_strict(w[1], out.slot)) {
+        if (w.size() != 3 || !parse_int_strict(w[1], out.slot) || out.slot < 0) {
             err = "expected: " + op + " <slot> <path>";
             return false;
         }
@@ -156,7 +157,7 @@ inline bool parse_harness_cmd(const std::string& line, HarnessCmd& out, std::str
         return true;
     }
     if (op == "KV_SAVE") {
-        if (w.size() < 3 || !parse_int_strict(w[1], out.slot)) {
+        if (w.size() < 3 || !parse_int_strict(w[1], out.slot) || out.slot < 0) {
             err = "expected: KV_SAVE <slot> <path> [from_page=<P>]";
             return false;
         }
@@ -176,7 +177,7 @@ inline bool parse_harness_cmd(const std::string& line, HarnessCmd& out, std::str
         return true;
     }
     if (op == "KV_LOAD") {
-        if (w.size() < 3 || !parse_int_strict(w[1], out.slot)) {
+        if (w.size() < 3 || !parse_int_strict(w[1], out.slot) || out.slot < 0) {
             err = "expected: KV_LOAD <slot> <path> [pages=<N>]";
             return false;
         }
@@ -196,7 +197,7 @@ inline bool parse_harness_cmd(const std::string& line, HarnessCmd& out, std::str
         return true;
     }
     if (op == "PREFILL") {
-        if (w.size() < 3 || !parse_int_strict(w[1], out.slot)) {
+        if (w.size() < 3 || !parse_int_strict(w[1], out.slot) || out.slot < 0) {
             err = "expected: PREFILL <slot> [image=<path> ...] <id,id,...>";
             return false;
         }
@@ -213,7 +214,7 @@ inline bool parse_harness_cmd(const std::string& line, HarnessCmd& out, std::str
         return true;
     }
     if (op == "DECODE") {
-        if (w.size() < 3 || !parse_int_strict(w[1], out.slot) || !parse_int_strict(w[2], out.max_new) || out.max_new < 0) {
+        if (w.size() < 3 || !parse_int_strict(w[1], out.slot) || out.slot < 0 || !parse_int_strict(w[2], out.max_new) || out.max_new < 0) {
             err = "expected: DECODE <slot> <max_new> [temp=F top_p=F top_k=N min_p=F seed=N spec=0|1 stop=id,id]";
             return false;
         }

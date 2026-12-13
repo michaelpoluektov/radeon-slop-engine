@@ -66,6 +66,7 @@ add_library(q4_core STATIC
   src/q4lite/q4_tier.cpp
   src/q4lite/q4_draft.cpp
   src/spec/suffix_drafter.cpp
+  src/harness/snapshot_io.cpp
 )
 target_include_directories(q4_core PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -138,9 +139,9 @@ target_link_libraries(qwen4-engine PRIVATE q4_gpu)
 
 # --- Lean unit tests ---
 enable_testing()
-foreach(_t q4_vision_prompt_test q4_mtp_reserve_test q4_mtp_q4math_test q4_storage_io_test)
+foreach(_t q4_vision_prompt_test q4_mtp_reserve_test q4_mtp_q4math_test q4_storage_io_test q4_harness_proto_test)
   add_executable(${_t} tests/q4lite/${_t}.cpp)
-  target_include_directories(${_t} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite")
+  target_include_directories(${_t} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite")
   target_link_libraries(${_t} PRIVATE q4_core)
   add_test(NAME ${_t} COMMAND ${_t})
 endforeach()

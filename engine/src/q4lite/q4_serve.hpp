@@ -23,6 +23,7 @@
 #include "q4_engine.hpp"
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
+#include "q4/harness_proto.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -60,6 +62,8 @@ struct ServeCfg {
     Q4Vision* vision = nullptr;                       // --vision: the picture reader (header checked, weights on the card at the first picture); null = pictures are off (ERR image)
     int64_t prefill_yield_tokens = 0;                 // STRATA_PREFILL_YIELD_TOKENS / --prefill-yield-tokens (q4_serve_batch.hpp): 0 = off (every pass reads `chunk` tokens)
     bool prefill_yield_exact = false;                 // STRATA_PREFILL_YIELD_TOKENS_EXACT: whole chunks only (prefill_yield.hpp)
+    std::function<std::string()> mem_stats_fn;        // optional MEM_STATS provider (e.g. global_pool().format_mem_stats()); falls back to Q4Engine::format_mem_stats() when null
+    std::function<void(bool&, uint64_t&)> vision_status_fn;  // optional VISION_STATUS provider (loaded, bytes)
 };
 
 namespace serve_detail {
@@ -82,10 +86,11 @@ inline void proto(const char* fmt, ...) {
 
 inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// stdin on its own thread: STOP is seen while a request runs
+// stdin on its own thread: STOP and STOP <slot> are seen while a request runs
 class LineInput {
     struct State {
         std::atomic<bool> stop{false};
+        std::atomic<uint64_t> stop_slots{0};
         std::mutex mutex;
         std::condition_variable ready;
         std::deque<std::string> lines;
@@ -95,6 +100,14 @@ class LineInput {
 
 public:
     std::atomic<bool>& stop = state_->stop;
+    std::atomic<uint64_t>& stop_slots = state_->stop_slots;
+    bool slot_stopped(int k) const {
+        if (stop.load()) return true;
+        return k >= 0 && k < 64 && ((stop_slots.load() & (1ULL << k)) != 0);
+    }
+    void clear_slot_stop(int k) {
+        if (k >= 0 && k < 64) stop_slots.fetch_and(~(1ULL << k));
+    }
     void start() {
         std::thread([state = state_] {
             std::string line;
@@ -103,6 +116,13 @@ public:
                 if (line == "STOP") {
                     state->stop.store(true);
                     continue;
+                }
+                if (line.rfind("STOP ", 0) == 0) {
+                    int k = -1;
+                    if (harness_detail::parse_int_strict(line.substr(5), k) && k >= 0 && k < 64) {
+                        state->stop_slots.fetch_or(1ULL << k);
+                        continue;
+                    }
                 }
                 const bool quit = line == "QUIT";
                 std::lock_guard<std::mutex> lk(state->mutex);
@@ -328,6 +348,52 @@ inline void chunk_rows(Q4Engine& E, const MmPrompt& mp, int done, int n, std::ve
     E.set_embd_rows(any ? crow.data() : nullptr);
 }
 
+inline bool is_oom_kv_err(const std::string& e) {
+    return e.find("OOM_KV_PAGES") != std::string::npos;
+}
+
+inline void emit_cmd_err(const char* cmd, const std::string& e) {
+    if (is_oom_kv_err(e)) proto("ERR %s", e.c_str());
+    else proto("ERR %s: %s", cmd, e.c_str());
+}
+
+inline void query_vision_status(const ServeCfg& cfg, bool& loaded, uint64_t& bytes) {
+    loaded = false;
+    bytes = 0;
+    if (cfg.vision_status_fn) {
+        cfg.vision_status_fn(loaded, bytes);
+        return;
+    }
+    if (cfg.vision) {
+        bytes = cfg.vision->gpu_stats().weight_bytes;
+        loaded = bytes > 0;
+    }
+}
+
+inline void emit_vision_status(const ServeCfg& cfg) {
+    bool loaded = false;
+    uint64_t bytes = 0;
+    query_vision_status(cfg, loaded, bytes);
+    proto("VISION loaded=%d bytes=%llu", loaded ? 1 : 0, static_cast<unsigned long long>(bytes));
+}
+
+inline void emit_mem_stats(const Q4Engine& E, const ServeCfg& cfg) {
+    if (cfg.mem_stats_fn) {
+        proto("%s", cfg.mem_stats_fn().c_str());
+        return;
+    }
+    bool v_loaded = false;
+    uint64_t v_bytes = 0;
+    query_vision_status(cfg, v_loaded, v_bytes);
+    const std::string s = E.format_mem_stats(v_bytes);
+    proto("%s", s.c_str());
+}
+
+inline bool is_stop_tok(int t, const std::vector<int>& eos, const std::vector<int>& extra_stops) {
+    if (std::find(eos.begin(), eos.end(), t) != eos.end()) return true;
+    return !extra_stops.empty() && std::find(extra_stops.begin(), extra_stops.end(), t) != extra_stops.end();
+}
+
 }  // namespace serve_detail
 
 // The serve loop; the engine is initialised (model loaded) and idle.  Returns the process exit code.
@@ -337,10 +403,11 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     std::string err;
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
-    proto("INFO engine=qwen4-engine-serve-0 arch=qwen4exp_q4_lite backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d%s",
+    const Q4Engine::KvStats kvs0 = E.kv_stats();
+    proto("INFO engine=qwen4-engine-serve-0 arch=qwen4exp_q4_lite backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d kv_pages=%u%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks,
           cfg.mtp ? "mtp" : "off",
-          cfg.vision && E.mm_enabled() ? 1 : 0, cfg.extra_info.c_str());
+          cfg.vision && E.mm_enabled() ? 1 : 0, kvs0.max_pages, cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
 
     LineInput in;
@@ -349,6 +416,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     bool mm_dirty = false;     // the device M-RoPE table holds a picture request's positions
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
+    bool has_lg = false;       // lg holds valid logits for the next token after fed
     std::vector<float> lg;
     std::vector<int> cnt;
     if (spec && cfg.lookup.enabled()) {
@@ -361,12 +429,218 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     while (in.next(line)) {
         if (line == "QUIT") break;
         if (line.empty()) continue;
+
+        // ---- Track 3 Harness IPC commands (non-GEN lines parsed via parse_harness_cmd)
+        if (line.rfind("GEN ", 0) != 0) {
+            HarnessCmd cmd;
+            std::string perr;
+            if (!parse_harness_cmd(line, cmd, perr)) {
+                proto("ERR %s", perr.c_str());
+                continue;
+            }
+            if (cmd.kind == HarnessCmdKind::Quit) break;
+            if (cmd.kind == HarnessCmdKind::MemStats) { emit_mem_stats(E, cfg); continue; }
+            if (cmd.kind == HarnessCmdKind::VisionStatus) { emit_vision_status(cfg); continue; }
+            if (cmd.kind == HarnessCmdKind::Stop) { continue; }
+            if (cmd.kind == HarnessCmdKind::SlotFork) {
+                proto("ERR SLOT_FORK: engine has only 1 slot (start with --parallel 2)");
+                continue;
+            }
+            if (cmd.slot != 0) {
+                proto("ERR slot %d out of range (slots=1)", cmd.slot);
+                continue;
+            }
+            if (cmd.kind == HarnessCmdKind::SlotReset) {
+                E.reset_slot(0);
+                tok.clear();
+                fed = 0;
+                lg.clear();
+                has_lg = false;
+                if (spec) spec->reset();
+                proto("OK SLOT_RESET 0");
+                continue;
+            }
+            if (cmd.kind == HarnessCmdKind::SlotTruncate) {
+                uint32_t freed = 0;
+                if (!E.truncate_slot(0, cmd.new_pos, freed, err)) { emit_cmd_err("SLOT_TRUNCATE", err); continue; }
+                fed = cmd.new_pos;
+                if (static_cast<int>(tok.size()) > fed) tok.resize(static_cast<size_t>(fed));
+                has_lg = false;
+                if (spec) spec->reset();
+                proto("OK SLOT_TRUNCATE 0 %d %u", cmd.new_pos, freed);
+                continue;
+            }
+            if (cmd.kind == HarnessCmdKind::GdnSave) {
+                uint64_t bytes = 0;
+                double ms = 0.0;
+                if (!E.gdn_save(0, cmd.path, bytes, ms, err)) { emit_cmd_err("GDN_SAVE", err); continue; }
+                proto("OK GDN_SAVE 0 %llu %.2f", static_cast<unsigned long long>(bytes), ms);
+                continue;
+            }
+            if (cmd.kind == HarnessCmdKind::GdnLoad) {
+                int pos = 0;
+                uint64_t bytes = 0;
+                double ms = 0.0;
+                if (!E.gdn_load(0, cmd.path, pos, bytes, ms, err)) { emit_cmd_err("GDN_LOAD", err); continue; }
+                fed = pos;
+                tok.clear();
+                has_lg = false;
+                if (spec) spec->reset();
+                proto("OK GDN_LOAD 0 %d %.2f", pos, ms);
+                continue;
+            }
+            if (cmd.kind == HarnessCmdKind::KvSave) {
+                uint32_t written = 0, total = 0;
+                uint64_t bytes = 0;
+                double ms = 0.0;
+                if (!E.kv_save(0, cmd.path, cmd.from_page, written, total, bytes, ms, err)) { emit_cmd_err("KV_SAVE", err); continue; }
+                proto("OK KV_SAVE 0 %u %u %llu %.2f", written, total, static_cast<unsigned long long>(bytes), ms);
+                continue;
+            }
+            if (cmd.kind == HarnessCmdKind::KvLoad) {
+                uint32_t loaded = 0;
+                int pos = 0;
+                uint64_t bytes = 0;
+                double ms = 0.0;
+                if (!E.kv_load(0, cmd.path, cmd.pages, loaded, pos, bytes, ms, err)) { emit_cmd_err("KV_LOAD", err); continue; }
+                fed = pos;
+                tok.clear();
+                has_lg = false;
+                if (spec) spec->reset();
+                proto("OK KV_LOAD 0 %u %d %.2f", loaded, pos, ms);
+                continue;
+            }
+            if (cmd.kind == HarnessCmdKind::Prefill) {
+                in.stop.store(false);
+                in.clear_slot_stop(0);
+                GenReq pq;
+                pq.ids = cmd.ids;
+                pq.images = cmd.images;
+                pq.has_image = !cmd.images.empty();
+                const double t_pic0 = now_s();
+                MmPrompt mp;
+                const int pr = pictures_prepare(E, cfg, pq, mp);
+                if (pr < 0) continue;
+                const bool mm_req = pr > 0;
+                const int N = static_cast<int>(pq.ids.size());
+                if (N == 0) { proto("ERR PREFILL: empty prompt"); continue; }
+                bool bad_id = false;
+                for (int t : pq.ids) bad_id = bad_id || t < 0 || t >= V;
+                if (bad_id) { proto("ERR PREFILL: token id out of range (vocab %d)", V); continue; }
+                { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { E.reset_slot(0); tok.clear(); fed = 0; has_lg = false; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
+                const int cur_pos = E.slot_pos(0);
+                if (cur_pos + N > max_ctx) { proto("ERR PREFILL: prompt exceeds context (%d + %d > %d)", cur_pos, N, max_ctx); continue; }
+                if (!E.ensure_slot_kv(0, cur_pos, N, err)) { emit_cmd_err("PREFILL", err); continue; }
+                if (spec) spec->reset();
+                const double t0 = mm_req ? t_pic0 : now_s();
+                std::vector<const float*> crow;
+                int done = 0;
+                bool cancelled = false;
+                lg.clear();
+                has_lg = false;
+                while (done < N) {
+                    const int n = std::min(cfg.chunk, N - done);
+                    const bool last = done + n >= N;
+                    if (!last) E.hint_next(pq.ids.data() + done + n, std::min(cfg.chunk, N - done - n));
+                    if (mm_req) chunk_rows(E, mp, done, n, crow);
+                    if (!E.forward(pq.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err, nullptr)) {
+                        if (is_oom_kv_err(err)) { proto("ERR %s", err.c_str()); cancelled = true; break; }
+                        proto("ERR forward: %s", err.c_str());
+                        return 1;
+                    }
+                    E.update_slot_prefix_hash(0, pq.ids.data() + done, n);
+                    tok.insert(tok.end(), pq.ids.begin() + done, pq.ids.begin() + done + n);
+                    if (last) {
+                        if (!E.save_slot_xlast(0, 0, err)) { proto("ERR xlast: %s", err.c_str()); return 1; }
+                        has_lg = true;
+                    }
+                    done += n;
+                    fed = E.slot_pos(0);
+                    const double ms = (now_s() - t0) * 1000.0;
+                    proto("PP %d %d %.0f %.1f", done, N, ms, done / std::max(1e-9, ms / 1000.0));
+                    if (!last && in.slot_stopped(0)) { cancelled = true; break; }
+                }
+                const double total_ms = (now_s() - t0) * 1000.0;
+                if (cancelled) {
+                    proto("DONE 0 0 %.1f cancel", total_ms);
+                } else {
+                    proto("PREFILLED 0 %d %.1f %.1f", E.slot_pos(0), total_ms, N / std::max(1e-9, total_ms / 1000.0));
+                }
+                continue;
+            }
+            if (cmd.kind == HarnessCmdKind::Decode) {
+                in.stop.store(false);
+                in.clear_slot_stop(0);
+                if (!has_lg) {
+                    if (!E.slot_has_xlast(0)) { proto("ERR DECODE: slot 0 has no prefilled state"); continue; }
+                    if (!E.eval_slot_head(0, &lg, nullptr, err)) { emit_cmd_err("DECODE", err); continue; }
+                    has_lg = true;
+                }
+                GenReq dq;
+                dq.max_new = cmd.max_new;
+                dq.temperature = cmd.temperature;
+                dq.top_p = cmd.top_p;
+                dq.min_p = cmd.min_p;
+                dq.top_k = cmd.top_k;
+                dq.seed = cmd.seed;
+                std::mt19937_64 rng(dq.seed ? dq.seed : std::random_device{}());
+                const int room = std::max(0, max_ctx - E.slot_pos(0));
+                const int limit = std::min(dq.max_new, room);
+                int made = 0;
+                const char* finish = "length";
+                const double t1 = now_s();
+                while (made < limit) {
+                    if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
+                    const int next = pick(lg.data(), V, dq, rng);
+                    tok.push_back(next);
+                    ++made;
+                    proto("T 0 %d", next);
+                    const bool stopped = is_stop_tok(next, cfg.eos, cmd.stop_ids);
+                    const bool cancelled = in.slot_stopped(0);
+                    const bool done_after = stopped || cancelled || made >= limit;
+                    if (stopped) finish = "stop";
+                    else if (cancelled) finish = "cancel";
+                    if (E.slot_pos(0) < max_ctx) {
+                        if (!E.ensure_slot_kv(0, E.slot_pos(0), 1, err)) {
+                            emit_cmd_err("DECODE", err);
+                            finish = "oom";
+                            has_lg = false;
+                            break;
+                        }
+                        if (!E.forward(&next, 1, 1, &lg, err, nullptr)) {
+                            if (is_oom_kv_err(err)) { proto("ERR %s", err.c_str()); finish = "oom"; has_lg = false; break; }
+                            proto("ERR forward: %s", err.c_str());
+                            return 1;
+                        }
+                        E.update_slot_prefix_hash(0, &next, 1);
+                        if (!E.save_slot_xlast(0, 0, err)) { proto("ERR xlast: %s", err.c_str()); return 1; }
+                        fed = E.slot_pos(0);
+                        has_lg = true;
+                    } else {
+                        has_lg = false;
+                    }
+                    if (done_after) break;
+                }
+                const double decode_ms = (now_s() - t1) * 1000.0;
+                if (std::string(finish) == "nonfinite") {
+                    tok.clear();
+                    fed = 0;
+                    has_lg = false;
+                    E.reset_slot(0);
+                    if (spec) spec->reset();
+                }
+                proto("DONE 0 %d %.1f %s", made, decode_ms, finish);
+                continue;
+            }
+        }
+
         GenReq q;
         std::string perr;
         if (!parse_gen(line, q, perr)) {
             proto("ERR %s", perr.c_str());
             continue;
         }
+        has_lg = false;
         in.stop.store(false);
         // ---- pictures: one image=<path> key per <|image_pad|> placeholder (inside <|vision_start|> ... <|vision_end|>); the engine encodes them, expands the run, builds the M-RoPE table.  No prefix reuse, no MTP for such a request.
         const double t_pic0 = now_s();

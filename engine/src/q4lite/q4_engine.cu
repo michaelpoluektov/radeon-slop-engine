@@ -11,6 +11,7 @@
 #include "q4_spec.hpp"
 #include "q4_halo.hpp"
 #include "q4_sublayer_mega.cuh"
+#include "../harness/snapshot_io.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -190,9 +191,21 @@ struct Q4Engine::Impl {
     // PR 3.2 (STRATA_QSA_LSA_SCAN): 1.125 * 2^e active-block bucketed decode graphs (zero overhead when off)
     std::map<int64_t, std::vector<cudaGraphExec_t>> gexec_buckets;
     // --parallel: batch slots.  Slot 0's state lives in pos_ / ple_ctx / ple_hist; select_slot swaps the current slot's values into slots[cur] and loads the new one's.
-    struct SlotSt { int pos = 0; int32_t ctx[2] = {0, 0}; float* hist = nullptr; std::vector<cudaGraphExec_t> gexec; std::map<int64_t, std::vector<cudaGraphExec_t>> gexec_buckets; };
+    struct SlotSt {
+        int pos = 0;
+        int32_t ctx[2] = {0, 0};
+        float* hist = nullptr;
+        std::vector<cudaGraphExec_t> gexec;
+        std::map<int64_t, std::vector<cudaGraphExec_t>> gexec_buckets;
+        std::vector<float> xlast;
+        bool has_xlast = false;
+        uint64_t prefix_hash = kFnv1aOffsetBasis;
+        bool has_gdn_pos = false;
+        int gdn_pos = 0;
+    };
     int nslots = 1, cur = 0;
     std::vector<SlotSt> slots;
+    AlignedBuffer snap_buf;
     std::vector<cudaGraphExec_t>& gx() { return cur == 0 ? gexec : slots[cur].gexec; }
     std::vector<cudaGraphExec_t>& gx_bucket(int64_t b) { return cur == 0 ? gexec_buckets[b] : slots[cur].gexec_buckets[b]; }
     // forward_batch: one token per row, row r = slot bslot[r] at position bpos[r]
@@ -421,6 +434,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     I.nslots = std::max(1, I.mix->slots());
     I.cur = 0;
     I.slots.assign(I.nslots, {});
+    for (int k = 0; k < I.nslots; ++k) I.slots[k].xlast.assign(static_cast<size_t>(c.D), 0.0f);
     for (int k = 1; k < I.nslots; ++k)
         if (I.ple_hist && !dalloc(&I.slots[k].hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist (slot)", err)) return false;
     I.slots[0].hist = I.ple_hist;
@@ -481,6 +495,7 @@ void Q4Engine::destroy() {
         if (I.slots[k].hist && I.slots[k].hist != I.ple_hist) cudaFree(I.slots[k].hist);
     }
     I.slots.clear();
+    I.snap_buf.release();
     I.nslots = 1;
     I.cur = 0;
     for (int n = 0; n < 65; ++n) {
@@ -546,6 +561,12 @@ void Q4Engine::reset() {
     I.ple_ctx[0] = I.ple_ctx[1] = m_ ? m_->cfg.eos_id : 248044;
     I.pre_valid = false;
     I.hint.clear();
+    if (I.cur >= 0 && I.cur < static_cast<int>(I.slots.size())) {
+        I.slots[I.cur].has_xlast = false;
+        I.slots[I.cur].prefix_hash = kFnv1aOffsetBasis;
+        I.slots[I.cur].has_gdn_pos = false;
+        I.slots[I.cur].gdn_pos = 0;
+    }
     if (I.ple_hist) cudaMemsetAsync(I.ple_hist, 0, sizeof(float) * m_->cfg.hcD() * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram, I.s);
     if (I.mix) { if (I.nslots > 1) I.mix->reset_slot(I.cur); else I.mix->reset(); }   // with batch slots: the current slot only
     cudaStreamSynchronize(I.s);
@@ -1488,4 +1509,487 @@ int env_int(const char* name, int dflt) {
     const char* e = std::getenv(name);
     return e && e[0] ? std::atoi(e) : dflt;
 }
+
+namespace {
+
+uint64_t compute_geom_hash64(const Q4Cfg& c) {
+    uint64_t h = kFnv1aOffsetBasis;
+    const int vals[] = {
+        c.n_layers, c.D, c.V, c.n_head, c.n_kv, c.head_dim, c.rope_dim,
+        c.gdn_kheads, c.gdn_vheads, c.gdn_kdim, c.gdn_vdim, c.conv_k,
+        c.hc, c.hc_rank, c.ix_heads, c.ix_kv_heads, c.ix_dim, c.ix_budget, c.ix_group,
+        c.ngram, c.ngram_heads, c.ple_dim, c.ple_conv_k
+    };
+    h = fnv1a_64_update(h, vals, sizeof(vals));
+    if (!c.is_full.empty()) h = fnv1a_64_update(h, c.is_full.data(), c.is_full.size());
+    return h;
+}
+
+uint64_t compute_model_hash64(const GpuModel& m) {
+    uint64_t h = compute_geom_hash64(m.cfg);
+    h = fnv1a_64_update(h, &m.trunk_bytes, sizeof(m.trunk_bytes));
+    h = fnv1a_64_update(h, &m.expert_bytes, sizeof(m.expert_bytes));
+    h = fnv1a_64_update(h, &m.min_code, sizeof(m.min_code));
+    h = fnv1a_64_update(h, m.has_code, sizeof(m.has_code));
+    return h;
+}
+
+}  // namespace
+
+void Q4Engine::reset_slot(int slot) {
+    if (!p_ || !m_ || slot < 0 || slot >= p_->nslots) return;
+    Impl& I = *p_;
+    if (slot == I.cur) {
+        reset();
+        return;
+    }
+    Impl::SlotSt& st = I.slots[slot];
+    st.pos = 0;
+    st.ctx[0] = st.ctx[1] = m_->cfg.eos_id;
+    st.has_xlast = false;
+    st.prefix_hash = kFnv1aOffsetBasis;
+    st.has_gdn_pos = false;
+    st.gdn_pos = 0;
+    if (st.hist) {
+        cudaMemsetAsync(st.hist, 0, sizeof(float) * m_->cfg.hcD() * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram, I.s);
+    }
+    if (I.mix) I.mix->reset_slot(slot);
+    cudaStreamSynchronize(I.s);
+}
+
+bool Q4Engine::truncate_slot(int slot, int new_pos, uint32_t& freed_pages, std::string& err) {
+    freed_pages = 0;
+    if (!p_ || !m_ || !p_->mix) { err = "truncate_slot: engine not initialised"; return false; }
+    Impl& I = *p_;
+    if (slot < 0 || slot >= I.nslots) { err = "truncate_slot: invalid slot"; return false; }
+    if (new_pos < 0 || new_pos > opt.max_ctx) { err = "truncate_slot: new_pos out of range"; return false; }
+    if (I.spec_open) { err = "truncate_slot: speculative window open"; return false; }
+    if (!I.mix->truncate_slot(slot, new_pos, I.s, freed_pages, err)) return false;
+    if (slot == I.cur) pos_ = new_pos;
+    else I.slots[slot].pos = new_pos;
+    I.slots[slot].has_xlast = false;
+    I.slots[slot].has_gdn_pos = false;
+    I.slots[slot].gdn_pos = 0;
+    if (new_pos == 0) {
+        int32_t* cx = (slot == I.cur) ? I.ple_ctx : I.slots[slot].ctx;
+        cx[0] = cx[1] = m_->cfg.eos_id;
+        float* ph = (slot == I.cur) ? I.ple_hist : I.slots[slot].hist;
+        if (ph) cudaMemsetAsync(ph, 0, sizeof(float) * m_->cfg.hcD() * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram, I.s);
+        I.slots[slot].prefix_hash = kFnv1aOffsetBasis;
+    }
+    I.pre_valid = false;
+    I.hint.clear();
+    I.gdn_pos_dirty = true;
+    return cu_ok(cudaStreamSynchronize(I.s), "truncate_slot", err);
+}
+
+bool Q4Engine::fork_slot(int src_slot, int dst_slot, uint32_t& shared_pages, std::string& err) {
+    shared_pages = 0;
+    if (!p_ || !m_ || !p_->mix) { err = "fork_slot: engine not initialised"; return false; }
+    Impl& I = *p_;
+    if (src_slot < 0 || src_slot >= I.nslots || dst_slot < 0 || dst_slot >= I.nslots || src_slot == dst_slot) {
+        err = "fork_slot: invalid src/dst slot";
+        return false;
+    }
+    if (I.spec_open) { err = "fork_slot: speculative window open"; return false; }
+    const int src_pos = slot_pos(src_slot);
+    if (!I.mix->fork_slot(src_slot, dst_slot, src_pos, I.s, shared_pages, err)) return false;
+    const Q4Cfg& c = m_->cfg;
+    const float* sh = (src_slot == I.cur) ? I.ple_hist : I.slots[src_slot].hist;
+    float* dh = (dst_slot == I.cur) ? I.ple_hist : I.slots[dst_slot].hist;
+    if (sh && dh) {
+        const size_t ple_hb = sizeof(float) * static_cast<size_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram;
+        if (!cu_ok(cudaMemcpyAsync(dh, sh, ple_hb, cudaMemcpyDeviceToDevice, I.s), "fork ple_hist D2D", err)) return false;
+    }
+    const int32_t* scx = (src_slot == I.cur) ? I.ple_ctx : I.slots[src_slot].ctx;
+    int32_t* dcx = (dst_slot == I.cur) ? I.ple_ctx : I.slots[dst_slot].ctx;
+    dcx[0] = scx[0];
+    dcx[1] = scx[1];
+    if (dst_slot == I.cur) pos_ = src_pos;
+    else I.slots[dst_slot].pos = src_pos;
+    I.slots[dst_slot].xlast = I.slots[src_slot].xlast;
+    I.slots[dst_slot].has_xlast = I.slots[src_slot].has_xlast;
+    I.slots[dst_slot].prefix_hash = I.slots[src_slot].prefix_hash;
+    I.slots[dst_slot].has_gdn_pos = I.slots[src_slot].has_gdn_pos;
+    I.slots[dst_slot].gdn_pos = I.slots[src_slot].gdn_pos;
+    I.pre_valid = false;
+    I.hint.clear();
+    I.gdn_pos_dirty = true;
+    return cu_ok(cudaStreamSynchronize(I.s), "fork_slot", err);
+}
+
+bool Q4Engine::ensure_slot_kv(int slot, int pos0, int n, std::string& err) {
+    if (!p_ || !m_ || !p_->mix) { err = "ensure_slot_kv: engine not initialised"; return false; }
+    if (slot < 0 || slot >= p_->nslots) { err = "ensure_slot_kv: invalid slot"; return false; }
+    if (pos0 + n > opt.max_ctx) {
+        err = "OOM_KV_PAGES pos=" + std::to_string(pos0 + n) + " exceeds max_ctx=" + std::to_string(opt.max_ctx);
+        return false;
+    }
+    return p_->mix->ensure_slot_writable(slot, pos0, n, p_->s, err);
+}
+
+bool Q4Engine::save_slot_xlast(int slot, int row, std::string& err) {
+    if (!p_ || !m_) { err = "save_slot_xlast: engine not initialised"; return false; }
+    Impl& I = *p_;
+    if (slot < 0 || slot >= I.nslots) { err = "save_slot_xlast: invalid slot"; return false; }
+    if (row < 0 || row >= std::max(opt.logits_rows, 1)) { err = "save_slot_xlast: row out of range"; return false; }
+    const size_t D = static_cast<size_t>(m_->cfg.D);
+    if (I.slots[slot].xlast.size() != D) I.slots[slot].xlast.resize(D);
+    if (!cu_ok(cudaMemcpy(I.slots[slot].xlast.data(), I.xlast + static_cast<size_t>(row) * D,
+                          D * sizeof(float), cudaMemcpyDeviceToHost), "xlast D2H", err)) {
+        return false;
+    }
+    I.slots[slot].has_xlast = true;
+    return true;
+}
+
+bool Q4Engine::slot_has_xlast(int slot) const {
+    if (!p_ || slot < 0 || slot >= p_->nslots) return false;
+    return p_->slots[slot].has_xlast;
+}
+
+bool Q4Engine::eval_slot_head(int slot, std::vector<float>* logits, int* argmax_out, std::string& err) {
+    if (!p_ || !m_) { err = "eval_slot_head: engine not initialised"; return false; }
+    Impl& I = *p_;
+    if (slot < 0 || slot >= I.nslots) { err = "eval_slot_head: invalid slot"; return false; }
+    if (!I.slots[slot].has_xlast) { err = "eval_slot_head: slot has no saved hidden state"; return false; }
+    const Q4Cfg& c = m_->cfg;
+    const size_t D = static_cast<size_t>(c.D);
+    if (!cu_ok(cudaMemcpyAsync(I.xlast, I.slots[slot].xlast.data(), D * sizeof(float), cudaMemcpyHostToDevice, I.s), "xlast H2D", err)) {
+        return false;
+    }
+    gemv_dense(m_->head, I.xlast, 1, I.lg, c.V, I.s);
+    if (logits) {
+        logits->resize(static_cast<size_t>(c.V));
+        if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, static_cast<size_t>(c.V) * sizeof(float), cudaMemcpyDeviceToHost, I.s), "head logits D2H", err)) {
+            return false;
+        }
+    }
+    if (argmax_out) {
+        gpu::argmax_rows_q4(I.lg, 1, c.V, I.d_argmax, 0, I.s);
+        if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, sizeof(int), cudaMemcpyDeviceToHost, I.s), "head argmax D2H", err)) {
+            return false;
+        }
+    }
+    return cu_ok(cudaStreamSynchronize(I.s), "eval_slot_head", err);
+}
+
+void Q4Engine::update_slot_prefix_hash(int slot, const int* ids, int n) {
+    if (!p_ || slot < 0 || slot >= p_->nslots || !ids || n <= 0) return;
+    p_->slots[slot].prefix_hash = fnv1a_64_update(p_->slots[slot].prefix_hash, ids, static_cast<size_t>(n) * sizeof(int));
+    p_->slots[slot].has_gdn_pos = false;
+}
+
+uint64_t Q4Engine::slot_prefix_hash(int slot) const {
+    if (!p_ || slot < 0 || slot >= p_->nslots) return kFnv1aOffsetBasis;
+    return p_->slots[slot].prefix_hash;
+}
+
+bool Q4Engine::gdn_save(int slot, const std::string& path, uint64_t& bytes_out, double& ms_out, std::string& err) {
+    bytes_out = 0;
+    ms_out = 0.0;
+    if (!p_ || !m_ || !p_->mix) { err = "GDN_SAVE: engine not initialised"; return false; }
+    Impl& I = *p_;
+    if (slot < 0 || slot >= I.nslots) { err = "GDN_SAVE: invalid slot"; return false; }
+    const auto t0 = std::chrono::steady_clock::now();
+    const Q4Cfg& c = m_->cfg;
+    const Mixers::GdnSlotLayout lay = I.mix->gdn_slot_layout();
+    const float* ph = (slot == I.cur) ? I.ple_hist : I.slots[slot].hist;
+    const uint64_t ple_hb = (I.has_ple && ph) ? (sizeof(float) * static_cast<uint64_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram) : 0ull;
+    const uint64_t xlast_b = static_cast<uint64_t>(c.D) * sizeof(float);
+
+    GdnSnapshotHeader hdr{};
+    hdr.flags = I.slots[slot].has_xlast ? kGdnFlagHasXlast : 0u;
+    hdr.model_hash64 = compute_model_hash64(*m_);
+    hdr.geom_hash64 = compute_geom_hash64(c);
+    hdr.gdn_dtype = lay.gdn_dtype;
+    hdr.n_gdn_layers = lay.n_gdn_layers;
+    hdr.n_attn_layers = lay.n_attn_layers;
+    hdr.pos = slot_pos(slot);
+    const int32_t* cx = (slot == I.cur) ? I.ple_ctx : I.slots[slot].ctx;
+    hdr.ple_ctx[0] = cx[0];
+    hdr.ple_ctx[1] = cx[1];
+    hdr.gdn_state_bytes = lay.gdn_state_bytes;
+    hdr.gdn_hist_bytes = lay.gdn_hist_bytes;
+    hdr.ple_hist_bytes = ple_hb;
+    hdr.ix_tail_bytes = lay.ix_tail_bytes;
+    hdr.token_prefix_hash = I.slots[slot].prefix_hash;
+
+    const uint64_t gdn_total = static_cast<uint64_t>(lay.n_gdn_layers) * (lay.gdn_state_bytes + lay.gdn_hist_bytes);
+    const uint64_t ix_total = static_cast<uint64_t>(lay.n_attn_layers) * lay.ix_tail_bytes;
+    const uint64_t raw_payload = gdn_total + ple_hb + ix_total + ((hdr.flags & kGdnFlagHasXlast) ? xlast_b : 0ull);
+    const uint64_t payload_bytes = align_up_4k(raw_payload);
+    if (!I.snap_buf.reserve(static_cast<size_t>(payload_bytes), err)) return false;
+
+    uint8_t* base = I.snap_buf.bytes();
+    uint8_t* gdn_ptr = base;
+    uint8_t* ple_ptr = gdn_ptr + gdn_total;
+    uint8_t* ix_ptr = ple_ptr + ple_hb;
+    uint8_t* xl_ptr = ix_ptr + ix_total;
+    if (ple_hb > 0) {
+        if (!cu_ok(cudaMemcpyAsync(ple_ptr, ph, static_cast<size_t>(ple_hb), cudaMemcpyDeviceToHost, I.s), "GDN_SAVE ple_hist D2H", err)) {
+            return false;
+        }
+    }
+    if (!I.mix->export_gdn_slot(slot, gdn_ptr, ix_ptr, I.s, err)) return false;
+    if ((hdr.flags & kGdnFlagHasXlast) != 0) {
+        std::memcpy(xl_ptr, I.slots[slot].xlast.data(), static_cast<size_t>(xlast_b));
+    }
+    if (payload_bytes > raw_payload) {
+        std::memset(base + raw_payload, 0, static_cast<size_t>(payload_bytes - raw_payload));
+    }
+    if (!write_gdn_snapshot(path, hdr, I.snap_buf.data(), payload_bytes, snapshot_checksum_env(), kDefaultIoThreads, err)) {
+        return false;
+    }
+    bytes_out = sizeof(GdnSnapshotHeader) + payload_bytes;
+    ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+bool Q4Engine::gdn_load(int slot, const std::string& path, int& pos_out, uint64_t& bytes_out, double& ms_out, std::string& err) {
+    pos_out = 0;
+    bytes_out = 0;
+    ms_out = 0.0;
+    if (!p_ || !m_ || !p_->mix) { err = "GDN_LOAD: engine not initialised"; return false; }
+    Impl& I = *p_;
+    if (slot < 0 || slot >= I.nslots) { err = "GDN_LOAD: invalid slot"; return false; }
+    if (I.spec_open) { err = "GDN_LOAD: speculative window open"; return false; }
+    const auto t0 = std::chrono::steady_clock::now();
+    const Q4Cfg& c = m_->cfg;
+    const Mixers::GdnSlotLayout lay = I.mix->gdn_slot_layout();
+    float* ph = (slot == I.cur) ? I.ple_hist : I.slots[slot].hist;
+    const uint64_t ple_hb = (I.has_ple && ph) ? (sizeof(float) * static_cast<uint64_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram) : 0ull;
+    const uint64_t xlast_b = static_cast<uint64_t>(c.D) * sizeof(float);
+
+    GdnSnapshotExpect exp{};
+    exp.model_hash64 = compute_model_hash64(*m_);
+    exp.geom_hash64 = compute_geom_hash64(c);
+    exp.gdn_dtype = lay.gdn_dtype;
+    exp.n_gdn_layers = lay.n_gdn_layers;
+    exp.n_attn_layers = lay.n_attn_layers;
+    exp.gdn_state_bytes = lay.gdn_state_bytes;
+    exp.gdn_hist_bytes = lay.gdn_hist_bytes;
+    exp.ple_hist_bytes = ple_hb;
+    exp.ix_tail_bytes = lay.ix_tail_bytes;
+    exp.xlast_bytes = xlast_b;
+    exp.max_ctx = opt.max_ctx;
+
+    GdnSnapshotHeader hdr{};
+    if (!read_gdn_snapshot(path, exp, hdr, I.snap_buf, kDefaultIoThreads, err)) return false;
+
+    const uint64_t gdn_total = static_cast<uint64_t>(lay.n_gdn_layers) * (lay.gdn_state_bytes + lay.gdn_hist_bytes);
+    const uint64_t ix_total = static_cast<uint64_t>(lay.n_attn_layers) * lay.ix_tail_bytes;
+    const uint8_t* base = I.snap_buf.bytes();
+    const uint8_t* gdn_ptr = base;
+    const uint8_t* ple_ptr = gdn_ptr + gdn_total;
+    const uint8_t* ix_ptr = ple_ptr + ple_hb;
+    const uint8_t* xl_ptr = ix_ptr + ix_total;
+
+    if (ple_hb > 0) {
+        if (!cu_ok(cudaMemcpyAsync(ph, ple_ptr, static_cast<size_t>(ple_hb), cudaMemcpyHostToDevice, I.s), "GDN_LOAD ple_hist H2D", err)) {
+            return false;
+        }
+    }
+    if (!I.mix->import_gdn_slot(slot, gdn_ptr, ix_ptr, hdr.pos, I.s, err)) return false;
+    // Restore ix_pooled[pos / 4] = ix_dead so rewinding to an earlier GDN checkpoint over a superset KV file is exact.
+    if (!I.mix->refresh_ix_after_load(slot, hdr.pos, true, I.s, err)) return false;
+
+    int32_t* cx = (slot == I.cur) ? I.ple_ctx : I.slots[slot].ctx;
+    cx[0] = hdr.ple_ctx[0];
+    cx[1] = hdr.ple_ctx[1];
+    if (slot == I.cur) pos_ = hdr.pos;
+    else I.slots[slot].pos = hdr.pos;
+    I.slots[slot].prefix_hash = hdr.token_prefix_hash;
+    I.slots[slot].has_gdn_pos = true;
+    I.slots[slot].gdn_pos = hdr.pos;
+    if ((hdr.flags & kGdnFlagHasXlast) != 0) {
+        if (I.slots[slot].xlast.size() != static_cast<size_t>(c.D)) I.slots[slot].xlast.resize(static_cast<size_t>(c.D));
+        std::memcpy(I.slots[slot].xlast.data(), xl_ptr, static_cast<size_t>(xlast_b));
+        I.slots[slot].has_xlast = true;
+    } else {
+        I.slots[slot].has_xlast = false;
+    }
+    I.pre_valid = false;
+    I.hint.clear();
+    I.gdn_pos_dirty = true;
+
+    pos_out = hdr.pos;
+    bytes_out = sizeof(GdnSnapshotHeader) + hdr.payload_bytes;
+    ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+bool Q4Engine::kv_save(int slot, const std::string& path, int from_page, uint32_t& pages_written_out, uint32_t& total_pages_out,
+                       uint64_t& bytes_out, double& ms_out, std::string& err) {
+    pages_written_out = 0;
+    total_pages_out = 0;
+    bytes_out = 0;
+    ms_out = 0.0;
+    if (!p_ || !m_ || !p_->mix) { err = "KV_SAVE: engine not initialised"; return false; }
+    Impl& I = *p_;
+    if (slot < 0 || slot >= I.nslots) { err = "KV_SAVE: invalid slot"; return false; }
+    if (from_page < 0) { err = "KV_SAVE: negative from_page"; return false; }
+    const auto t0 = std::chrono::steady_clock::now();
+    const Mixers::KvSlotLayout lay = I.mix->kv_slot_layout();
+    const int cur_pos = slot_pos(slot);
+    const uint32_t need_pages = static_cast<uint32_t>((std::max(cur_pos, 0) + static_cast<int>(lay.page_tokens) - 1) / static_cast<int>(lay.page_tokens));
+    const uint32_t cur_pages = std::min<uint32_t>(I.mix->slot_kv_pages(slot), need_pages);
+
+    KvSnapshotHeader hdr{};
+    hdr.model_hash64 = compute_model_hash64(*m_);
+    hdr.geom_hash64 = compute_geom_hash64(m_->cfg);
+    hdr.kv_fmt = static_cast<uint32_t>(lay.kv_fmt);
+    hdr.n_attn_layers = lay.n_attn_layers;
+    hdr.page_tokens = lay.page_tokens;
+    hdr.pos = cur_pos;
+    hdr.n_pages = cur_pages;
+    hdr.kv_page_bytes = lay.kv_page_bytes;
+    hdr.ix_page_bytes = lay.ix_page_bytes;
+    hdr.record_stride = lay.record_stride;
+    hdr.token_prefix_hash = I.slots[slot].prefix_hash;
+
+    constexpr uint32_t kKvBatchPages = 64;
+    if (!write_kv_snapshot(
+            path, hdr, static_cast<uint32_t>(from_page), kKvBatchPages, I.snap_buf,
+            [&](uint32_t p0, uint32_t cnt, void* dst, std::string& e) {
+                return I.mix->export_kv_pages(slot, p0, cnt, dst, lay.record_stride, I.s, e);
+            },
+            snapshot_checksum_env(), kDefaultIoThreads, pages_written_out, bytes_out, err)) {
+        return false;
+    }
+    total_pages_out = cur_pages;
+    ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+bool Q4Engine::kv_load(int slot, const std::string& path, int req_pages, uint32_t& pages_loaded_out, int& pos_out,
+                       uint64_t& bytes_out, double& ms_out, std::string& err) {
+    pages_loaded_out = 0;
+    pos_out = 0;
+    bytes_out = 0;
+    ms_out = 0.0;
+    if (!p_ || !m_ || !p_->mix) { err = "KV_LOAD: engine not initialised"; return false; }
+    Impl& I = *p_;
+    if (slot < 0 || slot >= I.nslots) { err = "KV_LOAD: invalid slot"; return false; }
+    if (I.spec_open) { err = "KV_LOAD: speculative window open"; return false; }
+    const auto t0 = std::chrono::steady_clock::now();
+    const Mixers::KvSlotLayout lay = I.mix->kv_slot_layout();
+
+    KvSnapshotExpect exp{};
+    exp.model_hash64 = compute_model_hash64(*m_);
+    exp.geom_hash64 = compute_geom_hash64(m_->cfg);
+    exp.kv_fmt = static_cast<uint32_t>(lay.kv_fmt);
+    exp.n_attn_layers = lay.n_attn_layers;
+    exp.page_tokens = lay.page_tokens;
+    exp.kv_page_bytes = lay.kv_page_bytes;
+    exp.ix_page_bytes = lay.ix_page_bytes;
+    exp.record_stride = lay.record_stride;
+    exp.max_ctx = opt.max_ctx;
+
+    constexpr uint32_t kKvBatchPages = 64;
+    KvSnapshotHeader hdr{};
+    bool allocated = false;
+    const bool ok = read_kv_snapshot(
+        path, exp, req_pages, kKvBatchPages, I.snap_buf,
+        [&](uint32_t n_pages, const KvSnapshotHeader&, std::string& e) {
+            if (!I.mix->alloc_kv_slot_pages(slot, n_pages, I.s, e)) return false;
+            allocated = true;
+            return true;
+        },
+        [&](uint32_t p0, uint32_t cnt, const void* src, std::string& e) {
+            return I.mix->import_kv_pages(slot, p0, cnt, src, lay.record_stride, I.s, e);
+        },
+        kDefaultIoThreads, hdr, pages_loaded_out, bytes_out, err);
+    if (!ok) {
+        if (allocated) {
+            uint32_t dummy_freed = 0;
+            std::string dummy_err;
+            I.mix->truncate_slot(slot, 0, I.s, dummy_freed, dummy_err);
+        }
+        return false;
+    }
+
+    const int max_kv_pos = static_cast<int>(pages_loaded_out * lay.page_tokens);
+    int final_pos = std::min(hdr.pos, max_kv_pos);
+    bool restore_dead = false;
+    if (I.slots[slot].has_gdn_pos && I.slots[slot].gdn_pos <= max_kv_pos) {
+        // GDN_LOAD ran before KV_LOAD: keep GDN's exact position and restore ix_pooled[pos / 4] = ix_dead.
+        final_pos = I.slots[slot].gdn_pos;
+        restore_dead = true;
+    } else {
+        I.slots[slot].prefix_hash = hdr.token_prefix_hash;
+    }
+    if (slot == I.cur) pos_ = final_pos;
+    else I.slots[slot].pos = final_pos;
+    I.mix->set_slot_pos(slot, final_pos);
+    if (restore_dead && !I.mix->refresh_ix_after_load(slot, final_pos, true, I.s, err)) return false;
+    I.pre_valid = false;
+    I.hint.clear();
+    I.gdn_pos_dirty = true;
+
+    pos_out = final_pos;
+    ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+Q4Engine::KvStats Q4Engine::kv_stats() const {
+    KvStats out;
+    if (!p_ || !p_->mix) return out;
+    const Mixers::KvArenaStats ks = p_->mix->kv_arena_stats();
+    out.paged = ks.paged;
+    out.kv_fmt = ks.kv_fmt;
+    out.used_pages = ks.used_pages;
+    out.free_pages = ks.free_pages;
+    out.max_pages = ks.max_pages;
+    out.kv_pool_bytes = ks.kv_pool_bytes;
+    out.gdn_state_bytes = ks.gdn_state_bytes;
+    out.scratch_bytes = ks.scratch_bytes;
+    return out;
+}
+
+std::string Q4Engine::format_mem_stats(uint64_t vision_bytes) const {
+    const KvStats ks = kv_stats();
+    uint64_t weights_b = 0;
+    if (m_) {
+        weights_b = m_->trunk_bytes + m_->expert_vram_bytes + m_->expert_host_bytes + m_->packed_bytes;
+    }
+    uint64_t ple_hist_b = 0;
+    if (p_ && m_ && p_->has_ple && p_->ple_hist) {
+        ple_hist_b = static_cast<uint64_t>(p_->nslots) * sizeof(float) * static_cast<uint64_t>(m_->cfg.hcD()) *
+                     (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram;
+    }
+    const uint64_t gdn_b = ks.gdn_state_bytes + ple_hist_b;
+    const uint64_t scratch_b = ks.scratch_bytes;
+    const uint64_t used_b = weights_b + ks.kv_pool_bytes + gdn_b + scratch_b + vision_bytes;
+    size_t fr = 0, tot = 0;
+    uint64_t total_b = used_b;
+    if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
+        total_b = std::max<uint64_t>(total_b, static_cast<uint64_t>(tot));
+    } else {
+        (void) cudaGetLastError();
+    }
+#ifdef __linux__
+    if (FILE* f = std::fopen("/sys/class/drm/card1/device/mem_info_gtt_total", "r")) {
+        unsigned long long gtt = 0;
+        if (std::fscanf(f, "%llu", &gtt) == 1 && gtt > 0) {
+            total_b = std::max<uint64_t>(total_b, static_cast<uint64_t>(gtt));
+        }
+        std::fclose(f);
+    }
+#endif
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+                  "MEM total_mib=%llu used_mib=%llu weights_mib=%llu kv_used_pages=%u kv_free_pages=%u "
+                  "gdn_mib=%llu scratch_mib=%llu vision_mib=%llu untracked_allocs=0",
+                  static_cast<unsigned long long>(total_b >> 20),
+                  static_cast<unsigned long long>(used_b >> 20),
+                  static_cast<unsigned long long>(weights_b >> 20),
+                  ks.used_pages,
+                  ks.free_pages,
+                  static_cast<unsigned long long>(gdn_b >> 20),
+                  static_cast<unsigned long long>(scratch_b >> 20),
+                  static_cast<unsigned long long>(vision_bytes >> 20));
+    return std::string(buf);
+}
+
 }  // namespace strata::q4lite

@@ -37,6 +37,8 @@ struct EngineOptions {
     int moe_tc = -1;             // routed experts of prefill batches on the tensor-core grouped kernels (0 = scalar grouped kernels; -1 = STRATA_Q4_MOE_TC, else the default)
     int moe_tc_min_tokens = -1;  // ... from this many tokens per batch (-1 = STRATA_Q4_MOE_TC_MIN_N, else 64)
     int moe_tc_mode = -1;        // activation split of the expert tensor-core kernels: 0 = hi + lo fp16 (22 bits), 1 = three terms, 4 = fp16 activations (-1 = STRATA_Q4_MOE_TC_MODE, else 0)
+    bool use_paged_kv = true;    // bounded 64-token paged KV arena (StrixRadixPagedArena) on gfx1103+
+    uint64_t kv_budget_bytes = 0; // optional hard cap on paged KV pool bytes (0 = derived from slots * max_ctx and free memory)
 };
 
 class Mixers;   // q4_mixers.hpp
@@ -119,6 +121,35 @@ public:
     int halo_mode() const;
     // STRATA_HALO_Q4 only: after a forward() that returned argmax_out, false when a logits row had a non-finite value at the indices the serve loop samples (every 97th, finite_row)
     bool last_argmax_finite() const;
+
+    // ---- Track 3: Harness slot lifecycle, CoW fork/truncate, xlast head replay, and GDN/KV disk snapshots
+    struct KvStats {
+        bool paged = false;
+        int kv_fmt = 0;
+        uint32_t used_pages = 0;
+        uint32_t free_pages = 0;
+        uint32_t max_pages = 0;
+        uint64_t kv_pool_bytes = 0;
+        uint64_t gdn_state_bytes = 0;
+        uint64_t scratch_bytes = 0;
+    };
+    void reset_slot(int slot);
+    bool truncate_slot(int slot, int new_pos, uint32_t& freed_pages, std::string& err);
+    bool fork_slot(int src_slot, int dst_slot, uint32_t& shared_pages, std::string& err);
+    bool ensure_slot_kv(int slot, int pos0, int n, std::string& err);
+    bool save_slot_xlast(int slot, int row, std::string& err);
+    bool slot_has_xlast(int slot) const;
+    bool eval_slot_head(int slot, std::vector<float>* logits, int* argmax_out, std::string& err);
+    void update_slot_prefix_hash(int slot, const int* ids, int n);
+    uint64_t slot_prefix_hash(int slot) const;
+    bool gdn_save(int slot, const std::string& path, uint64_t& bytes_out, double& ms_out, std::string& err);
+    bool gdn_load(int slot, const std::string& path, int& pos_out, uint64_t& bytes_out, double& ms_out, std::string& err);
+    bool kv_save(int slot, const std::string& path, int from_page, uint32_t& pages_written_out, uint32_t& total_pages_out,
+                 uint64_t& bytes_out, double& ms_out, std::string& err);
+    bool kv_load(int slot, const std::string& path, int req_pages, uint32_t& pages_loaded_out, int& pos_out,
+                 uint64_t& bytes_out, double& ms_out, std::string& err);
+    KvStats kv_stats() const;
+    std::string format_mem_stats(uint64_t vision_bytes = 0) const;
 
     // test hook: named intermediates "L<il>.<tag>" of the last forward() when opt.capture: [N][width] floats
     const std::map<std::string, std::vector<float>>& captures() const { return cap_; }

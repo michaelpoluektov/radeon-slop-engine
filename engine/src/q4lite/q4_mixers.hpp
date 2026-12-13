@@ -96,6 +96,76 @@ public:
     virtual bool gdn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)y; (void)s; err = "gdn_batch_dev: not supported"; return false; }
     virtual bool attn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)y; (void)s; err = "attn_batch_dev: not supported"; return false; }
     virtual void batch_committed(const int* slots, const int* pos, int B) { (void)slots; (void)pos; (void)B; }
+
+    // ---- Track 3: Bounded paged KV arena telemetry, CoW fork/truncate, and GDN/KV snapshot state access
+    struct KvArenaStats {
+        bool paged = false;
+        int kv_fmt = 0;
+        uint32_t used_pages = 0;
+        uint32_t free_pages = 0;
+        uint32_t max_pages = 0;
+        uint64_t kv_pool_bytes = 0;
+        uint64_t gdn_state_bytes = 0;
+        uint64_t scratch_bytes = 0;
+    };
+    struct GdnSlotLayout {
+        uint32_t gdn_dtype = 0;        // 0 = fp32, 1 = bf16
+        uint32_t n_gdn_layers = 0;
+        uint32_t n_attn_layers = 0;
+        uint64_t gdn_state_bytes = 0;  // per GDN layer
+        uint64_t gdn_hist_bytes = 0;   // per GDN layer
+        uint64_t ix_tail_bytes = 0;    // per Attn layer (ix_tail + ix_dead + ix_block_pos padded to 16)
+        int ixd = 0;
+    };
+    struct KvSlotLayout {
+        int kv_fmt = 0;
+        uint32_t n_attn_layers = 0;
+        uint32_t page_tokens = 64;
+        uint32_t n_pools_per_layer = 0;
+        uint64_t pool_macro_bytes[4] = {};
+        uint32_t kv_page_bytes = 0;
+        uint32_t ix_page_bytes = 0;
+        uint32_t record_stride = 0;
+        int ixd = 0;
+        bool paged = false;
+    };
+
+    virtual KvArenaStats kv_arena_stats() const { return {}; }
+    virtual uint32_t slot_kv_pages(int k) const { (void)k; return 0; }
+    virtual bool ensure_slot_writable(int k, int pos0, int n, cudaStream_t s, std::string& err) {
+        (void)k; (void)pos0; (void)n; (void)s; (void)err; return true;
+    }
+    virtual bool truncate_slot(int k, int new_pos, cudaStream_t s, uint32_t& freed_pages, std::string& err) {
+        (void)k; (void)new_pos; (void)s; freed_pages = 0; err = "truncate_slot: not supported"; return false;
+    }
+    virtual bool fork_slot(int src, int dst, int src_pos, cudaStream_t s, uint32_t& shared_pages, std::string& err) {
+        (void)src; (void)dst; (void)src_pos; (void)s; shared_pages = 0; err = "fork_slot: not supported"; return false;
+    }
+    virtual void set_slot_pos(int k, int pos) { (void)k; (void)pos; }
+    virtual GdnSlotLayout gdn_slot_layout() const { return {}; }
+    virtual bool export_gdn_slot(int k, void* gdn_dst, void* ix_dst, cudaStream_t s, std::string& err) const {
+        (void)k; (void)gdn_dst; (void)ix_dst; (void)s; err = "export_gdn_slot: not supported"; return false;
+    }
+    virtual bool import_gdn_slot(int k, const void* gdn_src, const void* ix_src, int pos, cudaStream_t s, std::string& err) {
+        (void)k; (void)gdn_src; (void)ix_src; (void)pos; (void)s; err = "import_gdn_slot: not supported"; return false;
+    }
+    virtual KvSlotLayout kv_slot_layout() const { return {}; }
+    virtual bool export_kv_pages(int k, uint32_t from_page, uint32_t n_pages, void* host_records, uint32_t record_stride,
+                                 cudaStream_t s, std::string& err) const {
+        (void)k; (void)from_page; (void)n_pages; (void)host_records; (void)record_stride; (void)s;
+        err = "export_kv_pages: not supported"; return false;
+    }
+    virtual bool alloc_kv_slot_pages(int k, uint32_t n_pages, cudaStream_t s, std::string& err) {
+        (void)k; (void)n_pages; (void)s; err = "alloc_kv_slot_pages: not supported"; return false;
+    }
+    virtual bool import_kv_pages(int k, uint32_t from_page, uint32_t n_pages, const void* host_records, uint32_t record_stride,
+                                 cudaStream_t s, std::string& err) {
+        (void)k; (void)from_page; (void)n_pages; (void)host_records; (void)record_stride; (void)s;
+        err = "import_kv_pages: not supported"; return false;
+    }
+    virtual bool refresh_ix_after_load(int k, int pos, bool restore_dead_slot, cudaStream_t s, std::string& err) {
+        (void)k; (void)pos; (void)restore_dead_slot; (void)s; (void)err; return true;
+    }
 };
 
 // Defined by the implementation (q4_mixers_fn.cu): a new instance of the production mixers
