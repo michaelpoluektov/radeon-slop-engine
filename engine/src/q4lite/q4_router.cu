@@ -116,6 +116,120 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
     }
 }
 
+// dot of an fp32 row (D % 128 == 0) with up to NT token rows of x: reads each weight float4 ONCE across NT tokens
+template <int NT>
+__device__ __forceinline__ void row_dot_f32_nt(const float* __restrict__ w, const float* __restrict__ x, int D, int nv, int lane, bool fast, float (&acc)[NT]) {
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    if constexpr (NT == 1) {
+        acc[0] = row_dot_f32(w, x, D, lane, fast);
+        return;
+    }
+    const int n4 = D >> 2;
+    for (int i = lane; i < n4; i += 32) {
+        const float4 a = reinterpret_cast<const float4*>(w)[i];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t < nv) {
+                const float4 b = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * D)[i];
+                acc[t] += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+        if (t < nv) acc[t] = warp_sum(acc[t]);
+}
+
+// Multi-token FP32 router: tiles up to NT (1..4) tokens per blockIdx.y so gate [E, D] FP32 is read once per tile (2x less BW at B=2!).
+template <int NT>
+__global__ void __launch_bounds__(256) k_router_nt(const float* __restrict__ gate, const float* __restrict__ x, const float* __restrict__ sgw, int E, int D, int top_k, int norm_topk, int N,
+                                                   float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr, bool fast) {
+    __shared__ int is_last;
+    const int tok0 = blockIdx.y * NT;
+    const int nv = min(NT, N - tok0);
+    if (nv <= 0) return;
+    x += static_cast<size_t>(tok0) * D;
+    logits += static_cast<size_t>(tok0) * E;
+    sg += tok0;
+    out_idx += tok0 * top_k;
+    out_w += tok0 * top_k;
+    ctr += blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (blockIdx.x < E / 8) {
+        const int row = blockIdx.x * 8 + warp;
+        float v[NT];
+        row_dot_f32_nt<NT>(gate + static_cast<size_t>(row) * D, x, D, nv, lane, fast, v);
+        if (lane == 0) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) if (t < nv) logits[static_cast<size_t>(t) * E + row] = v[t];
+        }
+    } else if (warp < nv) {
+        const float v = row_dot_f32(sgw, x + static_cast<size_t>(warp) * D, D, lane, fast);
+        if (lane == 0) sg[warp] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        is_last = (atomicAdd(ctr, 1u) == gridDim.x - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!is_last) return;
+    __threadfence();
+    if (warp < nv) {
+        const float* lg_t = logits + static_cast<size_t>(warp) * E;
+        int* idx_t = out_idx + warp * top_k;
+        float* w_t = out_w + warp * top_k;
+        float p[8];
+        float m = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            p[i] = (i * 32 + lane < E) ? __ldcg(lg_t + i * 32 + lane) : -INFINITY;
+            m = fmaxf(m, p[i]);
+        }
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
+        float ssum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { p[i] = (i * 32 + lane < E) ? expf(p[i] - m) : 0.0f; ssum += p[i]; }
+        ssum = warp_sum(ssum);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) p[i] = p[i] / ssum;
+        float chosen[16];
+        int cidx[16];
+        float csum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            float bv = -1.0f;
+            int bi = 0x7fffffff;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int e = i * 32 + lane;
+                if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
+            }
+            float mv = bv;
+            int mi = bi;
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
+                const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
+                if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+            }
+            chosen[k] = mv;
+            cidx[k] = mi;
+            csum += mv;
+            if ((mi & 31) == lane) p[mi >> 5] = -1.0f;
+        }
+        if (lane == 0) {
+            for (int k = 0; k < top_k; ++k) {
+                idx_t[k] = cidx[k];
+                w_t[k] = norm_topk ? chosen[k] / csum : chosen[k];
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) *ctr = 0;
+}
+
 // rows_each rows of A then rows_each rows of B (both [rows_each, D] fp32) against the same x; out_a / out_b [rows_each].  grid (2 * rows_each + 7) / 8, 256 threads.
 __global__ void __launch_bounds__(256) k_gemv_pair(const float* __restrict__ A, const float* __restrict__ B, int rows_each, int D, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b, bool fast) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -309,7 +423,10 @@ bool router_fused_ok_halo(int E, int D, int top_k, int N) { return E % 8 == 0 &&
 
 void router_fused(const float* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
     static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
-    k_router<<<dim3(E / 8 + 1, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, logits, sg, idx, w, ctr, fast);
+    if (N == 1) k_router<<<dim3(E / 8 + 1, 1), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, logits, sg, idx, w, ctr, fast);
+    else if (N == 2) k_router_nt<2><<<dim3(E / 8 + 1, 1), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
+    else if (N == 3) k_router_nt<3><<<dim3(E / 8 + 1, 1), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
+    else k_router_nt<4><<<dim3(E / 8 + 1, (N + 3) / 4), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
 }
 
 void router_fused_bf16(const uint16_t* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {

@@ -154,19 +154,19 @@ __global__ void __launch_bounds__(kS * kRG) k_halo_gdn_step_norm_batch(BatchPtrs
     const size_t row_stride = static_cast<size_t>(h_v) * kS;
     const size_t off0 = (static_cast<size_t>(rg * kRPG) * h_v + head) * kS + col;
     if constexpr (BF16) {
-        uint16_t* base = static_cast<uint16_t*>(ptrs.state[row]) + off0;
-#pragma unroll
-        for (int r = 0; r < kRPG; ++r) s[r] = bf16_to_f32_fast(base[r * row_stride]);
+        uint16_t* p = static_cast<uint16_t*>(ptrs.state[row]) + off0;
+#pragma unroll 4
+        for (int r = 0; r < kRPG; ++r, p += row_stride) s[r] = bf16_to_f32_fast(*p);
     } else {
-        float* base = static_cast<float*>(ptrs.state[row]) + off0;
-#pragma unroll
-        for (int r = 0; r < kRPG; ++r) s[r] = base[r * row_stride];
+        float* p = static_cast<float*>(ptrs.state[row]) + off0;
+#pragma unroll 4
+        for (int r = 0; r < kRPG; ++r, p += row_stride) s[r] = *p;
     }
     __syncthreads();
 
     const float g = __expf(gate[static_cast<size_t>(row) * h_v + head]);
     float kv = 0.0f;
-#pragma unroll
+#pragma unroll 4
     for (int r = 0; r < kRPG; ++r) kv = fmaf(s[r], sk[rg * kRPG + r], kv);
     red_kv[rg][col] = kv;
     __syncthreads();
@@ -175,20 +175,20 @@ __global__ void __launch_bounds__(kS * kRG) k_halo_gdn_step_norm_batch(BatchPtrs
     const float delta = (v[head * kS + col] - g * kv_col) * beta[static_cast<size_t>(row) * h_v + head];
     float o = 0.0f;
     if constexpr (BF16) {
-        uint16_t* base = static_cast<uint16_t*>(ptrs.state[row]) + off0;
-#pragma unroll
-        for (int r = 0; r < kRPG; ++r) {
+        uint16_t* p = static_cast<uint16_t*>(ptrs.state[row]) + off0;
+#pragma unroll 4
+        for (int r = 0; r < kRPG; ++r, p += row_stride) {
             s[r] = fmaf(g, s[r], sk[rg * kRPG + r] * delta);
             o = fmaf(s[r], sq[rg * kRPG + r], o);
-            base[r * row_stride] = f32_to_bf16_rn(s[r]);
+            *p = f32_to_bf16_rn(s[r]);
         }
     } else {
-        float* base = static_cast<float*>(ptrs.state[row]) + off0;
-#pragma unroll
-        for (int r = 0; r < kRPG; ++r) {
+        float* p = static_cast<float*>(ptrs.state[row]) + off0;
+#pragma unroll 4
+        for (int r = 0; r < kRPG; ++r, p += row_stride) {
             s[r] = fmaf(g, s[r], sk[rg * kRPG + r] * delta);
             o = fmaf(s[r], sq[rg * kRPG + r], o);
-            base[r * row_stride] = s[r];
+            *p = s[r];
         }
     }
     red_o[rg][col] = o;
@@ -208,6 +208,111 @@ __global__ void __launch_bounds__(kS * kRG) k_halo_gdn_step_norm_batch(BatchPtrs
         const float scale = rsqrtf(ss / static_cast<float>(kS) + eps);
         const float zz = z[head * kS + col];
         y[head * kS + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+    }
+}
+
+// Vectorized 256-thread BF16x2 GDN step+norm (dim3(hv, B), dim3(64, 4)): 32-bit coalesced BF16x2 loads/stores,
+// 32 VGPRs for 64 state elements, 2x smaller block for higher occupancy on 6-WGP gfx1103!
+__global__ void __launch_bounds__((kS / 2) * kRG) k_halo_gdn_step_norm_bf16x2(BatchPtrs ptrs,
+                                                                              const float* __restrict__ h_in,
+                                                                              const float* __restrict__ gate,
+                                                                              const float* __restrict__ beta,
+                                                                              const float* __restrict__ z_in,
+                                                                              const float* __restrict__ gamma,
+                                                                              float eps,
+                                                                              float* __restrict__ y_out,
+                                                                              int C, int h_k, int h_v) {
+    __shared__ float sk[kS], sq[kS];
+    __shared__ float red_kv[kRG][kS];
+    __shared__ float red_o[kRG][kS];
+    __shared__ float wsum[8];
+
+    const int head = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const int col2 = threadIdx.x;   // 0..63 (handles columns 2*col2, 2*col2+1)
+    const int rg = threadIdx.y;     // 0..3
+    const int tid = rg * 64 + col2;
+    const int qh = head / (h_v / h_k);
+
+    const float* hrow = h_in + static_cast<size_t>(row) * C;
+    const float* q = hrow;
+    const float* k = hrow + static_cast<size_t>(h_k) * kS;
+    const float* v = hrow + static_cast<size_t>(2 * h_k) * kS;
+    const float* z = z_in + static_cast<size_t>(row) * (static_cast<size_t>(h_v) * kS);
+    float* y = y_out + static_cast<size_t>(row) * (static_cast<size_t>(h_v) * kS);
+
+    if (tid < kS) {
+        sk[tid] = k[qh * kS + tid];
+        sq[tid] = q[qh * kS + tid];
+    }
+
+    uint32_t sb[kRPG];
+    const size_t row_stride2 = static_cast<size_t>(h_v) * (kS / 2);
+    uint32_t* base2 = reinterpret_cast<uint32_t*>(
+        static_cast<uint16_t*>(ptrs.state[row]) + (static_cast<size_t>(rg * kRPG) * h_v + head) * kS) + col2;
+    {
+        uint32_t* p = base2;
+#pragma unroll 4
+        for (int r = 0; r < kRPG; ++r, p += row_stride2) sb[r] = *p;
+    }
+    __syncthreads();
+
+    const float g = __expf(gate[static_cast<size_t>(row) * h_v + head]);
+    float kv0 = 0.0f, kv1 = 0.0f;
+#pragma unroll 4
+    for (int r = 0; r < kRPG; ++r) {
+        const float kr = sk[rg * kRPG + r];
+        kv0 = fmaf(__uint_as_float((sb[r] & 0xFFFFu) << 16), kr, kv0);
+        kv1 = fmaf(__uint_as_float(sb[r] & 0xFFFF0000u), kr, kv1);
+    }
+    red_kv[rg][2 * col2] = kv0;
+    red_kv[rg][2 * col2 + 1] = kv1;
+    __syncthreads();
+
+    const float kv_c0 = red_kv[0][2 * col2] + red_kv[1][2 * col2] + red_kv[2][2 * col2] + red_kv[3][2 * col2];
+    const float kv_c1 = red_kv[0][2 * col2 + 1] + red_kv[1][2 * col2 + 1] + red_kv[2][2 * col2 + 1] + red_kv[3][2 * col2 + 1];
+    const float2 vv = reinterpret_cast<const float2*>(v + head * kS)[col2];
+    const float bt = beta[static_cast<size_t>(row) * h_v + head];
+    const float d0 = (vv.x - g * kv_c0) * bt;
+    const float d1 = (vv.y - g * kv_c1) * bt;
+
+    float o0 = 0.0f, o1 = 0.0f;
+    {
+        uint32_t* p = base2;
+#pragma unroll 4
+        for (int r = 0; r < kRPG; ++r, p += row_stride2) {
+            const float kr = sk[rg * kRPG + r];
+            const float qr = sq[rg * kRPG + r];
+            const float s0 = fmaf(g, __uint_as_float((sb[r] & 0xFFFFu) << 16), kr * d0);
+            const float s1 = fmaf(g, __uint_as_float(sb[r] & 0xFFFF0000u), kr * d1);
+            o0 = fmaf(s0, qr, o0);
+            o1 = fmaf(s1, qr, o1);
+            *p = static_cast<uint32_t>(f32_to_bf16_rn(s0)) | (static_cast<uint32_t>(f32_to_bf16_rn(s1)) << 16);
+        }
+    }
+    red_o[rg][2 * col2] = o0;
+    red_o[rg][2 * col2 + 1] = o1;
+    __syncthreads();
+
+    float oc0 = 0.0f, oc1 = 0.0f, sq_part = 0.0f;
+    if (rg == 0) {
+        const float inv_rt = rsqrtf(static_cast<float>(kS));
+        oc0 = (red_o[0][2 * col2] + red_o[1][2 * col2] + red_o[2][2 * col2] + red_o[3][2 * col2]) * inv_rt;
+        oc1 = (red_o[0][2 * col2 + 1] + red_o[1][2 * col2 + 1] + red_o[2][2 * col2 + 1] + red_o[3][2 * col2 + 1]) * inv_rt;
+        sq_part = oc0 * oc0 + oc1 * oc1;
+    }
+#pragma unroll
+    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+    if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
+    __syncthreads();
+    if (rg == 0) {
+        const float ss = wsum[0] + wsum[1];
+        const float scale = rsqrtf(ss / static_cast<float>(kS) + eps);
+        const float2 zz = reinterpret_cast<const float2*>(z + head * kS)[col2];
+        const float2 gm = reinterpret_cast<const float2*>(gamma)[col2];
+        reinterpret_cast<float2*>(y + head * kS)[col2] = make_float2(
+            oc0 * scale * gm.x * (1.0f / (1.0f + __expf(-zz.x))),
+            oc1 * scale * gm.y * (1.0f / (1.0f + __expf(-zz.y))));
     }
 }
 

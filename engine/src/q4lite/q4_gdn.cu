@@ -621,7 +621,7 @@ bool gdn_run_batch(const GdnShape& s, const GdnWeights& w, const GdnState* const
         halo_gdn::k_halo_gdn_gates_conv_batch<<<dim3(static_cast<unsigned>(C / S), static_cast<unsigned>(nb)), S, 0, stream>>>(
             ptrs, qkv_p, w.conv, a_p, b_p, w.dt_bias, w.ssm_a, h_p, g_p, bt_p, C, qk_heads, s.hv, kEps);
         if (bf16) {
-            halo_gdn::k_halo_gdn_step_norm_batch<true><<<dim3(static_cast<unsigned>(s.hv), static_cast<unsigned>(nb)), dim3(S, halo_gdn::kRG), 0, stream>>>(
+            halo_gdn::k_halo_gdn_step_norm_bf16x2<<<dim3(static_cast<unsigned>(s.hv), static_cast<unsigned>(nb)), dim3(S / 2, halo_gdn::kRG), 0, stream>>>(
                 ptrs, h_p, g_p, bt_p, z_p, w.norm, kEps, y_p, C, s.hk, s.hv);
         } else {
             halo_gdn::k_halo_gdn_step_norm_batch<false><<<dim3(static_cast<unsigned>(s.hv), static_cast<unsigned>(nb)), dim3(S, halo_gdn::kRG), 0, stream>>>(
@@ -635,7 +635,7 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
              int N, float* y, cudaStream_t stream, std::string& err) {
     if (!shape_ok(s, err)) return false;
     if (N < 1 || N > sc.max_n) return fail(err, "gdn_run: N out of range of the scratch");
-    if (st.S_bf16 && N == 1) {
+    if (N == 1 && (st.S_bf16 || halo_q4_on())) {
         const GdnState* stp = &st;
         return gdn_run_batch(s, w, &stp, 1, sc, qkv, z, a, b, y, stream, err);
     }
