@@ -2,6 +2,7 @@
 // GELU, the position-grid interpolation.  Written for this encoder from the model's definition (nothing taken from other engines).
 #include "ling32_vision_gpu.hpp"
 
+#include "q4/mem_pool.hpp"
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/ling32/ling32_json.hpp"
 
@@ -220,6 +221,7 @@ __global__ void __launch_bounds__(256) attention_kernel(const float* __restrict_
 // ---------------------------------------------------------------------------------------------------------------- the encoder object
 struct VisionGpu::Dev {
     uint8_t* arena = nullptr;
+    bool arena_from_pool = false;
     uint64_t bytes = 0;
     uint16_t *patch_w = nullptr, *pos = nullptr, *lp0_w = nullptr, *lp2_w = nullptr;
     float *patch_b = nullptr, *merger_w = nullptr, *merger_b = nullptr, *lp0_b = nullptr, *lp2_b = nullptr;
@@ -280,7 +282,12 @@ void VisionGpu::unload_locked() {
     if (!d_) return;
     cudaSetDevice(device_);
     cudaDeviceSynchronize();
-    cudaFree(d_->arena);
+    if (d_->arena_from_pool) {
+        if (strata::q4lite::global_pool().active())
+            strata::q4lite::global_pool().free_slice(strata::q4lite::ArenaKind::VisionTransient, d_->arena);
+    } else {
+        cudaFree(d_->arena);
+    }
     delete d_;
     d_ = nullptr;
     ++unloads_;
@@ -421,20 +428,37 @@ bool VisionGpu::load_locked(std::string& err) {
                     const uint64_t f32_bytes = static_cast<uint64_t>(f32_host.size()) * sizeof(float);
                     const uint64_t total = sec_aligned + f32_bytes;
                     uint8_t* arena = nullptr;
-                    if (!cuok(cudaMalloc(reinterpret_cast<void**>(&arena), total), "cudaMalloc (vision weights)", err)) return false;
+                    bool arena_from_pool = false;
+                    if (strata::q4lite::global_pool().active()) {
+                        arena = static_cast<uint8_t*>(strata::q4lite::global_pool().alloc(
+                            strata::q4lite::ArenaKind::VisionTransient, static_cast<size_t>(total), 256, "vision_weights", err));
+                        if (!arena) return false;
+                        arena_from_pool = true;
+                    } else {
+                        if (!cuok(cudaMalloc(reinterpret_cast<void**>(&arena), total), "cudaMalloc (vision weights)", err)) return false;
+                    }
+                    auto free_arena = [&]() {
+                        if (arena_from_pool) {
+                            if (strata::q4lite::global_pool().active())
+                                strata::q4lite::global_pool().free_slice(strata::q4lite::ArenaKind::VisionTransient, arena);
+                        } else {
+                            cudaFree(arena);
+                        }
+                    };
                     if (!cuok(cudaMemcpy(arena, sec_buf.get(), sec_sz, cudaMemcpyHostToDevice), "cudaMemcpy (vision section)", err)) {
-                        cudaFree(arena);
+                        free_arena();
                         return false;
                     }
                     sec_buf.reset();  // Release 852 MiB host staging immediately after bulk H2D copy
                     if (f32_bytes > 0 &&
                         !cuok(cudaMemcpy(arena + sec_aligned, f32_host.data(), static_cast<size_t>(f32_bytes), cudaMemcpyHostToDevice),
                               "cudaMemcpy (vision biases)", err)) {
-                        cudaFree(arena);
+                        free_arena();
                         return false;
                     }
                     Dev* d = new Dev;
                     d->arena = arena;
+                    d->arena_from_pool = arena_from_pool;
                     d->bytes = total;
                     auto W16 = [&](uint64_t off) { return reinterpret_cast<uint16_t*>(arena + off); };
                     auto F32 = [&](size_t idx) { return reinterpret_cast<float*>(arena + sec_aligned) + idx; };
@@ -482,11 +506,28 @@ bool VisionGpu::load_locked(std::string& err) {
                       add(b.qkv_b.data(), b.qkv_b.size() * 4), add(b.proj_b.data(), b.proj_b.size() * 4), add(b.fc1_b.data(), b.fc1_b.size() * 4), add(b.fc2_b.data(), b.fc2_b.size() * 4),
                       add(b.qkv_w.data(), b.qkv_w.size() * 2), add(b.proj_w.data(), b.proj_w.size() * 2), add(b.fc1_w.data(), b.fc1_w.size() * 2), add(b.fc2_w.data(), b.fc2_w.size() * 2)});
     uint8_t* arena = nullptr;
-    if (!cuok(cudaMalloc(reinterpret_cast<void**>(&arena), total), "cudaMalloc (vision weights)", err)) return false;
+    bool arena_from_pool = false;
+    if (strata::q4lite::global_pool().active()) {
+        arena = static_cast<uint8_t*>(strata::q4lite::global_pool().alloc(
+            strata::q4lite::ArenaKind::VisionTransient, static_cast<size_t>(total), 256, "vision_weights", err));
+        if (!arena) return false;
+        arena_from_pool = true;
+    } else {
+        if (!cuok(cudaMalloc(reinterpret_cast<void**>(&arena), total), "cudaMalloc (vision weights)", err)) return false;
+    }
     for (const Item& it : items)
-        if (!cuok(cudaMemcpy(arena + it.off, it.src, it.bytes, cudaMemcpyHostToDevice), "cudaMemcpy (vision weights)", err)) { cudaFree(arena); return false; }
+        if (!cuok(cudaMemcpy(arena + it.off, it.src, it.bytes, cudaMemcpyHostToDevice), "cudaMemcpy (vision weights)", err)) {
+            if (arena_from_pool) {
+                if (strata::q4lite::global_pool().active())
+                    strata::q4lite::global_pool().free_slice(strata::q4lite::ArenaKind::VisionTransient, arena);
+            } else {
+                cudaFree(arena);
+            }
+            return false;
+        }
     Dev* d = new Dev;
     d->arena = arena;
+    d->arena_from_pool = arena_from_pool;
     d->bytes = total;
     auto P = [&](size_t i) { return arena + items[i].off; };
     d->patch_w = reinterpret_cast<uint16_t*>(P(i_patch_w));
@@ -523,9 +564,35 @@ bool VisionGpu::encode(const PreparedImage& img, std::vector<float>& out, std::s
     const size_t total_f = n_x * 3 + n_qkv + n_mlp + n_pix + n_p0 + n_out;   // x, h, att, qkv, mlp, pix, p0, out
     float* buf = nullptr;
     int* ipos = nullptr;
-    if (!cuok(cudaMalloc(reinterpret_cast<void**>(&buf), total_f * 4), "cudaMalloc (vision activations)", err)) return false;
-    if (!cuok(cudaMalloc(reinterpret_cast<void**>(&ipos), static_cast<size_t>(S) * 2 * sizeof(int)), "cudaMalloc", err)) { cudaFree(buf); return false; }
-    struct Free { float* b; int* i; ~Free() { cudaFree(b); cudaFree(i); } } fr{buf, ipos};
+    const bool use_pool = strata::q4lite::global_pool().active();
+    if (use_pool) {
+        buf = static_cast<float*>(strata::q4lite::global_pool().alloc(
+            strata::q4lite::ArenaKind::VisionTransient, total_f * 4, 256, "vision_act", err));
+        if (!buf) return false;
+        ipos = static_cast<int*>(strata::q4lite::global_pool().alloc(
+            strata::q4lite::ArenaKind::VisionTransient, static_cast<size_t>(S) * 2 * sizeof(int), 256, "vision_pos", err));
+        if (!ipos) {
+            strata::q4lite::global_pool().free_slice(strata::q4lite::ArenaKind::VisionTransient, buf);
+            return false;
+        }
+    } else {
+        if (!cuok(cudaMalloc(reinterpret_cast<void**>(&buf), total_f * 4), "cudaMalloc (vision activations)", err)) return false;
+        if (!cuok(cudaMalloc(reinterpret_cast<void**>(&ipos), static_cast<size_t>(S) * 2 * sizeof(int)), "cudaMalloc", err)) { cudaFree(buf); return false; }
+    }
+    struct Free {
+        float* b; int* i; bool pool;
+        ~Free() {
+            if (pool) {
+                if (strata::q4lite::global_pool().active()) {
+                    strata::q4lite::global_pool().free_slice(strata::q4lite::ArenaKind::VisionTransient, i);
+                    strata::q4lite::global_pool().free_slice(strata::q4lite::ArenaKind::VisionTransient, b);
+                }
+            } else {
+                cudaFree(b);
+                cudaFree(i);
+            }
+        }
+    } fr{buf, ipos, use_pool};
     float *x = buf, *h = x + n_x, *att = h + n_x, *qkv = att + n_x, *mlp = qkv + n_qkv, *pix = mlp + n_mlp, *p0 = pix + n_pix, *dout = p0 + n_p0;
     int *prow = ipos, *pcol = ipos + S;
     {

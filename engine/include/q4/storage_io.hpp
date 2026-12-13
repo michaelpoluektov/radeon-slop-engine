@@ -75,6 +75,9 @@ public:
     // Gathers N S8_K rows for token `ids[0..N)` into `dst` (size >= N * row_bytes).
     bool gather_rows(const int* ids, int N, uint8_t* dst, std::string& err);
 
+    // Reads `count` contiguous rows starting at `start_row` via 4T O_DIRECT without polluting the LRU.
+    bool read_contiguous(int start_row, int count, uint8_t* dst, std::string& err) const;
+
     size_t row_bytes() const;
     size_t cache_bytes() const;
     uint64_t cache_hits() const;

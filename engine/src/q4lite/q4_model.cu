@@ -247,7 +247,20 @@ struct LoaderImpl {
         const int D = c.D;
         const std::string lm = "model.language_model.";
         if (!mat("lm_head.weight", c.V, D, m.head)) return false;
-        if (opt.embed_on_host) {
+        if (opt.embed_on_disk) {
+            const TensorInfo* t = find(lm + "embed_tokens.weight");
+            if (!t) return false;
+            if (!ling32::fmt_is_sk(t->fmt) || ling32::fmt_sk_code(t->fmt) != 8) { err = "embed_tokens is not S8_K"; return false; }
+            if (D % 256 != 0) { err = "embed_tokens: D not a multiple of 256"; return false; }
+            const size_t row_bytes = static_cast<size_t>(D / 256) * sk_bytes(8);
+            if (t->bytes != static_cast<uint64_t>(c.V) * row_bytes) { err = "embed_tokens: byte count"; return false; }
+            if (!dry) {
+                uint64_t off = 0;
+                if (!f.tensor_file_offset(*t, 1, off, err)) return false;
+                if (!m.embed_disk.init(f.path(), off, c.V, row_bytes, opt.embed_cache_rows, err)) return false;
+            }
+            m.embed.code = 8; m.embed.rows = c.V; m.embed.cols = D;
+        } else if (opt.embed_on_host) {
             const TensorInfo* t = find(lm + "embed_tokens.weight");
             if (!t) return false;
             if (!dry) {
@@ -718,6 +731,7 @@ void GpuModel::release() {
     arena_ = arena_host_ = sec4_ = sec4_host_ = nullptr;
     d_experts = nullptr;
     slab_tab_ = nullptr;
+    embed_disk.close();
     h_embed_buf_ = nullptr;
     h_embed = nullptr;
     d_sec4 = nullptr;

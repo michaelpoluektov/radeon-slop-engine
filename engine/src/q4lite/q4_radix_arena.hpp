@@ -19,6 +19,7 @@
 
 #include "q4_attn.hpp"
 #include "q4_halo.hpp"
+#include "q4/mem_pool.hpp"
 
 #include <cuda_runtime.h>
 
@@ -108,7 +109,7 @@ public:
         for (int j = 0; j < n_pools_per_layer_; ++j) {
             macro_bytes_all += specs_[j].per_cell * kTokensPerPage * static_cast<uint64_t>(n_attn_);
         }
-        // Compute max physical macro-pages cleanly from kv_budget_bytes / max_ctx / free UMA memory
+        // Compute max physical macro-pages cleanly from kv_budget_bytes / StaticPool / free UMA memory
         uint64_t avail = 0;
         if (kv_budget_bytes > 0) {
             avail = kv_budget_bytes;
@@ -116,6 +117,11 @@ public:
             const int env_mib = halo_q4_env_sub_int("Q4_KV_BUDGET_MIB", 0);
             if (env_mib > 0) {
                 avail = static_cast<uint64_t>(env_mib) << 20;
+            } else if (global_pool().active()) {
+                const uint64_t rem = global_pool().remaining_bytes();
+                const uint64_t keep = std::min<uint64_t>(2ull << 30, rem / 4);
+                avail = (rem > non_kv_bytes + keep) ? (rem - non_kv_bytes - keep)
+                                                    : (rem > non_kv_bytes ? (rem - non_kv_bytes) * 3 / 4 : 0);
             } else {
                 size_t fr = 0, tot = 0;
                 if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
@@ -167,20 +173,27 @@ public:
         }
         total_bytes += al256(static_cast<size_t>(n_slots_) * pt_entries_per_slot * sizeof(int32_t));
 
-        cudaError_t ce = cudaMalloc(&base_, total_bytes);
-        if (ce != cudaSuccess) {
-            max_macro_pages_ = std::max<uint32_t>(static_cast<uint32_t>(min_mp), max_macro_pages_ * 4 / 5);
-            max_qsa_pages_ = max_macro_pages_ * kQsaPagesPerMacro;
-            total_bytes = 0;
-            for (int a = 0; a < n_attn_; ++a)
-                for (int j = 0; j < n_pools_per_layer_; ++j)
-                    total_bytes += al256(static_cast<size_t>(specs_[j].per_cell) * max_macro_pages_ * kTokensPerPage);
-            total_bytes += al256(static_cast<size_t>(n_slots_) * pt_entries_per_slot * sizeof(int32_t));
-            ce = cudaMalloc(&base_, total_bytes);
+        if (global_pool().active()) {
+            base_ = global_pool().alloc(ArenaKind::KvPages, total_bytes, 256, "kv_paged_arena", err);
+            if (!base_) return false;
+            base_from_pool_ = true;
+        } else {
+            cudaError_t ce = cudaMalloc(&base_, total_bytes);
             if (ce != cudaSuccess) {
-                err = std::string("StrixRadixPagedArena: cudaMalloc failed: ") + cudaGetErrorString(ce);
-                return false;
+                max_macro_pages_ = std::max<uint32_t>(static_cast<uint32_t>(min_mp), max_macro_pages_ * 4 / 5);
+                max_qsa_pages_ = max_macro_pages_ * kQsaPagesPerMacro;
+                total_bytes = 0;
+                for (int a = 0; a < n_attn_; ++a)
+                    for (int j = 0; j < n_pools_per_layer_; ++j)
+                        total_bytes += al256(static_cast<size_t>(specs_[j].per_cell) * max_macro_pages_ * kTokensPerPage);
+                total_bytes += al256(static_cast<size_t>(n_slots_) * pt_entries_per_slot * sizeof(int32_t));
+                ce = cudaMalloc(&base_, total_bytes);
+                if (ce != cudaSuccess) {
+                    err = std::string("StrixRadixPagedArena: cudaMalloc failed: ") + cudaGetErrorString(ce);
+                    return false;
+                }
             }
+            base_from_pool_ = false;
         }
         pool_bytes_ = total_bytes;
 
@@ -218,9 +231,15 @@ public:
     void destroy() {
         if (base_) {
             cudaDeviceSynchronize();
-            cudaFree(base_);
+            if (base_from_pool_) {
+                if (global_pool().active()) global_pool().free_slice(ArenaKind::KvPages, base_);
+            } else {
+                cudaFree(base_);
+            }
             base_ = nullptr;
         }
+        base_from_pool_ = false;
+        if (global_pool().active()) global_pool().set_kv_page_counts(0, 0);
         pool_bytes_ = 0;
         max_macro_pages_ = 0;
         max_qsa_pages_ = 0;
@@ -536,6 +555,7 @@ private:
     int n_attn_ = 0, n_slots_ = 0, max_ctx_ = 0, kv_fmt_ = 0, n_pools_per_layer_ = 0;
     KvPoolSpec specs_[4]{};
     void* base_ = nullptr;
+    bool base_from_pool_ = false;
     uint64_t pool_bytes_ = 0;
     uint32_t max_macro_pages_ = 0, max_qsa_pages_ = 0;
     std::vector<uint8_t*> layer_pools_;

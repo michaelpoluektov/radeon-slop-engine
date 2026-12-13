@@ -88,6 +88,8 @@ struct Opts {
     bool par_test = false;
     bool mtp_q4_selftest = false;
     int embed_host = -1;                // --embed-host on|off|auto
+    std::string embed_io = "auto";      // --embed-io auto|disk|host|gpu (auto -> disk when pool_mib > 0)
+    bool lookup_max_t_set = false;
     std::string expert_order = "strp";  // --expert-order strp|id
     std::string ple_io = "auto";        // --ple-io auto|direct|ram|mmap
     long long ram_budget_mib = -1;      // --ram-budget-mib N
@@ -145,6 +147,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--expert-frac") o.expert_frac = std::atof(next());
         else if (a == "--vram-reserve" || a == "--vram-reserve-mib") { o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next())); o.vram_reserve_set = true; }
         else if (a == "--embed-host") { const std::string v = next(); o.embed_host = v == "on" ? 1 : v == "off" ? 0 : -1; }
+        else if (a == "--embed-io") o.embed_io = next();
         else if (a == "--expert-order") o.expert_order = next();
         else if (a == "--ram-budget-mib") o.ram_budget_mib = std::atoll(next());
         else if (a == "--pool-mib") o.pool_mib = std::atoll(next());
@@ -167,7 +170,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--mtp-conf") o.mtp_conf = static_cast<float>(std::atof(next()));
         else if (a == "--lookup-cons") o.lookup_cons = std::atoi(next());
         else if (a == "--lookup") { o.lookup = std::atoi(next()); o.lookup_set = true; }
-        else if (a == "--lookup-max-t") o.lookup_max_t = std::atoi(next());
+        else if (a == "--lookup-max-t") { o.lookup_max_t = std::atoi(next()); o.lookup_max_t_set = true; }
         else if (a == "--num-draft") o.num_digit0 = std::atoi(next());
         else if (a == "--mtp-screen") o.mtp_screen = 1;
         else if (a == "--no-mtp-screen") o.mtp_screen = 0;
@@ -366,7 +369,14 @@ int main(int argc, char** argv) {
     (void)free0;
     (void)integrated;
     bool auto_embed_host = (total0 < (20ull << 30));
-    lo.embed_on_host = o.embed_host == 1 || (o.embed_host < 0 && auto_embed_host);
+    if (o.embed_io == "disk" || (o.embed_io == "auto" && o.embed_host < 0 && o.pool_mib > 0)) {
+        lo.embed_on_disk = true;
+        lo.embed_on_host = false;
+    } else if (o.embed_io == "host" || o.embed_host == 1 || (o.embed_io == "auto" && o.embed_host < 0 && auto_embed_host)) {
+        lo.embed_on_host = true;
+    }
+    if (o.pool_mib > 0 && o.ple_io == "auto") o.ple_io = "direct";
+    if (!o.lookup_max_t_set && halo_q4_is_gfx1103(o.device)) o.lookup_max_t = 8;
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     if (halo == 2 && halo_q4_env_sub("STRATA_HALO_Q4_PLE_SEED", false) && !model.load_ple_hot_seed(f, err)) {
         std::fprintf(stderr, "PLE hot seed: %s (continuing without GPU hot seed)\n", err.c_str());
@@ -412,8 +422,9 @@ int main(int argc, char** argv) {
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         const bool allow_host_pack = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
         if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && (allow_host_pack || model.experts_host == 0) && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
-        std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
-        if (global_pool().active()) std::fprintf(stderr, "%s\n", global_pool().format_mem_stats().c_str());
+        const char* emb_where = model.embed_disk.active() ? ", embed_tokens on disk (O_DIRECT + 4096-row LRU)" : (model.h_embed ? ", embed_tokens on the host" : "");
+        std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, emb_where);
+        if (global_pool().active()) std::fprintf(stderr, "%s\n", eng.format_mem_stats().c_str());
     }
 
     // ---- the PLE (engram) table: default O_DIRECT on disk unless explicitly --ple-io ram/mmap or fits spare RAM
@@ -467,6 +478,7 @@ int main(int argc, char** argv) {
             if (!mtp.load_screen(f, serr)) std::fprintf(stderr, "MTP screen: %s (using sub-row file-form head)\n", serr.c_str());
         }
         std::printf("%s\n", mtp.report().c_str());
+        if (global_pool().active()) std::fprintf(stderr, "%s\n", eng.format_mem_stats().c_str());
     }
     if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
         std::vector<int> ids = parse_ids(o.ids_csv);
@@ -540,8 +552,8 @@ int main(int argc, char** argv) {
             const double share = model.expert_bytes ? static_cast<double>(model.expert_host_bytes) / static_cast<double>(model.expert_bytes) : 0.0;
             const double mean_slab = model.expert_bytes ? static_cast<double>(model.expert_bytes) / (static_cast<double>(model.cfg.n_layers) * model.cfg.n_exp) : 0.0;
             sc.h2d_mb_per_tok = share * model.cfg.top_k * model.cfg.n_layers * mean_slab / 1048576.0;
-            char xb[160];
-            std::snprintf(xb, sizeof xb, " vram_experts=%d host_experts=%d embed_host=%d", model.experts_vram, model.experts_host, model.h_embed ? 1 : 0);
+            char xb[200];
+            std::snprintf(xb, sizeof xb, " vram_experts=%d host_experts=%d embed_host=%d embed_disk=%d", model.experts_vram, model.experts_host, model.h_embed ? 1 : 0, model.embed_disk.active() ? 1 : 0);
             sc.extra_info = xb;
         }
         if (!o.eos_csv.empty()) sc.eos = parse_ids(o.eos_csv);
@@ -571,6 +583,14 @@ int main(int argc, char** argv) {
                          sc.prefill_yield_exact ? " (exact: whole chunks)" : "");
         sc.n_embd = model.cfg.D;
         if (vision_on && eng.mm_enabled()) sc.vision = &vision;
+        sc.mem_stats_fn = [&]() { return eng.format_mem_stats(); };
+        sc.vision_status_fn = [&](bool& loaded, uint64_t& bytes) {
+            if (!vision_on) { loaded = false; bytes = 0; return; }
+            const auto st = vision.status();
+            loaded = st.loaded;
+            bytes = st.device_bytes + st.host_bytes;
+        };
+        if (global_pool().active()) global_pool().seal();
         // After an "ERR ..." line the serve loop returns 1, but the reader thread of LineInput is still blocked in getline(std::cin) on the Control's open pipe and holds the stdin lock; the libc exit() that
         // follows a return from main takes that lock and never returns (glibc: the process sits in futex_wait for ever, GPU idle, no exit code).  Leave at once instead; the OS frees the card.
         const int serve_rc = sc.slots > 1 ? q4_serve_batch(eng, sc) : q4_serve(eng, sc);   // --parallel N: continuous batching (q4_serve_batch.hpp)

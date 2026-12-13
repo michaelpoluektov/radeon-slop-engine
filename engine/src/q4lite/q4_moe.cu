@@ -2302,6 +2302,18 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
             zstride_d = static_cast<size_t>(N) * rows;
         }
         static const bool halo_wire = halo_q4_env_sub("STRATA_HALO_Q4_DIR_WIRE", true);
+        if (W && halo_wire && dir_wire_enabled()) {
+            switch (code) {
+            case 4: dir_decode<4>(W, rows, K, nullptr, nullptr, s); break;
+            case 5: dir_decode<5>(W, rows, K, nullptr, nullptr, s); break;
+            case 6: dir_decode<6>(W, rows, K, nullptr, nullptr, s); break;
+            default: dir_decode<8>(W, rows, K, nullptr, nullptr, s); break;
+            }
+            if (i8 >= 2) dir_nq<2>(nq, nullptr, nullptr, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+            else dir_nq<1>(nq, nullptr, nullptr, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+            if (z > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, z, zstride_d, N, rows, out, out_stride);
+            return true;
+        }
         if (W && halo_m != 0 && halo_wire) {
             if (i8 >= 2) halo_dir_wire_code<2>(code, nq, W, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
             else halo_dir_wire_code<1>(code, nq, W, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);

@@ -9,6 +9,7 @@
 #include "q4_spec_sample_gpu.cuh"
 #include "q4_halo.hpp"
 #include "q4_mtp_q4math.hpp"
+#include "q4/mem_pool.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -723,6 +724,7 @@ struct Q4Mtp::Impl {
     AttnVerifyBuf vb;
     int K = 2;
     bool use_graphs = true;
+    bool from_pool = false;
     int head_rows = 0;              // 0: the full vocabulary
     // embed_tokens on the host (12 GB cards): the drafter keeps its own device copy of the first emb_rows rows (S8_K); other ids embed as id 0 (only the draft quality suffers)
     uint8_t* emb_dev = nullptr;
@@ -875,10 +877,18 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     }
     const size_t gam_n = 2 * c.head_dim + 2 * c.ix_dim;
     total_f32 += al(gam_n * 4);
-    if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.warena), total_f32), "cudaMalloc (MTP weights)", err)) return false;
+    I.from_pool = global_pool().active();
+    auto mtp_alloc = [&](void** ptr, size_t bytes, ArenaKind kind, const char* tag) -> bool {
+        if (I.from_pool) {
+            *ptr = global_pool().alloc(kind, bytes, 256, tag, err);
+            return *ptr != nullptr;
+        }
+        return cu_ok(cudaMalloc(ptr, bytes), tag, err);
+    };
+    if (!mtp_alloc(reinterpret_cast<void**>(&I.warena), total_f32, ArenaKind::DeviceMutable, "MTP weights")) return false;
     I.warena_bytes = total_f32;
     if (total_q > 0) {
-        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.qarena), total_q), "cudaMalloc (MTP MALL quant weights)", err)) return false;
+        if (!mtp_alloc(reinterpret_cast<void**>(&I.qarena), total_q, ArenaKind::DeviceMutable, "MTP quant weights")) return false;
         I.qarena_bytes = total_q;
     }
     size_t at = 0, qat = 0;
@@ -996,15 +1006,15 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
         }
         raw.clear();
         raw.shrink_to_fit();
-        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.sec4), cur), "cudaMalloc (MTP experts)", err) ||
+        if (!mtp_alloc(reinterpret_cast<void**>(&I.sec4), cur, ArenaKind::DeviceMutable, "MTP experts") ||
             !cu_ok(cudaMemcpy(I.sec4, packed.data(), cur, cudaMemcpyHostToDevice), "MTP experts H2D", err))
             return false;
         I.expert_bytes = cur;
         std::vector<const uint8_t*> slabs(c.n_exp);
         for (int e = 0; e < c.n_exp; ++e) slabs[e] = I.sec4 + desc[e].off;
-        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_experts), desc.size() * sizeof(ExpertDesc)), "MTP expert table", err) ||
+        if (!mtp_alloc(reinterpret_cast<void**>(&I.d_experts), desc.size() * sizeof(ExpertDesc), ArenaKind::DeviceMutable, "MTP expert table") ||
             !cu_ok(cudaMemcpy(I.d_experts, desc.data(), desc.size() * sizeof(ExpertDesc), cudaMemcpyHostToDevice), "MTP expert table H2D", err) ||
-            !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.slab_tab), slabs.size() * sizeof(void*)), "MTP slab table", err) ||
+            !mtp_alloc(reinterpret_cast<void**>(&I.slab_tab), slabs.size() * sizeof(void*), ArenaKind::DeviceMutable, "MTP slab table") ||
             !cu_ok(cudaMemcpy(I.slab_tab, slabs.data(), slabs.size() * sizeof(void*), cudaMemcpyHostToDevice), "MTP slab table H2D", err))
             return false;
     }
@@ -1017,8 +1027,15 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     Impl& I = *p_;
     const Q4Cfg& c = I.c;
     if (!I.warena) { err = "Q4Mtp::init before load"; return false; }
-    if (!target.embed.p && !target.h_embed) { err = "MTP: the target has no embed_tokens"; return false; }
+    if (!target.embed.p && !target.h_embed && !target.embed_disk.active()) { err = "MTP: the target has no embed_tokens"; return false; }
     if (!cu_ok(cudaSetDevice(eo.device), "cudaSetDevice", err)) return false;
+    auto mtp_init_alloc = [&](void** ptr, size_t bytes, ArenaKind kind, const char* tag) -> bool {
+        if (I.from_pool && global_pool().active()) {
+            *ptr = global_pool().alloc(kind, bytes, 256, tag, err);
+            return *ptr != nullptr;
+        }
+        return cu_ok(cudaMalloc(ptr, bytes), tag, err);
+    };
     I.tgt = &target;
     I.s = stream;
     I.M = std::max(eo.max_tokens, 16);
@@ -1038,7 +1055,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx)), ast_b = al(attn_state_bytes(I.as, I.max_ctx));
     const size_t win_b = al(attn_win_dev_bytes(I.as)), vb_b = al(attn_verify_bytes(I.as));
     total += asc_b + ast_b + win_b + vb_b + al(HD * 4) + al(128 * 4);
-    if (!cu_ok(cudaMalloc(&I.arena, total), "cudaMalloc (MTP scratch + KV)", err)) return false;
+    if (!mtp_init_alloc(&I.arena, total, ArenaKind::Scratch, "MTP scratch + KV")) return false;
     I.arena_bytes = total;
     uint8_t* p = static_cast<uint8_t*>(I.arena);
     auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return static_cast<void*>(r); };
@@ -1059,8 +1076,8 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
                             (!I.halo && I.fast_mtp && mtp_env_bool("STRATA_Q4_MTP_ACTQ8", true));
     if (want_actq8) {
         const int qm = std::min<int>(I.M, 16);
-        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.q8x), static_cast<size_t>(qm) * (D / 64) * sizeof(gpu::Q8Blk)), "MTP q8x", err) ||
-            !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.q8a), static_cast<size_t>(qm) * c.top_k * (c.I_moe / 64) * sizeof(gpu::Q8Blk)), "MTP q8a", err))
+        if (!mtp_init_alloc(reinterpret_cast<void**>(&I.q8x), static_cast<size_t>(qm) * (D / 64) * sizeof(gpu::Q8Blk), ArenaKind::Scratch, "MTP q8x") ||
+            !mtp_init_alloc(reinterpret_cast<void**>(&I.q8a), static_cast<size_t>(qm) * c.top_k * (c.I_moe / 64) * sizeof(gpu::Q8Blk), ArenaKind::Scratch, "MTP q8a"))
             return false;
         I.q8_max = qm;
     }
@@ -1068,7 +1085,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
                             (!I.halo && I.fast_mtp && mtp_env_bool("STRATA_Q4_MTP_Q8", true));
     if (want_q8tmp) {
         const size_t max_k = static_cast<size_t>(std::max<int>(c.hcD(), 8192));
-        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.q8tmp), static_cast<size_t>(16) * (max_k / 64) * sizeof(gpu::Q8Blk)), "MTP q8tmp", err)) return false;
+        if (!mtp_init_alloc(reinterpret_cast<void**>(&I.q8tmp), static_cast<size_t>(16) * (max_k / 64) * sizeof(gpu::Q8Blk), ArenaKind::Scratch, "MTP q8tmp")) return false;
     }
     if (!I.halo && I.fast_mtp) {
         const int def_tail = std::max(0, std::min(8, mtp_env_int("STRATA_Q4_MTP_TAIL", 4)));
@@ -1076,12 +1093,18 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     }
     if (!I.h_report && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 40 * sizeof(int)), "MTP pinned report", err)) return false;
     if (!target.embed.p) {
-        const int rows = std::min(c.V, 65536);
+        const int rows = std::min(c.V, target.embed_disk.active() ? 32768 : 65536);
         const size_t rb = static_cast<size_t>(c.D / 256) * 262;
-        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(rows) * rb), "MTP embedding rows", err) ||
-            !cu_ok(cudaMemcpy(I.emb_dev, target.h_embed, static_cast<size_t>(rows) * rb, cudaMemcpyHostToDevice), "MTP embedding rows H2D", err) ||
-            !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_embids), static_cast<size_t>(I.M) * sizeof(int)), "MTP ids", err))
+        if (!mtp_init_alloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(rows) * rb, ArenaKind::DeviceMutable, "MTP embedding rows") ||
+            !mtp_init_alloc(reinterpret_cast<void**>(&I.d_embids), static_cast<size_t>(I.M) * sizeof(int), ArenaKind::Scratch, "MTP ids"))
             return false;
+        if (target.embed_disk.active()) {
+            std::vector<uint8_t> hbuf(static_cast<size_t>(rows) * rb);
+            if (!target.embed_disk.read_contiguous(0, rows, hbuf.data(), err)) return false;
+            if (!cu_ok(cudaMemcpy(I.emb_dev, hbuf.data(), hbuf.size(), cudaMemcpyHostToDevice), "MTP embedding rows H2D", err)) return false;
+        } else {
+            if (!cu_ok(cudaMemcpy(I.emb_dev, target.h_embed, static_cast<size_t>(rows) * rb, cudaMemcpyHostToDevice), "MTP embedding rows H2D", err)) return false;
+        }
         I.emb_rows = rows;
     }
     if (!gpu::moe_init(eo.device)) { err = "moe_init failed (MTP)"; return false; }
@@ -1108,28 +1131,37 @@ void Q4Mtp::destroy() {
     I.tail = 0;
     for (int& v : I.gstate_step) v = 0;
     for (int& v : I.gstate_ref) v = 0;
-    if (I.head_q4_buf) { cudaFree(I.head_q4_buf); I.head_q4_buf = nullptr; }
-    if (I.head_q4_sc) { cudaFree(I.head_q4_sc); I.head_q4_sc = nullptr; }
+    auto mtp_free = [&](void* ptr, ArenaKind kind) {
+        if (!ptr) return;
+        if (I.from_pool) {
+            if (global_pool().active()) global_pool().free_slice(kind, ptr);
+        } else {
+            cudaFree(ptr);
+        }
+    };
+    if (I.head_q4_buf) { mtp_free(I.head_q4_buf, ArenaKind::DeviceMutable); I.head_q4_buf = nullptr; }
+    if (I.head_q4_sc) { mtp_free(I.head_q4_sc, ArenaKind::DeviceMutable); I.head_q4_sc = nullptr; }
     I.head_q4 = MtpMat{};
     if (I.h_report) { cudaFreeHost(I.h_report); I.h_report = nullptr; }
     if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
-    if (I.emb_dev) { cudaFree(I.emb_dev); I.emb_dev = nullptr; }
-    if (I.d_embids) { cudaFree(I.d_embids); I.d_embids = nullptr; }
+    if (I.emb_dev) { mtp_free(I.emb_dev, ArenaKind::DeviceMutable); I.emb_dev = nullptr; }
+    if (I.d_embids) { mtp_free(I.d_embids, ArenaKind::Scratch); I.d_embids = nullptr; }
     I.emb_rows = 0;
     if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
     if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
     I.use_screen = false;
     I.screen_rows = 0;
-    if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
-    if (I.warena) { cudaFree(I.warena); I.warena = nullptr; }
-    if (I.qarena) { cudaFree(I.qarena); I.qarena = nullptr; I.qarena_bytes = 0; }
-    if (I.q8x) { cudaFree(I.q8x); I.q8x = nullptr; }
-    if (I.q8a) { cudaFree(I.q8a); I.q8a = nullptr; }
-    if (I.q8tmp) { cudaFree(I.q8tmp); I.q8tmp = nullptr; }
+    if (I.arena) { mtp_free(I.arena, ArenaKind::Scratch); I.arena = nullptr; }
+    if (I.warena) { mtp_free(I.warena, ArenaKind::DeviceMutable); I.warena = nullptr; }
+    if (I.qarena) { mtp_free(I.qarena, ArenaKind::DeviceMutable); I.qarena = nullptr; I.qarena_bytes = 0; }
+    if (I.q8x) { mtp_free(I.q8x, ArenaKind::Scratch); I.q8x = nullptr; }
+    if (I.q8a) { mtp_free(I.q8a, ArenaKind::Scratch); I.q8a = nullptr; }
+    if (I.q8tmp) { mtp_free(I.q8tmp, ArenaKind::Scratch); I.q8tmp = nullptr; }
     I.q8_max = 0;
-    if (I.sec4) { cudaFree(I.sec4); I.sec4 = nullptr; }
-    if (I.d_experts) { cudaFree(I.d_experts); I.d_experts = nullptr; }
-    if (I.slab_tab) { cudaFree(I.slab_tab); I.slab_tab = nullptr; }
+    if (I.sec4) { mtp_free(I.sec4, ArenaKind::DeviceMutable); I.sec4 = nullptr; }
+    if (I.d_experts) { mtp_free(I.d_experts, ArenaKind::DeviceMutable); I.d_experts = nullptr; }
+    if (I.slab_tab) { mtp_free(I.slab_tab, ArenaKind::DeviceMutable); I.slab_tab = nullptr; }
+    I.from_pool = false;
     I.last_n = 0;
 }
 
@@ -1313,8 +1345,13 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
 void Q4Mtp::set_graphs(bool on) { p_->use_graphs = on; }
 
 void Q4Mtp::Impl::build_head_q4(int rows) {
-    if (head_q4_buf) { cudaFree(head_q4_buf); head_q4_buf = nullptr; }
-    if (head_q4_sc) { cudaFree(head_q4_sc); head_q4_sc = nullptr; }
+    auto free_q4 = [&](void* ptr) {
+        if (!ptr) return;
+        if (from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::DeviceMutable, ptr); }
+        else cudaFree(ptr);
+    };
+    if (head_q4_buf) { free_q4(head_q4_buf); head_q4_buf = nullptr; }
+    if (head_q4_sc) { free_q4(head_q4_sc); head_q4_sc = nullptr; }
     head_q4 = MtpMat{};
     if (!fast_mtp || !tgt || !tgt->head.p || tgt->head.code != 8 || (tgt->head.cols & 255) != 0) return;
     if (halo) {
@@ -1324,8 +1361,9 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
     }
     int eff = rows > 0 ? std::min<int>(rows, c.V) : c.V;
     if (halo) {
-        const int ov = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_VOCAB", 0);
-        if (ov > 0) eff = std::min<int>(ov, c.V);
+        const int def_v = halo_q4_is_gfx1103(device) ? 32768 : 0;
+        const int ov = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_VOCAB", def_v);
+        if (ov > 0) eff = std::min<int>(eff, std::min<int>(ov, c.V));
     } else {
         const int ov = mtp_env_int("STRATA_Q4_MTP_VOCAB", 32768);
         if (ov > 0) eff = std::min<int>(eff, std::min<int>(ov, c.V));
@@ -1334,8 +1372,17 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
     const int K = tgt->head.cols;
     const size_t nq = static_cast<size_t>(eff) * static_cast<size_t>(K >> 3);
     const size_t ns = static_cast<size_t>(eff) * static_cast<size_t>(K >> 6);
-    if (cudaMalloc(reinterpret_cast<void**>(&head_q4_buf), nq * sizeof(uint32_t)) != cudaSuccess ||
-        cudaMalloc(reinterpret_cast<void**>(&head_q4_sc), ns * sizeof(float)) != cudaSuccess) {
+    if (from_pool && global_pool().active()) {
+        std::string perr;
+        head_q4_buf = static_cast<uint32_t*>(global_pool().alloc(ArenaKind::DeviceMutable, nq * sizeof(uint32_t), 256, "MTP head_q4", perr));
+        head_q4_sc = static_cast<float*>(global_pool().alloc(ArenaKind::DeviceMutable, ns * sizeof(float), 256, "MTP head_q4_sc", perr));
+        if (!head_q4_buf || !head_q4_sc) {
+            if (head_q4_buf) { free_q4(head_q4_buf); head_q4_buf = nullptr; }
+            if (head_q4_sc) { free_q4(head_q4_sc); head_q4_sc = nullptr; }
+            return;
+        }
+    } else if (cudaMalloc(reinterpret_cast<void**>(&head_q4_buf), nq * sizeof(uint32_t)) != cudaSuccess ||
+               cudaMalloc(reinterpret_cast<void**>(&head_q4_sc), ns * sizeof(float)) != cudaSuccess) {
         if (head_q4_buf) { cudaFree(head_q4_buf); head_q4_buf = nullptr; }
         if (head_q4_sc) { cudaFree(head_q4_sc); head_q4_sc = nullptr; }
         (void)cudaGetLastError();

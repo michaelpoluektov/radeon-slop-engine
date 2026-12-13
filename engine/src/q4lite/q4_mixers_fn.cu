@@ -11,6 +11,7 @@
 #include "q4_mixers.hpp"
 #include "q4_radix_arena.hpp"
 #include "q4_router.hpp"
+#include "q4/mem_pool.hpp"
 
 #include "ling32_kernels.hpp"
 
@@ -102,7 +103,14 @@ public:
         const size_t wscr = static_cast<size_t>(KW_) * (al(gdn_scratch_bytes(gs_, 1)) + al(attn_scratch_bytes(as_, 1, max_ctx_)) + al(attn_decode_dev_bytes()));
         total = (alias_mix ? mix_union : (proj + gsc + asc)) + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * n_g + per_attn * n_a +
                 static_cast<size_t>(S_ - 1) * (per_gdn_nv * n_g + per_attn_nv * n_a) + wscr;
-        MX_CK(cudaMalloc(&arena_, total), err);
+        if (global_pool().active()) {
+            arena_ = global_pool().alloc(ArenaKind::GdnSlots, total, 256, "q4_mixers_arena", err);
+            if (!arena_) return false;
+            arena_from_pool_ = true;
+        } else {
+            MX_CK(cudaMalloc(&arena_, total), err);
+            arena_from_pool_ = false;
+        }
         arena_bytes_ = total;
         if (use_radix_) {
             if (!radix_arena_.init(as_, n_a, S_, max_ctx_, kv_fmt, 0, err, opt.kv_budget_bytes, opt.device)) return false;
@@ -281,7 +289,16 @@ public:
     bool win_wide_ok_ = true;   // the window kernels above 4 tokens passed theirs (warmed only with STRATA_NV_Q4 on)
     void destroy() override {
         radix_arena_.destroy();
-        if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
+        if (arena_) {
+            cudaDeviceSynchronize();
+            if (arena_from_pool_) {
+                if (global_pool().active()) global_pool().free_slice(ArenaKind::GdnSlots, arena_);
+            } else {
+                cudaFree(arena_);
+            }
+            arena_ = nullptr;
+        }
+        arena_from_pool_ = false;
         pool_stop();
         if (own_) { cudaStreamDestroy(own_); own_ = nullptr; }
         for (cudaStream_t& w : wst_) if (w) { cudaStreamDestroy(w); w = nullptr; }
@@ -1294,6 +1311,7 @@ private:
     StrixRadixPagedArena radix_arena_;
     cudaStream_t own_ = nullptr;   // the native Flash-Next kernels refuse the legacy default stream: warm-up and rollback use this one
     void* arena_ = nullptr;
+    bool arena_from_pool_ = false;
     size_t arena_bytes_ = 0;
     float *pj_qkv_ = nullptr, *pj_z_ = nullptr, *pj_a_ = nullptr, *pj_b_ = nullptr, *pj_y_ = nullptr, *pj_q_ = nullptr, *pj_k_ = nullptr, *pj_v_ = nullptr, *pj_ix_ = nullptr,
           *pj_o_ = nullptr, *pj_r_ = nullptr;

@@ -528,6 +528,18 @@ bool EmbedDiskStore::gather_rows(const int* ids, int N, uint8_t* dst, std::strin
     return true;
 }
 
+bool EmbedDiskStore::read_contiguous(int start_row, int count, uint8_t* dst, std::string& err) const {
+    if (!p_ || p_->fd < 0) { err = "EmbedDiskStore::read_contiguous: not initialized"; return false; }
+    if (count <= 0) return true;
+    if (start_row < 0 || start_row + count > p_->vocab_size) {
+        err = "EmbedDiskStore::read_contiguous: range out of bounds";
+        return false;
+    }
+    const uint64_t off = p_->embed_offset + static_cast<uint64_t>(start_row) * p_->row_bytes;
+    const size_t bytes = static_cast<size_t>(count) * p_->row_bytes;
+    return DirectIO::read_parallel(p_->fd, p_->is_direct, off, dst, bytes, kDefaultIoThreads, err);
+}
+
 size_t EmbedDiskStore::row_bytes() const { return p_ ? p_->row_bytes : 0; }
 size_t EmbedDiskStore::cache_bytes() const { return p_ ? p_->slab.size() : 0; }
 uint64_t EmbedDiskStore::cache_hits() const { return p_ ? p_->hits : 0; }

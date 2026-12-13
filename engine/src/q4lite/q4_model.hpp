@@ -10,6 +10,7 @@
 #include "q4_gemv.hpp"          // DevMat, ExpertDesc
 #include "q4_hc.hpp"            // STRATA_HALO_Q4 fast dense Q8_1 + v_dot4 launchers
 #include "q4_prefill.hpp"       // dense_gemm: the tensor-core path of prefill batches
+#include "q4/storage_io.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
 #include <cuda_runtime.h>
@@ -112,6 +113,8 @@ struct LoadOptions {
     int device = 0;
     uint64_t reserve_bytes = 0;      // VRAM to leave free (activations, KV, state)
     bool embed_on_host = false;      // keep embed_tokens in pinned host memory (12 GB cards; the lookup copies N rows)
+    bool embed_on_disk = false;      // offload embed_tokens to NVMe O_DIRECT + bounded LRU (~8.2 MiB, saves 520 MiB RAM)
+    int embed_cache_rows = 4096;     // LRU row capacity when embed_on_disk == true
 };
 
 // Which routed experts live in VRAM (GpuModel::load_experts, q4_tier.cu).  The rest are read in place from pinned host memory through the slab_ptrs table.
@@ -171,6 +174,7 @@ public:
     std::vector<Layer> layers;
     DevMat embed, head;              // S8_K [V, D]
     const uint8_t* h_embed = nullptr;   // embed_on_host: pinned S8_K bytes
+    mutable EmbedDiskStore embed_disk;  // embed_on_disk: O_DIRECT NVMe reader + fixed LRU cache
     HcWeights mixer;                 // final hyper_connection_mixer (no inject)
     const uint8_t* d_sec4 = nullptr;
     std::vector<ExpertDesc> experts; // host copy, [il * n_exp + eid]
