@@ -292,7 +292,7 @@ int main(int argc, char** argv) {
     if (halo == 2 && !o.chunk_set) {
         if (halo_q4_env_sub("STRATA_HALO_Q4_CHUNK4K", true)) {
             o.max_tokens = 4096;
-        } else if (halo_q4_is_gfx1103(o.device) && halo_q4_env_sub("STRATA_HALO_Q4_CHUNK2K", true)) {
+        } else if (halo_q4_is_gfx1103(o.device) && halo_q4_env_sub("STRATA_HALO_Q4_CHUNK2K", false)) {
             o.max_tokens = 2048;
         }
     }
