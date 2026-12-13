@@ -28,6 +28,7 @@
 #include "q4_mtp_reserve.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "q4_halo.hpp"
+#include "q4/mem_pool.hpp"
 
 #ifdef _WIN32
 #include <io.h>
@@ -90,6 +91,7 @@ struct Opts {
     std::string expert_order = "strp";  // --expert-order strp|id
     std::string ple_io = "auto";        // --ple-io auto|direct|ram|mmap
     long long ram_budget_mib = -1;      // --ram-budget-mib N
+    long long pool_mib = 24576;         // --pool-mib N: hard unified static pool cap in MiB (0 = legacy unpooled)
 };
 
 // flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
@@ -145,6 +147,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--embed-host") { const std::string v = next(); o.embed_host = v == "on" ? 1 : v == "off" ? 0 : -1; }
         else if (a == "--expert-order") o.expert_order = next();
         else if (a == "--ram-budget-mib") o.ram_budget_mib = std::atoll(next());
+        else if (a == "--pool-mib") o.pool_mib = std::atoll(next());
         else if (a == "--ple-io") o.ple_io = next();
         else if (a == "--ram-reserve-mib") g_ram_reserve_mib = static_cast<uint64_t>(std::max<long long>(0, std::atoll(next())));
         else if (a == "--parallel" || a == "--batch" || a == "--slots") o.parallel = std::atoi(next());   // batch slots (continuous batching); 1 = one request at a time
@@ -296,6 +299,19 @@ int main(int argc, char** argv) {
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     const Manifest& man = f.man();
     std::printf("model %s tier %s format %s geometry %s, %zu trunk tensors\n", man.model_name.c_str(), man.tier.c_str(), man.format.c_str(), man.geometry.c_str(), man.trunk.size());
+    struct PoolGuard {
+        bool owned = false;
+        ~PoolGuard() { if (owned) global_pool().destroy(); }
+    } pool_guard;
+    if (!o.info && o.pool_mib > 0) {
+        PoolAllocOptions popt;
+        popt.cap_bytes = static_cast<size_t>(o.pool_mib) << 20;
+        popt.device = o.device;
+        popt.strict_seal = false;
+        popt.use_noncoherent_weights = true;
+        if (!global_pool().init(popt, err)) { std::fprintf(stderr, "pool init: %s\n", err.c_str()); return 1; }
+        pool_guard.owned = true;
+    }
     if (!o.mtp.empty()) {
         uint64_t tot_b = 0;
         const uint64_t free_b = q4_free_device_bytes(o.device, &tot_b);
@@ -397,6 +413,7 @@ int main(int argc, char** argv) {
         const bool allow_host_pack = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
         if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && (allow_host_pack || model.experts_host == 0) && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
         std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
+        if (global_pool().active()) std::fprintf(stderr, "%s\n", global_pool().format_mem_stats().c_str());
     }
 
     // ---- the PLE (engram) table: default O_DIRECT on disk unless explicitly --ple-io ram/mmap or fits spare RAM

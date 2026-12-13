@@ -3,6 +3,7 @@
 #include "q4_arch_switches.hpp"
 #include "q4_tier.hpp"
 #include "q4_halo.hpp"
+#include "q4/mem_pool.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 
 #include <algorithm>
@@ -30,15 +31,62 @@ struct LoaderImpl {
     size_t cursor = 0;
     uint8_t* stage = nullptr;
     uint8_t* d_stage = nullptr;
+    bool stage_from_pool = false;
+    bool d_stage_from_pool = false;
     uint64_t verify_fail = 0;
 
     LoaderImpl(GpuModel& mm, const Q4File& ff, const LoadOptions& o, std::string& e) : m(mm), f(ff), opt(o), err(e) {}
+    ~LoaderImpl() { release_stage(); }
+
+    bool ensure_stage() {
+        if (stage) return true;
+        if (global_pool().active()) {
+            void* st = global_pool().alloc(ArenaKind::HostControl, kStage, kAlign, "q4_load_stage", err);
+            if (!st) return false;
+            stage = static_cast<uint8_t*>(st);
+            stage_from_pool = true;
+            return true;
+        }
+        void* st = nullptr;
+        cudaError_t e = cudaMallocHost(&st, kStage);
+        if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (stage)"); return false; }
+        stage = static_cast<uint8_t*>(st);
+        stage_from_pool = false;
+        return true;
+    }
+
+    void release_d_stage() {
+        if (!d_stage) return;
+        if (d_stage_from_pool) {
+            if (global_pool().active()) global_pool().free_slice(ArenaKind::Scratch, d_stage);
+        } else {
+            cudaFree(d_stage);
+        }
+        d_stage = nullptr;
+        d_stage_from_pool = false;
+    }
+
+    void release_stage() {
+        release_d_stage();
+        if (!stage) return;
+        if (stage_from_pool) {
+            if (global_pool().active()) global_pool().free_slice(ArenaKind::HostControl, stage);
+        } else {
+            cudaFreeHost(stage);
+        }
+        stage = nullptr;
+        stage_from_pool = false;
+    }
 
     size_t slot(size_t bytes) { const size_t at = cursor; cursor += align_up(bytes); return at; }
     const uint8_t* dev(size_t at) const { return dry ? nullptr : m.arena_ + at; }
 
     bool put_bytes(size_t at, const void* host, size_t n) {
         if (dry) return true;
+        if (m.arena_host_) {
+            std::memcpy(m.arena_host_ + at, host, n);
+            return true;
+        }
         cudaError_t e = cudaMemcpy(m.arena_ + at, host, n, cudaMemcpyHostToDevice);
         if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D"); return false; }
         return true;
@@ -47,6 +95,19 @@ struct LoaderImpl {
     bool upload_raw(const TensorInfo& t, int section, size_t at) {
         if (dry) return true;
         const uint64_t base = f.section_offset(section) + t.off;
+        if (m.arena_host_) {
+            for (uint64_t done = 0; done < t.bytes; done += kStage) {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, t.bytes - done));
+                if (!f.reader().read_at(base + done, m.arena_host_ + at + done, n, err)) return false;
+                if (opt.verify_upload) {
+                    std::vector<uint8_t> back(n);
+                    cudaMemcpy(back.data(), m.arena_ + at + done, n, cudaMemcpyDeviceToHost);
+                    if (std::memcmp(back.data(), m.arena_host_ + at + done, n) != 0) ++verify_fail;
+                }
+            }
+            return true;
+        }
+        if (!ensure_stage()) return false;
         for (uint64_t done = 0; done < t.bytes; done += kStage) {
             const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, t.bytes - done));
             if (!f.reader().read_at(base + done, stage, n, err)) return false;
@@ -191,8 +252,15 @@ struct LoaderImpl {
             if (!t) return false;
             if (!dry) {
                 void* hp = nullptr;
-                cudaError_t e = cudaMallocHost(&hp, static_cast<size_t>(t->bytes));
-                if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (embed_tokens)"); return false; }
+                if (global_pool().active()) {
+                    hp = global_pool().alloc(ArenaKind::HostControl, static_cast<size_t>(t->bytes), kAlign, "q4_embed_host", err);
+                    if (!hp) return false;
+                    m.h_embed_from_pool_ = true;
+                } else {
+                    cudaError_t e = cudaMallocHost(&hp, static_cast<size_t>(t->bytes));
+                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (embed_tokens)"); return false; }
+                    m.h_embed_from_pool_ = false;
+                }
                 m.h_embed_buf_ = static_cast<uint8_t*>(hp);
                 if (!f.read_tensor(*t, 1, hp, err)) return false;
                 m.h_embed = m.h_embed_buf_;
@@ -252,16 +320,36 @@ struct LoaderImpl {
         return true;
     }
 
-    // Section 4 -> one device block (chunked reads through the staging buffer)
+    // Section 4 -> one device block (direct read into mapped WeightsNonCoherent when available, else staged H2D)
     bool experts() {
         const uint64_t total = f.section_bytes(4), base = f.section_offset(4);
-        cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&m.sec4_), static_cast<size_t>(total));
-        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (experts, " + std::to_string(total >> 20) + " MiB)"); return false; }
-        for (uint64_t done = 0; done < total; done += kStage) {
-            const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, total - done));
-            if (!f.reader().read_at(base + done, stage, n, err)) return false;
-            e = cudaMemcpy(m.sec4_ + done, stage, n, cudaMemcpyHostToDevice);
-            if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (experts)"); return false; }
+        if (global_pool().active()) {
+            void* sec4_h = nullptr;
+            void* sec4_d = global_pool().alloc(ArenaKind::WeightsNonCoherent, static_cast<size_t>(total), kAlign,
+                                               "q4_experts", err, &sec4_h);
+            if (!sec4_d) return false;
+            m.sec4_ = static_cast<uint8_t*>(sec4_d);
+            m.sec4_host_ = static_cast<uint8_t*>(sec4_h);
+            m.sec4_from_pool_ = true;
+        } else {
+            cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&m.sec4_), static_cast<size_t>(total));
+            if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (experts, " + std::to_string(total >> 20) + " MiB)"); return false; }
+            m.sec4_host_ = nullptr;
+            m.sec4_from_pool_ = false;
+        }
+        if (m.sec4_host_) {
+            for (uint64_t done = 0; done < total; done += kStage) {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, total - done));
+                if (!f.reader().read_at(base + done, m.sec4_host_ + done, n, err)) return false;
+            }
+        } else {
+            if (!ensure_stage()) return false;
+            for (uint64_t done = 0; done < total; done += kStage) {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, total - done));
+                if (!f.reader().read_at(base + done, stage, n, err)) return false;
+                cudaError_t e = cudaMemcpy(m.sec4_ + done, stage, n, cudaMemcpyHostToDevice);
+                if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (experts)"); return false; }
+            }
         }
         m.d_sec4 = m.sec4_;
         m.expert_bytes = total;
@@ -314,31 +402,50 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     freeb = static_cast<size_t>(q4_free_device_bytes(device_, nullptr)); (void)totalb;
     const uint64_t need = arena_size_ + (opt.load_experts ? f.section_bytes(4) : 0) + opt.reserve_bytes;
     if (need > freeb) {
-        err = "not enough device memory: need " + std::to_string(need >> 20) + " MiB (trunk " + std::to_string(arena_size_ >> 20) + " + experts " +
+        err = std::string(global_pool().active() ? "OOM_POOL: " : "") +
+              "not enough device memory: need " + std::to_string(need >> 20) + " MiB (trunk " + std::to_string(arena_size_ >> 20) + " + experts " +
               std::to_string((opt.load_experts ? f.section_bytes(4) : 0) >> 20) + " + reserve), free " + std::to_string(freeb >> 20) + " MiB";
         return false;
     }
-    cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&arena_), arena_size_);
-    if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (trunk arena)"); return false; }
-    void* st = nullptr;
-    e = cudaMallocHost(&st, kStage);
-    if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (stage)"); return false; }
-    L.stage = static_cast<uint8_t*>(st);
+    cudaError_t e = cudaSuccess;
+    if (global_pool().active()) {
+        void* arena_h = nullptr;
+        void* arena_d = global_pool().alloc(ArenaKind::WeightsNonCoherent, arena_size_, kAlign,
+                                            "q4_trunk", err, &arena_h);
+        if (!arena_d) return false;
+        arena_ = static_cast<uint8_t*>(arena_d);
+        arena_host_ = static_cast<uint8_t*>(arena_h);
+        arena_from_pool_ = true;
+    } else {
+        e = cudaMalloc(reinterpret_cast<void**>(&arena_), arena_size_);
+        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (trunk arena)"); return false; }
+        arena_host_ = nullptr;
+        arena_from_pool_ = false;
+    }
     if (L.stream_pack) {
-        e = cudaMalloc(reinterpret_cast<void**>(&L.d_stage), kStage);
-        if (e != cudaSuccess) { cudaFreeHost(st); err = cuda_err(e, "cudaMalloc (S8_K repack stage)"); return false; }
+        if (!L.ensure_stage()) return false;
+        if (global_pool().active()) {
+            void* ds = global_pool().alloc(ArenaKind::Scratch, kStage, kAlign, "q4_repack_stage", err);
+            if (!ds) return false;
+            L.d_stage = static_cast<uint8_t*>(ds);
+            L.d_stage_from_pool = true;
+        } else {
+            e = cudaMalloc(reinterpret_cast<void**>(&L.d_stage), kStage);
+            if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (S8_K repack stage)"); return false; }
+            L.d_stage_from_pool = false;
+        }
     }
     L.dry = false;
     L.cursor = 0;
     const bool trunk_ok = L.trunk();
-    if (L.d_stage) { cudaFree(L.d_stage); L.d_stage = nullptr; }
-    if (!trunk_ok) { cudaFreeHost(st); return false; }
-    if (L.verify_fail) { err = std::to_string(L.verify_fail) + " tensor chunks differ after upload"; cudaFreeHost(st); return false; }
+    L.release_d_stage();
+    if (!trunk_ok) return false;
+    if (L.verify_fail) { err = std::to_string(L.verify_fail) + " tensor chunks differ after upload"; return false; }
 
     if (opt.load_experts) {
         std::string d_err;
-        if (!f.validate_directory(d_err)) { err = "expert directory: " + d_err; cudaFreeHost(st); return false; }
-        if (!L.experts()) { cudaFreeHost(st); return false; }
+        if (!f.validate_directory(d_err)) { err = "expert directory: " + d_err; return false; }
+        if (!L.experts()) return false;
         const size_t n = static_cast<size_t>(cfg.n_layers) * cfg.n_exp;
         experts.resize(n);
         std::vector<const uint8_t*> slabs(n);
@@ -357,11 +464,26 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
                 min_code = std::min({min_code, d.gu_code, d.dn_code});
                 has_code[d.gu_code & 15] = has_code[d.dn_code & 15] = true;
             }
-        e = cudaMalloc(reinterpret_cast<void**>(&d_experts), n * sizeof(ExpertDesc));
-        if (e == cudaSuccess) e = cudaMemcpy(d_experts, experts.data(), n * sizeof(ExpertDesc), cudaMemcpyHostToDevice);
-        if (e == cudaSuccess) e = cudaMalloc(reinterpret_cast<void**>(&slab_tab_), n * sizeof(void*));
-        if (e == cudaSuccess) e = cudaMemcpy(slab_tab_, slabs.data(), n * sizeof(void*), cudaMemcpyHostToDevice);
-        if (e != cudaSuccess) { err = cuda_err(e, "expert tables"); cudaFreeHost(st); return false; }
+        if (global_pool().active()) {
+            void* de = global_pool().alloc(ArenaKind::DeviceMutable, n * sizeof(ExpertDesc), kAlign, "q4_expert_desc", err);
+            if (!de) return false;
+            d_experts = static_cast<ExpertDesc*>(de);
+            d_experts_from_pool_ = true;
+            e = cudaMemcpy(d_experts, experts.data(), n * sizeof(ExpertDesc), cudaMemcpyHostToDevice);
+            if (e != cudaSuccess) { err = cuda_err(e, "expert tables"); return false; }
+            void* st_tab = global_pool().alloc(ArenaKind::DeviceMutable, n * sizeof(void*), kAlign, "q4_slab_tab", err);
+            if (!st_tab) return false;
+            slab_tab_ = static_cast<const uint8_t**>(st_tab);
+            slab_tab_from_pool_ = true;
+            e = cudaMemcpy(slab_tab_, slabs.data(), n * sizeof(void*), cudaMemcpyHostToDevice);
+            if (e != cudaSuccess) { err = cuda_err(e, "expert tables"); return false; }
+        } else {
+            e = cudaMalloc(reinterpret_cast<void**>(&d_experts), n * sizeof(ExpertDesc));
+            if (e == cudaSuccess) e = cudaMemcpy(d_experts, experts.data(), n * sizeof(ExpertDesc), cudaMemcpyHostToDevice);
+            if (e == cudaSuccess) e = cudaMalloc(reinterpret_cast<void**>(&slab_tab_), n * sizeof(void*));
+            if (e == cudaSuccess) e = cudaMemcpy(slab_tab_, slabs.data(), n * sizeof(void*), cudaMemcpyHostToDevice);
+            if (e != cudaSuccess) { err = cuda_err(e, "expert tables"); return false; }
+        }
         d_slab_ptrs = slab_tab_;
     }
     const bool halo_s8f_gdn = halo_q4_fast(device_) && halo_q4_env_sub("STRATA_HALO_Q4_S8F_GDN", true);
@@ -372,7 +494,7 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
             for (const DevMat* dm : {&Ly.moe.sh_gate, &Ly.moe.sh_up}) if (dm->p) s8f_skip().insert(dm->p);
         }
     }
-    cudaFreeHost(st);
+    L.release_stage();
     cudaDeviceSynchronize();
     load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return true;
@@ -392,30 +514,64 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
         add(L.moe.sh_down);
         add(L.ple.key); add(L.ple.value);
     }
+    if (mats.empty()) return true;
+    const bool use_pool = global_pool().active();
     uint64_t need = 0;
-    for (DevMat* m : mats) need += static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;
+    for (DevMat* m : mats) {
+        const size_t qb = static_cast<size_t>(m->rows) * m->cols;
+        const size_t eb = static_cast<size_t>(m->rows) * (m->cols / 64) * 4;
+        need += use_pool ? (align_up(qb) + align_up(eb)) : (qb + eb);
+    }
     size_t freeb = 0, totalb = 0;
     freeb = static_cast<size_t>(q4_free_device_bytes(device_, nullptr)); (void)totalb;
     if (need + keep_free > freeb) return true;   // not enough room: the plain S8_K GEMV stays
-    for (DevMat* m : mats) {
-        const size_t qb = static_cast<size_t>(m->rows) * m->cols, eb = static_cast<size_t>(m->rows) * (m->cols / 64) * 4;
-        void* buf = nullptr;
-        cudaError_t e = cudaMalloc(&buf, qb + eb);
-        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (packed S8_K)"); return false; }
-        packed_bufs_.push_back(buf);
-        int8_t* q = static_cast<int8_t*>(buf);
-        float* ep = reinterpret_cast<float*>(static_cast<uint8_t*>(buf) + qb);
-        ling32::gpu::repack_s8(m->p, m->rows, m->cols, q, ep, 0);
-        m->qp = q;
-        m->ep = ep;
-        packed_bytes += qb + eb;
+    if (use_pool) {
+        void* big = global_pool().alloc(ArenaKind::WeightsNonCoherent, static_cast<size_t>(need), kAlign, "q4_packed_s8", err);
+        if (!big) return false;
+        packed_bufs_.push_back(big);
+        packed_from_pool_ = true;
+        uint8_t* base = static_cast<uint8_t*>(big);
+        size_t off = 0;
+        for (DevMat* m : mats) {
+            const size_t qb = static_cast<size_t>(m->rows) * m->cols, eb = static_cast<size_t>(m->rows) * (m->cols / 64) * 4;
+            int8_t* q = reinterpret_cast<int8_t*>(base + off);
+            off += align_up(qb);
+            float* ep = reinterpret_cast<float*>(base + off);
+            off += align_up(eb);
+            ling32::gpu::repack_s8(m->p, m->rows, m->cols, q, ep, 0);
+            m->qp = q;
+            m->ep = ep;
+            packed_bytes += qb + eb;
+        }
+    } else {
+        for (DevMat* m : mats) {
+            const size_t qb = static_cast<size_t>(m->rows) * m->cols, eb = static_cast<size_t>(m->rows) * (m->cols / 64) * 4;
+            void* buf = nullptr;
+            cudaError_t e = cudaMalloc(&buf, qb + eb);
+            if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (packed S8_K)"); return false; }
+            packed_bufs_.push_back(buf);
+            int8_t* q = static_cast<int8_t*>(buf);
+            float* ep = reinterpret_cast<float*>(static_cast<uint8_t*>(buf) + qb);
+            ling32::gpu::repack_s8(m->p, m->rows, m->cols, q, ep, 0);
+            m->qp = q;
+            m->ep = ep;
+            packed_bytes += qb + eb;
+        }
     }
     cudaDeviceSynchronize();
     return true;
 }
 
 bool GpuModel::load_ple_hot_seed(const Q4File& f, std::string& err) {
-    if (ple_seed_buf_) { cudaFree(ple_seed_buf_); ple_seed_buf_ = nullptr; }
+    if (ple_seed_buf_) {
+        if (ple_seed_from_pool_) {
+            if (global_pool().active()) global_pool().free_slice(ArenaKind::WeightsNonCoherent, ple_seed_buf_);
+        } else {
+            cudaFree(ple_seed_buf_);
+        }
+        ple_seed_buf_ = nullptr;
+        ple_seed_from_pool_ = false;
+    }
     d_ple_seed_q8 = nullptr;
     ple_seed_rows = 0;
     ple_seed_row_bytes = 0;
@@ -441,14 +597,42 @@ bool GpuModel::load_ple_hot_seed(const Q4File& f, std::string& err) {
     for (uint32_t i = 0; i < static_cast<uint32_t>(n_rows); ++i) ple_seed_order[i] = i;
     std::sort(ple_seed_order.begin(), ple_seed_order.end(), [&](uint32_t a, uint32_t b) { return ple_seed_ids[a] < ple_seed_ids[b]; });
     if (!f.read_tensor(*tq, 2, raw, err)) { ple_seed_ids.clear(); ple_seed_order.clear(); return false; }
-    cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&ple_seed_buf_), raw.size());
-    if (e == cudaSuccess) e = cudaMemcpy(ple_seed_buf_, raw.data(), raw.size(), cudaMemcpyHostToDevice);
-    if (e != cudaSuccess) {
-        if (ple_seed_buf_) { cudaFree(ple_seed_buf_); ple_seed_buf_ = nullptr; }
-        ple_seed_ids.clear();
-        ple_seed_order.clear();
-        err = cuda_err(e, "PLE hot seed upload");
-        return false;
+    if (global_pool().active()) {
+        void* seed_host = nullptr;
+        void* seed_dev = global_pool().alloc(ArenaKind::WeightsNonCoherent, raw.size(), kAlign,
+                                             "q4_ple_hot_seed", err, &seed_host);
+        if (!seed_dev) {
+            ple_seed_ids.clear();
+            ple_seed_order.clear();
+            return false;
+        }
+        ple_seed_buf_ = static_cast<uint8_t*>(seed_dev);
+        ple_seed_from_pool_ = true;
+        if (seed_host) {
+            std::memcpy(seed_host, raw.data(), raw.size());
+        } else {
+            cudaError_t e = cudaMemcpy(ple_seed_buf_, raw.data(), raw.size(), cudaMemcpyHostToDevice);
+            if (e != cudaSuccess) {
+                if (global_pool().active()) global_pool().free_slice(ArenaKind::WeightsNonCoherent, ple_seed_buf_);
+                ple_seed_buf_ = nullptr;
+                ple_seed_from_pool_ = false;
+                ple_seed_ids.clear();
+                ple_seed_order.clear();
+                err = cuda_err(e, "PLE hot seed upload");
+                return false;
+            }
+        }
+    } else {
+        cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&ple_seed_buf_), raw.size());
+        if (e == cudaSuccess) e = cudaMemcpy(ple_seed_buf_, raw.data(), raw.size(), cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) {
+            if (ple_seed_buf_) { cudaFree(ple_seed_buf_); ple_seed_buf_ = nullptr; }
+            ple_seed_ids.clear();
+            ple_seed_order.clear();
+            err = cuda_err(e, "PLE hot seed upload");
+            return false;
+        }
+        ple_seed_from_pool_ = false;
     }
     d_ple_seed_q8 = ple_seed_buf_;
     ple_seed_rows = static_cast<int>(n_rows);
@@ -459,25 +643,79 @@ bool GpuModel::load_ple_hot_seed(const Q4File& f, std::string& err) {
 }
 
 void GpuModel::release() {
-    for (void* p : packed_bufs_) cudaFree(p);
+    const bool pool_on = global_pool().active();
+    for (void* p : packed_bufs_) {
+        if (packed_from_pool_) {
+            if (pool_on) global_pool().free_slice(ArenaKind::WeightsNonCoherent, p);
+        } else {
+            cudaFree(p);
+        }
+    }
     packed_bufs_.clear();
+    packed_from_pool_ = false;
     packed_bytes = 0;
-    if (ple_seed_buf_) { cudaFree(ple_seed_buf_); ple_seed_buf_ = nullptr; }
+    if (ple_seed_buf_) {
+        if (ple_seed_from_pool_) {
+            if (pool_on) global_pool().free_slice(ArenaKind::WeightsNonCoherent, ple_seed_buf_);
+        } else {
+            cudaFree(ple_seed_buf_);
+        }
+        ple_seed_buf_ = nullptr;
+    }
+    ple_seed_from_pool_ = false;
     d_ple_seed_q8 = nullptr;
     ple_seed_rows = ple_seed_row_bytes = ple_seed_head_dim = 0;
     ple_seed_ids.clear();
     ple_seed_order.clear();
-    if (arena_) cudaFree(arena_);
-    if (sec4_) cudaFree(sec4_);
-    if (d_experts) cudaFree(d_experts);
-    if (slab_tab_) cudaFree(const_cast<uint8_t**>(slab_tab_));
-    if (h_embed_buf_) cudaFreeHost(h_embed_buf_);
-    if (h_sec4_) cudaFreeHost(h_sec4_);
+    if (arena_) {
+        if (arena_from_pool_) {
+            if (pool_on) global_pool().free_slice(ArenaKind::WeightsNonCoherent, arena_);
+        } else {
+            cudaFree(arena_);
+        }
+    }
+    if (sec4_) {
+        if (sec4_from_pool_) {
+            if (pool_on) global_pool().free_slice(ArenaKind::WeightsNonCoherent, sec4_);
+        } else {
+            cudaFree(sec4_);
+        }
+    }
+    if (d_experts) {
+        if (d_experts_from_pool_) {
+            if (pool_on) global_pool().free_slice(ArenaKind::DeviceMutable, d_experts);
+        } else {
+            cudaFree(d_experts);
+        }
+    }
+    if (slab_tab_) {
+        if (slab_tab_from_pool_) {
+            if (pool_on) global_pool().free_slice(ArenaKind::DeviceMutable, const_cast<uint8_t**>(slab_tab_));
+        } else {
+            cudaFree(const_cast<uint8_t**>(slab_tab_));
+        }
+    }
+    if (h_embed_buf_) {
+        if (h_embed_from_pool_) {
+            if (pool_on) global_pool().free_slice(ArenaKind::HostControl, h_embed_buf_);
+        } else {
+            cudaFreeHost(h_embed_buf_);
+        }
+    }
+    if (h_sec4_) {
+        if (h_sec4_from_pool_) {
+            if (pool_on) global_pool().free_slice(ArenaKind::HostControl, h_sec4_);
+        } else {
+            cudaFreeHost(h_sec4_);
+        }
+    }
+    arena_from_pool_ = sec4_from_pool_ = d_experts_from_pool_ = slab_tab_from_pool_ = false;
+    h_embed_from_pool_ = h_sec4_from_pool_ = false;
     h_sec4_ = nullptr;
     expert_vram_bytes = expert_host_bytes = 0;
     experts_vram = experts_host = 0;
     expert_in_vram.clear();
-    arena_ = sec4_ = nullptr;
+    arena_ = arena_host_ = sec4_ = sec4_host_ = nullptr;
     d_experts = nullptr;
     slab_tab_ = nullptr;
     h_embed_buf_ = nullptr;

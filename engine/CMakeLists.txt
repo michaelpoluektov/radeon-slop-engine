@@ -73,6 +73,11 @@ target_include_directories(q4_core PUBLIC
 target_link_libraries(q4_core PUBLIC "${ZSTD_LIBRARY}" Threads::Threads)
 set_source_files_properties(src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
 
+# --- Hard-bounded static memory pool (HIP UMA / NonCoherent) ---
+add_library(q4_pool STATIC src/pool/mem_pool.cpp)
+target_include_directories(q4_pool PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(q4_pool PUBLIC q4_hip_rt Threads::Threads)
+
 # --- GPU HIP kernels & Qwen4-35B-A3B engine ---
 set(Q4_GPU_SOURCES
   # Shared S_K + Vision GPU kernels
@@ -123,7 +128,7 @@ target_include_directories(q4_gpu PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ling32"
 )
-target_link_libraries(q4_gpu PUBLIC q4_core q4_hip_rt)
+target_link_libraries(q4_gpu PUBLIC q4_core q4_pool q4_hip_rt)
 
 add_executable(qwen4-engine src/q4lite/q4_main.cpp)
 target_compile_definitions(qwen4-engine PRIVATE Q4LITE_VERSION="${PROJECT_VERSION}")
@@ -137,3 +142,7 @@ foreach(_t q4_vision_prompt_test q4_mtp_reserve_test q4_mtp_q4math_test)
   target_link_libraries(${_t} PRIVATE q4_core)
   add_test(NAME ${_t} COMMAND ${_t})
 endforeach()
+
+add_executable(q4_mem_pool_test tests/q4lite/q4_mem_pool_test.cpp)
+target_link_libraries(q4_mem_pool_test PRIVATE q4_pool)
+add_test(NAME q4_mem_pool_test COMMAND q4_mem_pool_test)
