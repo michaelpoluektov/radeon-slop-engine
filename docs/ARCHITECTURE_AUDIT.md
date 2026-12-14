@@ -1,5 +1,7 @@
 # Qwen4-Engine Architecture, Optimization & Custom-Checkpoint Audit
 
+> **Status:** The dead-code cleanups, `Q4RuntimeConfig` consolidation, zero-untracked `StaticPool` unified scratch, Section 2 screen head, `B=2` parameterized AQL replay, and zero-ROCm direct `/dev/kfd` runtime identified below have landed (commits `6b46835`..`898c6b8`). See [BENCHMARK.md](BENCHMARK.md) for current measurements and historical commit pointers; Section 3 below remains the live specification for building ~18–21 GiB custom checkpoints.
+
 Target hardware: **ThinkPad P14s AMD Gen 5** — Ryzen 7 PRO 8840HS / Radeon 780M (`gfx1103`, 12 CUs / 6 WGPs, Wave32, 64 KiB LDS/CU, 2 MiB L2, 80.0 GB/s DDR5-5600 UMA, 24 GiB hard `StaticPool`, `untracked_allocs=0`).
 Baseline model: `Qwen4-35B-A3B-Compact-v3.strata` (15.26 GB, 40 layers: 30 GDN + 10 QSA, 256 experts top-8, PLE at layer 2 / `il=1`).
 Future target: custom ~4.0–4.5 bpw quantized checkpoint (18–21 GiB, between Compact-v3 and Balanced-v3) inside the same 24 GiB `StaticPool`.

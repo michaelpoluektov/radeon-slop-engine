@@ -1,27 +1,43 @@
-# Engine ↔ Harness IPC Protocol & State Persistence API (Draft v0.1)
+# Engine ↔ Harness IPC Protocol & State Persistence API
 
-The C++ inference engine owns **no HTTP server, no tokenizer, and no conversation history policy**. A custom harness spawns the engine subprocess and communicates over a clean line-oriented control channel (stdin/stdout or Unix domain socket; diagnostics/logs go to stderr), extending Strata's `q4_serve_batch` protocol ([refs/Strata/engine/src/q4lite/q4_serve_batch.hpp](../refs/Strata/engine/src/q4lite/q4_serve_batch.hpp)).
+The C++ inference engine (`qwen4-engine --serve`) owns **no HTTP server, no tokenizer, and no conversation history policy**. The native Rust harness (`chardx daemon` / `qwen4-harness`) spawns the engine subprocess and communicates over a line-oriented stdin/stdout control channel (diagnostics/logs go to stderr).
 
 ---
 
 ## 1. Design Principles
 
-1. **Active-threads-only residency:** The engine allocates a fixed number of active execution slots (`N = 1` or `2`, configurable) inside its hard-bounded memory pool (`<= 24 GiB`). Inactive conversation threads hold **zero** KV pages and **zero** GDN/Mamba state in RAM.
+1. **Active-threads-only residency:** The engine allocates a fixed number of active execution slots (`--parallel 1` or `2`) inside its hard-bounded unified memory pool (`StaticPool`, `--pool-mib`, default `18432` MiB in NixOS module, up to `24576` MiB). Inactive conversation threads hold **zero** KV pages and **zero** GDN state in RAM.
 2. **Harness owns caching policy:** The harness decides *when* to snapshot GDN state (e.g., at user-turn boundaries, before tool outputs, or before speculative branches), *when* to spill/evict a thread's KV + GDN state to disk, and *which* thread to restore into an active slot.
 3. **Incremental KV persistence + turn-boundary GDN snapshots:**
-   * QSA KV cache is managed in **64-token macro-pages** (10 sparse-attention layers × 64 tokens ≈ **660 KiB/page** in INT8, **510 KiB** in K8V4, **360 KiB** in Q4_0) plus QSA indexer pooled keys (`10 × 16 × 128 × 4 B = 80 KiB/page`).
-   * Earlier KV macro-pages are immutable -> multi-turn persistence only **appends** new pages `[from_page, cur_page)`!
-   * GDN/Mamba state (30 linear layers) + conv1d history + PLE conv history is **~33 MiB** (BF16) or **~63 MiB** (FP32) per snapshot -> **~10–18 ms** via 4-thread `O_DIRECT` on this laptop's NVMe (see [HARDWARE.md](HARDWARE.md)).
-4. **Zero untracked allocations:** Every command executes strictly within the pre-allocated pool; if a slot needs more KV pages than are free, the engine returns `ERR OOM_KV_PAGES ...` cleanly so the harness can evict another slot or compact — never crash or trigger OS OOM.
+   * QSA KV cache is managed in **64-token macro-pages** (10 sparse-attention layers × 64 tokens ≈ **660 KiB/page** in INT8, **510 KiB** in K8V4, **360 KiB** in Q4_0) plus QSA indexer pooled keys (`80 KiB/page`).
+   * Earlier KV macro-pages are immutable -> multi-turn persistence only **appends** new pages `[from_page, cur_page)`.
+   * GDN recurrent state (30 linear layers) + conv1d history + PLE conv history is **~33 MiB** (BF16) or **~63 MiB** (FP32) per snapshot -> **~10–18 ms** via 4-thread `O_DIRECT` on NVMe (see [HARDWARE.md](HARDWARE.md)).
+4. **Zero untracked allocations:** Every command executes strictly within the sealed `StaticPool` (`untracked_allocs=0`); if a slot needs more KV pages than are free, the engine returns `ERR OOM_KV_PAGES ...` cleanly so the harness can evict another slot or compact — never crash or trigger OS OOM.
 
 ---
 
-## 2. Startup Handshake
+## 2. Startup Handshake & `LOAD_PROGRESS`
 
-Engine emits on stdout:
+While `--serve` loads model sections into `StaticPool`, the engine emits monotonic byte-accurate progress lines on stdout so the harness (`GET /v1/engine/progress` SSE in `chardx`) can render a real loading progress bar:
+
 ```text
-INFO engine=qwen4-780m-0.1 model=Compact-v3 slots=2 pool_mib=24576 kv_fmt=int8 kv_pages=4096 gdn_dtype=fp32 mtp=1 vision=on_demand embed_offload=disk ple_io=direct
-READY max_ctx=131072 slots=2
+LOAD_PROGRESS <stage> <done_bytes> <total_bytes>
+```
+
+* **`total_bytes`**: `resident_trunk_bytes + section4_expert_bytes + mtp_file_bytes` (excludes disk-offloaded `embed_tokens` when `--embed-io disk`).
+* **`stage`** progresses monotonically through:
+  1. `init` (`0`) — startup before trunk load
+  2. `trunk` (`0 .. trunk_bytes`) — streamed updates during Section 1 dense trunk load
+  3. `engine` (`trunk_bytes`) — `Q4Engine::init` (KV/mixers/scratch pool allocation & optional Vision metadata)
+  4. `experts` (`trunk_bytes .. trunk_bytes + expert_bytes`) — streamed updates during 4T `O_DIRECT` Section 4 routed expert load into `WeightsNonCoherent`
+  5. `pack` *(optional, only if host S8 packing is enabled)*
+  6. `mtp` (`trunk_bytes + expert_bytes .. total_bytes`) — MTP drafter & Section 2 frequency-sorted screen head load (when `--mtp` is passed)
+
+Once all weights and arenas are initialized and sealed, the engine emits its capability banner and ready marker on stdout:
+
+```text
+INFO engine=qwen4-engine-serve-0 arch=qwen4exp_q4_lite backend=hip model=<name> layers=40 vocab=248320 chunk=1024 session_reuse=1 tier=A vram_ranks=... host_ranks=... spec=<mtp|off> images=<0|1> [image_solo=1 loop=0 batch_slots=<S>] kv_pages=<N> ...
+READY <max_ctx> stop
 ```
 
 ---
@@ -32,11 +48,11 @@ READY max_ctx=131072 slots=2
 | Command (Harness → Engine) | Responses (Engine → Harness) | Semantics |
 | --- | --- | --- |
 | `PREFILL <slot> [image=<path> ...] <id,id,...>` | `PP <done> <total> <ms> <tok_s>` ... `PREFILL_OK <slot> <pos> <reused> <ms>` | Appends tokens to `<slot>` starting from current `pos` (with prefix match if tokens overlap resident prefix). If `image=` is passed, Vision weights load on demand from disk, encode patches, and immediately unload after prefill. |
-| `DECODE <slot> <max_new> [temp=F top_p=F top_k=N min_p=F seed=N spec=0\|1 stop=id,id]` | `T <slot> <id>` ... `DONE <slot> <made> <reason> <decode_ms> <accept_rate>` | Enters active decode for `<slot>`. When 2 slots decode concurrently, dense trunk + `lm_head` are batched across both slots; single-slot decode uses MTP + suffix drafting when `spec=1`. |
+| `DECODE <slot> <max_new> [temp=F top_p=F top_k=N min_p=F seed=N spec=0\|1 stop=id,id]` | `T <slot> <id>` ... `DONE <slot> <made> <reason> <decode_ms> <accept_rate>` | Enters active decode for `<slot>`. When 2 slots decode concurrently, dense trunk + `lm_head` + grouped MoE are batched across both slots via parameterized AQL graph replay; single-slot decode uses MTP + suffix drafting when `spec=1`. |
 | `STOP <slot>` | `DONE <slot> ... cancel` | Cancels active prefill/decode on `<slot>` at the next chunk/token boundary, preserving committed state up to last accepted token. |
 | `QUIT` | *(exit 0)* | Cleanly flushes and exits. |
 
-### B. Harness-Managed Slot, KV & GDN/Mamba Persistence
+### B. Harness-Managed Slot, KV & GDN Persistence
 | Command (Harness → Engine) | Responses (Engine → Harness) | Semantics |
 | --- | --- | --- |
 | `SLOT_RESET <slot>` | `OK SLOT_RESET <slot>` | Releases all physical 64-token KV macro-pages back to the freelist, zeroes GDN/conv/PLE-conv state, sets `pos = 0`. |
@@ -75,7 +91,7 @@ READY max_ctx=131072 slots=2
 
 ---
 
-## 5. Binary Snapshot File Header (`Q4SN` / `Q4KV`)
+## 5. Binary Snapshot File Header (`Q4GDN001` / `Q4KV0001`)
 
 Every on-disk `.gdn` and `.kv` file carries a 4 KiB-aligned header (for `O_DIRECT`) containing:
 * Magic (`"Q4GDN001"` / `"Q4KV0001"`), model pack SHA-256 prefix (64-bit), geometry hash, `kv_fmt` / `gdn_dtype`, `pos`, `n_pages`, rolling 64-bit FNV-1a `token_prefix_hash` (so mismatched restores are rejected immediately), and CRC32C / xxHash64 payload checksum (optional verify flag).

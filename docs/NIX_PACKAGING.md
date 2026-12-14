@@ -1,26 +1,27 @@
 # Nix Packaging & NixOS Integration (`qwen4-engine`)
 
-This repository provides a standalone Nix flake targeting `x86_64-linux` on `nixos-unstable` with ROCm 7.x (`gfx1103` default for AMD Radeon 780M).
+This repository provides a standalone Nix flake targeting `x86_64-linux` on `nixos-unstable` with a **zero-ROCm runtime closure** (`useKfd = true` / `-DQ4_USE_KFD=ON`, `gfx1103` default for AMD Radeon 780M).
 
 ## Flake Layout
 
 - [`flake.nix`](../flake.nix): Exposes `packages.x86_64-linux.{qwen4-engine, default}`, `devShells.x86_64-linux.default`, `overlays.default`, `nixosModules.{qwen4-engine, default}`, and `formatter.x86_64-linux` (`nixfmt`).
 - [`nix/package.nix`](../nix/package.nix): `callPackage`-compatible derivation for `qwen4-engine`.
   - Uses `lib.fileset.toSource` scoped strictly to `engine/{CMakeLists.txt,include,src,tests,third_party}` so multi-GB `models/`, `refs/`, `build/`, and benchmark outputs are never copied into `/nix/store`.
-  - Pins `amd_comgr_DIR`, `CMAKE_HIP_COMPILER`, `ROCM_PATH`, `HIP_PATH`, `HIP_CLANG_PATH`, and `HIP_DEVICE_LIB_PATH` against `pkgs.rocmPackages`, disables `ccache` in sandboxed builds (`-DQ4_USE_CCACHE=OFF`), and runs `autoPatchelfHook` so `qwen4-engine` needs neither `LD_LIBRARY_PATH` nor `nix-ld`.
-  - Runs the CPU unit-test suite via `ctestCheckHook` (excluding `q4_mem_pool_test`, which requires `/dev/kfd`) plus an `installCheckPhase` smoke check on `--version` and `--features`.
+  - **Zero-ROCm runtime closure (`useKfd = true`, default):** Assembles a build-time-only AOT HIP toolchain (`hipHeaders` copying only `include/hip` + `share/hip/version`, `rocmPackages.rocm-device-libs` bitcode, `rocmPackages.llvm.{clang,lld,llvm}`). The runtime closure contains **only** `zstd`, `glibc`, `libstdc++`, and `libgcc_s` (strictly 5 `DT_NEEDED` libraries: `libzstd.so.1`, `libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6`; zero `libamdhip64`, `libhsa-runtime64`, `libamd_comgr`, `libLLVM`, `libX11`, or `libGL`).
+  - Runs the CPU unit-test suite via `ctestCheckHook` (excluding `q4_mem_pool_test` and `q4_kfd_replay_test`, which require `/dev/kfd` unavailable inside the pure Nix sandbox), plus an `installCheckPhase` verifying `--version`, `--features`, and `readelf -d` absence of ROCm/X11/GL runtime libraries.
+  - Optional legacy ROCm fallback remains available via `.override { useKfd = false; }`.
 - [`nix/module.nix`](../nix/module.nix): Optional NixOS module (`services.qwen4-engine`, disabled by default) with systemd slice/memory-policy hooks (`memoryMax`, `memoryHigh`, `memoryLow`, `limitMemlock`, `oomScoreAdjust`) and `render`/`video` supplementary groups.
-- [`nix/devshell.nix`](../nix/devshell.nix): Development shell with `cmake`, `ninja`, `ccache`, unified `rocmPackages` toolkit, `zstd`, `python3`, `amdgpu_top`, `fio`, `gdb`, and `nixfmt`.
+- [`nix/devshell.nix`](../nix/devshell.nix): Development shell with `cmake`, `ninja`, `ccache`, build-time AOT HIP toolchain (`hipHeaders` + `rocm-device-libs` + Clang/LLD), `zstd`, `python3`, `amdgpu_top`, `fio`, `gdb`, and `nixfmt`.
 
 ---
 
 ## Standalone Usage
 
 ```bash
-# Build qwen4-engine (defaults to gfx1103)
+# Build zero-ROCm qwen4-engine (defaults to gfx1103, useKfd = true)
 nix build
 
-# Override target architecture or HIP parallelism
+# Override target architecture or HIP compile concurrency
 nix build --impure --expr '
   let f = builtins.getFlake (toString ./.);
   in f.packages.x86_64-linux.qwen4-engine.override {
@@ -34,9 +35,8 @@ nix fmt
 
 # Enter development shell for fast incremental builds with ccache + Ninja
 nix develop
-cmake -S engine -B build/engine -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -Damd_comgr_DIR="$AMD_COMGR_DIR"
-cmake --build build/engine -j
+cmake -S engine -B build/engine -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/engine -j2
 ctest --test-dir build/engine --output-on-failure
 ```
 
@@ -46,7 +46,7 @@ ctest --test-dir build/engine --output-on-failure
 
 ### 1. Add the flake input in `nixos-config/flake.nix`
 
-Match the existing `follows` pattern in `/nixos-config/flake.nix`:
+Match the existing `follows` pattern in `nixos-config/flake.nix`:
 
 ```nix
 {
@@ -55,7 +55,7 @@ Match the existing `follows` pattern in `/nixos-config/flake.nix`:
     # ... existing inputs ...
 
     qwen4-780m = {
-      url = "github:<owner>/qwen4-780m"; # or "path:/path/to/qwen4-780m" during local dev
+      url = "github:michaelpoluektov/radeon-slop-engine";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -87,12 +87,12 @@ If you also want `pkgs.qwen4-engine` available everywhere via the overlay, add `
 
 ### 2. Wire into `nixos-config/hosts/thinkpad/configuration.nix`
 
-`hosts/thinkpad/configuration.nix` already configures the host prerequisites for ThinkPad P14s AMD Gen 5:
+Host prerequisites for ThinkPad P14s AMD Gen 5:
 - Kernel TTM/IOMMU parameters: `ttm.pages_limit=6291456`, `ttm.page_pool_size=6291456`, `iommu=pt` (24 GiB GTT ceiling).
 - Memory locking ceiling: `security.pam.loginLimits` (`memlock` = `25165824` KiB) and `systemd.services."user@".serviceConfig.LimitMEMLOCK = "24G"`.
-- User groups: `users.users.michael.extraGroups = [ "render" "video" ];`.
+- User groups: `users.users.<user>.extraGroups = [ "render" "video" ];` (for `/dev/kfd` and `/dev/dri/renderD128`).
 
-#### Option A: Install the binary only (for interactive/harness subprocess runs)
+#### Option A: Install the binary only (or consume via `chardx` / `services.qwen4-harness`)
 
 ```nix
 { inputs, pkgs, ... }:
@@ -123,7 +123,7 @@ If you also want `pkgs.qwen4-engine` available everywhere via the overlay, add `
     mtpPath = "/var/lib/qwen4-engine/Qwen4-35B-A3B-MTP.strata";
     visionPath = "/var/lib/qwen4-engine/Qwen4-35B-A3B-Vision.strata";
 
-    # Compact-v3 tuned defaults (~75% of 27.05 GiB OS RAM with 4 GiB BIOS VRAM carveout;
+    # Compact-v3 defaults (within 75% of 27.05 GiB OS RAM with 4 GiB BIOS VRAM carveout;
     # raise to 19456-22528 MiB if lowering BIOS UMA carveout to 512 MiB or using a larger checkpoint)
     poolMib = 18432;
     kvFormat = "int8";
@@ -145,8 +145,8 @@ If you also want `pkgs.qwen4-engine` available everywhere via the overlay, add `
     oomScoreAdjust = 200;
 
     # `autoStart` defaults to false because `qwen4-engine --serve` uses stdin/stdout
-    # line IPC; set `execStart` + `autoStart = true` once a harness daemon wraps it,
-    # or launch the harness inside the slice with `systemd-run --slice=qwen4-engine.slice`.
+    # line IPC; set `execStart` + `autoStart = true` to wrap a harness daemon,
+    # or use `services.qwen4-harness` from the chardx flake.
     # readWritePaths = [ "/var/cache/qwen4-engine" ];
   };
 }

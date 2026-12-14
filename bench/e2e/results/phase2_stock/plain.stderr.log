@@ -1,5 +1,0 @@
-model Qwen4-35B-A3B-Compact tier compact format strata_v1.2 geometry q4_lite, 894 trunk tensors
-PLE table IQ4_NL: 160003086 rows
-q4lite: mixers state arena 582.6 MiB for 1 slot(s)
-experts: 4946 in VRAM (6.41 GiB), 5294 in pinned host memory (4.93 GiB), ranked by STRP profile; card free before 7.03 GiB
-q4lite: trunk 2.77 GiB, experts 11.34 GiB, 40 layers, load 42.5 s, packed S8 copies 0.00 GiB

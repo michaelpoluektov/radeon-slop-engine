@@ -1,8 +1,0 @@
-strata-q4-lite: note: VRAM reserve 1000 -> 1493 MiB for the MTP drafter (prefill chunk 1024, context 20480, 1 slot)
-model Qwen4-35B-A3B-Compact tier compact format strata_v1.2 geometry q4_lite, 894 trunk tensors
-PLE table IQ4_NL: 160003086 rows
-q4lite: mixers state arena 582.6 MiB for 1 slot(s)
-experts: 9007 in VRAM (10.29 GiB), 1233 in pinned host memory (1.04 GiB), ranked by STRP profile; card free before 11.75 GiB
-q4lite: trunk 2.77 GiB, experts 11.34 GiB, 40 layers, load 36.7 s, packed S8 copies 0.00 GiB
-MTP: weights 203.4 MiB (fp32), experts 254 MiB, scratch + KV 489 MiB, load 1.3 s
-q4-lite: host drafts on (lookup min match 4, max window 16, numeric digit0 -1)

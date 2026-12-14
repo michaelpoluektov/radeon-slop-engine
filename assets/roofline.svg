@@ -70,22 +70,22 @@
 <line x1="472.2" y1="73.9" x2="472.2" y2="364" stroke="#d0d7de" stroke-width="1" stroke-dasharray="2,3"/>
 <text x="467.2" y="357.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#6e7781">ridge 156 FLOPs/B</text>
 <text x="258.4" y="204.0" transform="rotate(-33.05 258.4 204.0)" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#1f2328">DDR5-5600 iGPU read: 80.0 GB/s</text>
-<line x1="128.1" y1="305.5" x2="135.1" y2="315.5" stroke="#8c959f" stroke-width="0.9"/>
-<circle cx="128.1" cy="305.5" r="4.6" fill="#0969da" stroke="#ffffff" stroke-width="1.5"/>
-<text x="138.1" y="321.5" text-anchor="start" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#1f2328" stroke="#fafafa" stroke-width="3" paint-order="stroke">Plain B=1 decode</text>
-<text x="138.1" y="334.0" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a" stroke="#fafafa" stroke-width="3" paint-order="stroke">23.3 tok/s (86% BW)</text>
-<line x1="172.0" y1="291.3" x2="181.0" y2="287.3" stroke="#8c959f" stroke-width="0.9"/>
-<circle cx="172.0" cy="291.3" r="4.6" fill="#0969da" stroke="#ffffff" stroke-width="1.5"/>
-<text x="184.0" y="283.3" text-anchor="start" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#1f2328" stroke="#fafafa" stroke-width="3" paint-order="stroke">Parallel B=2 decode</text>
-<text x="184.0" y="295.8" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a" stroke="#fafafa" stroke-width="3" paint-order="stroke">30.7 tok/s agg (65% BW)</text>
+<line x1="128.1" y1="307.3" x2="135.1" y2="317.3" stroke="#8c959f" stroke-width="0.9"/>
+<circle cx="128.1" cy="307.3" r="4.6" fill="#0969da" stroke="#ffffff" stroke-width="1.5"/>
+<text x="138.1" y="323.3" text-anchor="start" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#1f2328" stroke="#fafafa" stroke-width="3" paint-order="stroke">Plain B=1 decode</text>
+<text x="138.1" y="335.8" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a" stroke="#fafafa" stroke-width="3" paint-order="stroke">22.5 tok/s (83% BW)</text>
+<line x1="172.0" y1="282.9" x2="181.0" y2="278.9" stroke="#8c959f" stroke-width="0.9"/>
+<circle cx="172.0" cy="282.9" r="4.6" fill="#0969da" stroke="#ffffff" stroke-width="1.5"/>
+<text x="184.0" y="274.9" text-anchor="start" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#1f2328" stroke="#fafafa" stroke-width="3" paint-order="stroke">Parallel B=2 decode</text>
+<text x="184.0" y="287.4" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a" stroke="#fafafa" stroke-width="3" paint-order="stroke">36.2 tok/s agg (77% BW)</text>
 <line x1="458.4" y1="128.7" x2="449.4" y2="156.7" stroke="#8c959f" stroke-width="0.9"/>
 <circle cx="458.4" cy="128.7" r="4.6" fill="#bf3989" stroke="#ffffff" stroke-width="1.5"/>
 <text x="446.4" y="162.7" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#1f2328" stroke="#fafafa" stroke-width="3" paint-order="stroke">Prefill 4K MoE</text>
 <text x="446.4" y="175.2" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a" stroke="#fafafa" stroke-width="3" paint-order="stroke">4.31 TFLOPS (32 tok/exp)</text>
-<line x1="530.5" y1="124.6" x2="533.5" y2="156.6" stroke="#8c959f" stroke-width="0.9"/>
-<circle cx="530.5" cy="124.6" r="4.6" fill="#cf222e" stroke="#ffffff" stroke-width="1.5"/>
+<line x1="530.5" y1="122.6" x2="533.5" y2="156.6" stroke="#8c959f" stroke-width="0.9"/>
+<circle cx="530.5" cy="122.6" r="4.6" fill="#cf222e" stroke="#ffffff" stroke-width="1.5"/>
 <text x="530.5" y="162.6" text-anchor="middle" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#1f2328" stroke="#fafafa" stroke-width="3" paint-order="stroke">Prefill 4K E2E</text>
-<text x="530.5" y="175.1" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a" stroke="#fafafa" stroke-width="3" paint-order="stroke">785 tok/s (4.67 TFLOPS)</text>
+<text x="530.5" y="175.1" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a" stroke="#fafafa" stroke-width="3" paint-order="stroke">816 tok/s (4.85 TFLOPS)</text>
 <line x1="573.3" y1="93.7" x2="562.3" y2="97.7" stroke="#8c959f" stroke-width="0.9"/>
 <circle cx="573.3" cy="93.7" r="4.6" fill="#1a7f37" stroke="#ffffff" stroke-width="1.5"/>
 <text x="559.3" y="93.7" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#1f2328" stroke="#fafafa" stroke-width="3" paint-order="stroke">Dense S8_K WMMA</text>

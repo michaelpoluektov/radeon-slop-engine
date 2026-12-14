@@ -1,7 +1,8 @@
-# Zero-ROCm Direct `/dev/kfd` + HSA AQL + AOT `.hsaco` Runtime Blueprint
+# Zero-ROCm Direct `/dev/kfd` + HSA AQL + AOT `.hsaco` Runtime Design
 
-**Target:** `qwen4-engine` on AMD Radeon 780M (`gfx1103`, RDNA 3 APU, 12 CUs / 6 WGPs, 27.05 GiB UMA DDR5-5600, Linux 7.3.8, KFD 1.23)  
-**Verified Reference PoC:** [refs/kfd_poc/kfd_hip_poc.cpp](../refs/kfd_poc/kfd_hip_poc.cpp) & [refs/kfd_poc/test_poc.cu](../refs/kfd_poc/test_poc.cu)
+> **Status: Implemented & Default (`-DQ4_USE_KFD=ON`).** Shipped in `engine/src/kfd/` across commits `f94bd3a` (Phase 1 core KFD/AQL runtime), `68607fa` (default `Q4_USE_KFD=ON`, `AMDKFD_IOC_WAIT_EVENTS` IRQ wait, parameterized AQL replay, zero-ROCm Nix closure), and `3e39aff` (lazy AQL queues + `B=2..16` parameterized AQL replay); further slimmed in `898c6b8` (`4.6 MB` binary, `1.57 MB` `.hip_fatbin`, strictly 5 `DT_NEEDED` libs: `libzstd`, `libstdc++`, `libm`, `libgcc_s`, `libc`). See [BENCHMARK.md](BENCHMARK.md) for current measurements and pre-KFD commit pointers (`59f1f00`).
+
+**Target:** `qwen4-engine` on AMD Radeon 780M (`gfx1103`, RDNA 3 APU, 12 CUs / 6 WGPs, 27.05 GiB UMA DDR5-5600, Linux 7.3.8, KFD 1.23)
 
 ---
 
@@ -246,8 +247,8 @@ Tested cleanly with `env -u ROCM_PATH -u HIP_PATH -u HIP_CLANG_PATH -u HIP_DEVIC
 | Phase | Scope | Verification Gate |
 |---|---|---|
 | **Phase 1: Core `libq4_kfd.a`** | Implement `engine/src/kfd/{kfd_device,kfd_elf,kfd_queue,kfd_graph,kfd_hip_api}.cpp` + `kfd_blit.cu` (45 symbols, GTT 2 MiB allocator, on-demand gfx1103 scratch, AGENT/SYSTEM fence tracking, fork-join graph capture/replay, KFD interrupt event wait). Wire `Q4_USE_KFD` option in `engine/CMakeLists.txt`. | `ldd qwen4-engine` shows **7 libs / zero ROCm**; `ctest` including `q4_mem_pool_test` passes 100%; standalone unit tests pass for scratch, dynamic LDS, fork-join graph, and D2D/H2D/D2H async blit. |
-| **Phase 2: Full Engine Parity** | Run `qwen4-engine` with `Compact-v3` weights (`--mtp-q4-selftest`, `harness_roundtrip_test.py`, vision encode, multi-slot batching `parallel2`, MTP `--spec 2 --lookup 4`). | Exact greedy token parity vs `baseline_pre_kfd` ROCm baseline; zero GPU faults (`dmesg` clean), `untracked_allocs=0`. |
-| **Phase 3: Perf & Memory Audit** | Run `bench_qwen4.py` (`plain`, `mtp_spec2`, `parallel2`, `prefill_4k`, `decode_1k`) and compare against `baseline_pre_kfd`. | ≥ 100% decode & prefill tok/s parity (0% perf loss; expected small win on decode graph launch overhead) and **≥ 150 MiB lower process RSS / PSS**. |
+| **Phase 2: Full Engine Parity** | Run `qwen4-engine` with `Compact-v3` weights (`--mtp-q4-selftest`, `harness_roundtrip_test.py`, vision encode, multi-slot batching `parallel2`, MTP `--spec 2 --lookup 4`). | Exact greedy token parity vs pre-KFD ROCm baseline (`59f1f00`); zero GPU faults (`dmesg` clean), `untracked_allocs=0`. |
+| **Phase 3: Perf & Memory Audit** | Run `bench_qwen4.py` (`plain`, `mtp_spec2`, `parallel2`, `prefill_4k`, `decode_1k`) and compare against pre-KFD ROCm baseline (`59f1f00`). | ≥ 100% decode & prefill tok/s parity (0% perf loss; lower decode graph launch overhead) and ≥ 150 MiB lower process RSS / PSS (see [BENCHMARK.md](BENCHMARK.md)). |
 | **Phase 4: Minimal Nix Flake** | Update `nix/package.nix` and `nix/devshell.nix` to use `hipHeaders` + `clang` + `lld` + `rocm-device-libs` in `nativeBuildInputs` only; remove `clr`/`comgr`/`rocm-runtime`/`rocm-cmake` from runtime closure. | `nix build` succeeds in pure sandbox; `nix path-info -r ./result` contains **zero** ROCm/LLVM/X11/OpenGL store paths. |
 
 ### Key Risks & Mitigations

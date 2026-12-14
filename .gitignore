@@ -1,6 +1,8 @@
 refs/
 build/
+bench/e2e/results/
 .bench_*.bin
 __pycache__/
 *.pyc
+
 
