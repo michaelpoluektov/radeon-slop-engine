@@ -78,18 +78,15 @@ stdenv.mkDerivation (finalAttrs: {
     export HIP_CLANG_PATH="${rocmPackages.clr.hipClangPath}"
     export HIP_DEVICE_LIB_PATH="${rocmPackages.rocm-device-libs}/amdgcn/bitcode"
     export CMAKE_PREFIX_PATH="${rocmToolkit}''${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+    cmakeFlagsArray+=(
+      "-DCMAKE_HIP_FLAGS=--rocm-path=${rocmToolkit} --rocm-device-lib-path=${rocmPackages.rocm-device-libs}/amdgcn/bitcode"
+    )
   '';
 
   cmakeFlags = [
     (lib.cmakeFeature "CMAKE_BUILD_TYPE" "Release")
     (lib.cmakeFeature "CMAKE_HIP_COMPILER" "${rocmPackages.clr.hipClangPath}/clang++")
     (lib.cmakeFeature "CMAKE_HIP_COMPILER_ROCM_ROOT" "${rocmToolkit}")
-    (lib.cmakeFeature "CMAKE_HIP_FLAGS" (
-      lib.concatStringsSep " " [
-        "--rocm-path=${rocmToolkit}"
-        "--rocm-device-lib-path=${rocmPackages.rocm-device-libs}/amdgcn/bitcode"
-      ]
-    ))
     (lib.cmakeFeature "Q4_HIP_ARCH" hipArch)
     (lib.cmakeFeature "GPU_TARGETS" hipArch)
     (lib.cmakeFeature "amd_comgr_DIR" "${rocmPackages.rocm-comgr}/lib/cmake/amd_comgr")
