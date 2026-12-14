@@ -37,9 +37,10 @@ Target and measurement platform: **ThinkPad P14s AMD Gen 5** (Linux 7.3.8, direc
   - **NVMe-only (`0 B` RAM idle):** `PLE-Q4.gguf` (`11.52 GB`, `--ple-io direct`), `embed_tokens` (`520 MiB`, `--embed-io disk` with fixed `8.2 MiB` 4096-row LRU), and `Vision.strata` (`893 MB`, loaded into transient pool during image encode and freed immediately after; `vision_mib=0` idle).
   - Recommended `--pool-mib` ceiling for Compact-v3 (MTP + up to 64K KV + 2 slots + transient Vision): `18432` (`18 GiB`, within 75% of `27.05 GiB` OS RAM).
 - **Power & compute limits (quiet `Performance` profile):**
-  - Plain `B=1` decode reads `2.97 GB/tok` empirically (`426.8 MB` hot-weighted experts vs `378.1 MB` uniform, `AI ≈ 2.02 FLOPs/B`), sustaining `~81%` of the `80.0 GB/s` DDR5-5600 read ceiling (`38.2 W / 2663 MHz` cool PPT; `32.3 W / 2532 MHz` long-run STAPM).
-  - Tuned `B=1` MTP (`--spec 3 --mtp-conf 0.50 --lookup 4 --lookup-max-t 6`) reaches `35.7 tok/s` (`1K–8K` real agent turns, `31.2 tok/s` incl. `33K`) at `30.8 W / 2258 MHz` STAPM (`~1.17–1.45 tok/J`, `~1.8×` better energy efficiency than plain decode).
-  - Prefill (`chunk = 1024`) saturates the `40 W` APU PPT cap (`40.2 W`), settling SCLK from `2700 MHz` to `2326 MHz` (`13.86 TFLOPS` sustained WMMA ceiling, ridge `173 FLOPs/B`; `2240 MHz` median on `16K` prefill). Dense `S8_K` WMMA kernels reach `8.50 TOPS` (`61%` of sustained PPT peak; remaining cycles are per-64-element scale dequant ALU and LDS barriers). Routed MoE (`32 tok/expert` avg, `AI ≈ 131 FLOPs/B`) is split between the `~152 ms/chunk` DDR5 weight-read floor (`12.18 GB / 80 GB/s`) and per-64-group dequant+WMMA.
+  - Plain `B=1` decode reads `2.97 GB/tok` empirically (`426.8 MB` hot-weighted experts vs `378.1 MB` uniform, `AI ≈ 2.02 FLOPs/B`), sustaining `~82%` of the `80.0 GB/s` DDR5-5600 read ceiling (`38.2 W / 2663 MHz` cool PPT; `32.3 W / 2532 MHz` long-run STAPM).
+  - Under realistic expert routing (`26.3` / `31.4` unique experts/layer), `M=6` and `M=8` speculative verify windows run in `76.7 ms` (`51.3 GB/s`, `64%` BW) and `90.4 ms` (`46.4 GB/s`, `58%` BW). Tuned `B=1` MTP (`--spec 3 --mtp-conf 0.50 --lookup 4 --lookup-max-t 6|8`) reaches `36.8–37.0 tok/s` on `1K–8K` real coding-agent turns (`49.1 / 61.8 tok/s` on realistic `T=1.0` `code_edit`; `~1.2–1.5 tok/J`, `~1.8×` better energy efficiency than plain decode).
+  - Cached delta prefill (`pos0 = 4096`) climbs monotonically across the bandwidth-to-compute knee from `137 tok/s` at `N=16` (`0.83 TFLOPS`, `52%` BW) to `438 tok/s` at `N=128` (`2.63 TFLOPS`) and `678 tok/s` at `N=512` (`4.07 TFLOPS`), with zero power-of-2 dispatch cliffs.
+  - Full prefill (`chunk = 1024`) saturates the `40 W` APU PPT cap (`40.2 W`), settling SCLK from `2700 MHz` to `2326 MHz` (`13.86 TFLOPS` sustained WMMA ceiling, ridge `173 FLOPs/B`; `2240 MHz` median on `16K` prefill). Dense `S8_K` WMMA kernels reach `8.50 TOPS` (`61%` of sustained PPT peak; remaining cycles are per-64-element scale dequant ALU and LDS barriers). Routed MoE (`32 tok/expert` avg, `AI ≈ 131 FLOPs/B`) is split between the `~152 ms/chunk` DDR5 weight-read floor (`12.18 GB / 80 GB/s`) and per-64-group dequant+WMMA.
 
 ---
 
@@ -51,15 +52,15 @@ Measured on a quiet `Performance`-profile `40 W` PPT envelope with `Qwen4-35B-A3
 
 | Workload | Measured | Physical Limit | Notes |
 | --- | ---: | ---: | --- |
-| Plain `B=1` decode (`short_code` / `3K real` / `4K`) | **21.8 / 21.8 / 22.0 tok/s** | 26.9 tok/s | Single-doorbell AQL graph replay; ~81% DDR5-5600 SOL (`20.7 tok/s` sampled `1K–33K` agent) |
-| **Tuned MTP `B=1` (real agent, `T=1.0, top_p=0.95, top_k=20`)** | **35.7 tok/s (`1K–8K`) / 31.2 tok/s (all `1K–33K`)** | — | Trace-derived optimal `--spec 3 --mtp-conf 0.50 --lookup 4 --lookup-max-t 6` (`1.51×–1.72×` vs plain, `+11.9%` vs ungated `K=2, l=4, M=8`) |
-| Tuned MTP `B=1` (greedy fixtures: `code` / `math` / `edit` / `4K`) | **36.3 / 37.8 / 53.2 / 37.7 tok/s** | — | 32K Q4 head + `N=8` verify cliff fix + pooled GPU sampler + sampled `win_ple_split`; opt-in Sec 2 head via `--mtp-screen` (`code_edit` reaches `59.2 tok/s` with `--lookup-max-t 8`) |
-| Parallel `B=2` decode (`2×8K`, short / real `3K×2K`) | **36.6 / 35.1 tok/s agg** | 45.6 tok/s agg | Parameterized `B=2` AQL graph replay + grouped Q8 MoE dedup (`77%–80%` SOL; projected `B=2 + MTP`: `~38.5–39.7 tok/s agg` at `T=1.0`) |
-| Prefill `1K` / `4K` / `16K` | **788 / 821 / 727 tok/s** | ~2,770 tok/s raw WMMA | TTFT: `1.30 s` / `4.99 s` / `22.53 s` (`40.2 W` Performance PPT, `2326 MHz` SCLK) |
-| Cached turn-2 prefill (`4,108` reused) | **426–439 tok/s** | — | Prefix KV reuse + delta prefill (`0.53–0.54 s` TTFT) |
-| Cold load to `READY` | **8.6–9.6 s** | ~4.4 s NVMe read | 4T `O_DIRECT` into `WeightsNonCoherent` + monotonic `LOAD_PROGRESS` IPC |
+| Plain `B=1` decode (`short_code` / `code_edit` / `1K`) | **21.9 / 22.4 / 22.1 tok/s** | 26.9 tok/s | Single-doorbell AQL graph replay + concurrent projection dispatch; ~82% DDR5-5600 SOL (`45.7 ms/step` at `3K` ctx) |
+| **Tuned MTP `B=1` (`M=6` / `M=8`, real `T=1.0, top_p=0.95, top_k=20`)** | **36.8 / 37.0 tok/s** *(agent)* · **35.4 / 36.8 tok/s** *(suite)* | — | `--spec 3 --mtp-conf 0.50 --lookup 4 --lookup-max-t 6\|8`; verify `76.7 / 90.4 ms` (`64% / 58%` BW); `code_edit` reaches **`49.1 / 61.8 tok/s`** at `T=1.0` (`67.6` w/ `K=2, M=8`) |
+| Tuned MTP `B=1` (greedy fixtures: `math` / `edit` / `1K` / `4K`) | **41.9 / 64.4 / 34.2 / 38.4 tok/s** *(`M=6`)* | — | With `M=8`, `code_edit` reaches **`73.3 tok/s`** (`N>=5` BF16 WMMA MoE + barrier-free AQL dispatch + 32K Q4 head + pooled GPU sampler; opt-in Sec 2 head via `--mtp-screen`) |
+| Parallel `B=2` decode (`2×8K`, short / real `3K×2K`) | **36.6 / 35.1 tok/s agg** | 45.6 tok/s agg | Parameterized `B=2` AQL graph replay + grouped Q8 MoE dedup (`77%–80%` SOL; projected `B=2 + MTP`: **`~40.2–41.5 tok/s agg`** at `T=1.0`) |
+| **Cached delta prefill (`pos0 = 4096`, `N = 16 / 32 / 64 / 128 / 256 / 512`)** | **137 / 204 / 298 / 438 / 558 / 678 tok/s** | `80 GB/s` → `13.86 TFLOPS` | `116.7 / 157.2 / 214.9 / 292.3 / 459.2 / 755.4 ms`; 100% strictly monotonic across arbitrary non-pow2 sizes (`cached_turn2` `231` new tok: **`485 tok/s`**, `0.48 s` TTFT) |
+| Full prefill `1K` / `4K` / `16K` | **821 / 826 / 721 tok/s** | ~2,770 tok/s raw WMMA | TTFT: `1.25 s` / `4.96 s` / `22.74 s` (`short_code` `72` tok: **`326 tok/s`**, `0.22 s` TTFT; `40.2 W` PPT, `2326 MHz` SCLK) |
+| Cold load to `READY` | **8.6–9.4 s** | ~4.4 s NVMe read | 4T `O_DIRECT` into `WeightsNonCoherent` + monotonic `LOAD_PROGRESS` IPC |
 
-**Recommended speculative CLI flags (`B=1`):** `--mtp Qwen4-35B-A3B-MTP.strata --spec 3 --mtp-conf 0.50 --lookup 4 --lookup-max-t 6` (derived from `7,026` real multi-turn coding-agent tokens at default sampling `temp=1.0, top_p=0.95, top_k=20`; see [docs/BENCHMARK.md](docs/BENCHMARK.md) for the full empirical expert-sharing, acceptance-curve, and `B=2` analysis).
+**Recommended speculative CLI flags (`B=1`):** `--mtp Qwen4-35B-A3B-MTP.strata --spec 3 --mtp-conf 0.50 --lookup 4 --lookup-max-t 8` (or `--lookup-max-t 6` for minimal tail latency; with `N >= 5` BF16 WMMA MoE + barrier-free KFD AQL dispatch cutting `N=8` verify latency by `-15.5%` to `90.4 ms`, `M=8` now matches `M=6` on general prose at `~37 tok/s` while gaining `+26%` on `T=1.0` code editing; see [docs/BENCHMARK.md](docs/BENCHMARK.md) for the full empirical study).
 
 ### Accuracy
 
@@ -67,7 +68,7 @@ Teacher-forced evaluation on 192 positions (`code_edit`, `prefill_1k`, `prefill_
 
 | Build | `avg_nll` | Perplexity | Mean KL | Max KL | Top-1 Match | NaN |
 | --- | ---: | ---: | ---: | ---: | ---: | :---: |
-| `qwen4-engine` (`--chunk 1024 --kv int8`) | **`3.6589`** | **`38.82`** | `0.2453` | `9.050` | `85.94%` | `false` |
+| `qwen4-engine` (`--chunk 1024 --kv int8`) | **`3.7541`** | **`42.70`** | **`0.1879`** | **`8.085`** | **`88.02%`** | `false` |
 
 `prefill_16k` needle retrieval passes (`expect_ok=true`); lossless GPU rejection sampling runs on all speculative windows; KV/GDN save/load roundtrip (`32/32`), CoW `SLOT_FORK` / `SLOT_TRUNCATE` (`16/16`), and reverse load (`8/8`) are 100% bit-identical.
 
