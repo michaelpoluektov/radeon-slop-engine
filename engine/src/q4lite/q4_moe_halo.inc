@@ -174,65 +174,6 @@ __device__ __forceinline__ void grp_q8_ch4_run(const uint8_t* wbase, int base_ro
     }
 }
 
-// Bucket-specialized grouped Q8 kernel (NT_MAX = 1, 2, 4, 8; zero LDS touches / barriers for codes 2..6, 8).
-// Reads a contiguous bucket slice [tile_off .. tile_off + my_ntiles - 1] from LPT-sorted q8_tile_*.
-template <bool DN, int NT_MAX, int NT_MIN, int UNR = 1>
-__global__ void __launch_bounds__(128) k_grp_q8_bucket(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base,
-                                                       const uint8_t* const* __restrict__ slab_ptrs, const int* __restrict__ perm,
-                                                       const int* __restrict__ q8_tile_e, const int* __restrict__ q8_tile_off,
-                                                       const int* __restrict__ q8_tile_cnt, const int* __restrict__ q8_ntiles,
-                                                       int bucket_idx, int top_k, int rows, int K, int I,
-                                                       const Q8Blk* __restrict__ act_q8, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
-    // q8_ntiles layout: [0]=total, [1]=b0(cnt==1), [2]=b1(cnt==2), [3]=b2(3..4), [4]=b3(5..8)
-    // LPT order in q8_tile_*: [b3][b2][b1][b0]
-    int b_cnt = 0, b_base = 0;
-    if (bucket_idx == 3) {
-        b_cnt = q8_ntiles[4];
-        b_base = 0;
-    } else if (bucket_idx == 2) {
-        b_cnt = q8_ntiles[3];
-        b_base = q8_ntiles[4];
-    } else if (bucket_idx == 1) {
-        b_cnt = q8_ntiles[2];
-        b_base = q8_ntiles[4] + q8_ntiles[3];
-    } else {
-        b_cnt = q8_ntiles[1];
-        b_base = q8_ntiles[4] + q8_ntiles[3] + q8_ntiles[2];
-    }
-    const int lt = static_cast<int>(blockIdx.y);
-    if (lt >= b_cnt) return;
-    const int tile = b_base + lt;
-    const int e = q8_tile_e[tile];
-    const int start = q8_tile_off[tile];
-    const int cnt = q8_tile_cnt[tile];
-    const int e_glob = layer_base + e;
-    const ExpertDesc d = desc[e_glob];
-    const uint8_t* slab = slab_ptrs ? slab_ptrs[e_glob] : (sec4 + d.off);
-    if (!slab) return;
-
-    __shared__ __align__(16) uint32_t s_tab[512];
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int code = DN ? d.dn_code : d.gu_code;
-    const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
-    const int base_row = static_cast<int>(blockIdx.x) * 32 + warp * 2;
-    const int nsb = K >> 8, ngr = K >> 6;
-
-    dispatch_code(code, [&](auto cc) {
-        constexpr int C = decltype(cc)::value;
-        const uint32_t* tab = nullptr;
-        if constexpr (C == 7) {
-            reinterpret_cast<uint4*>(s_tab)[tid] = reinterpret_cast<const uint4*>(e8p)[tid];
-            __syncthreads();
-            tab = s_tab;
-        } else if constexpr (C == 1) {
-            reinterpret_cast<uint4*>(s_tab)[tid] = reinterpret_cast<const uint4*>(g_trit_tab)[tid];
-            __syncthreads();
-            tab = s_tab;
-        }
-        grp_q8_ch4_run<C, DN, NT_MAX, NT_MIN, UNR>(wbase, base_row, rows, nsb, ngr, act_q8, perm, start, cnt, top_k, lane, tab, out);
-    });
-}
-
 // Unified single-launch LPT-ordered grouped Q8 kernel (zero inter-bucket pipeline drains!).
 // Processes all tiles in [0 .. q8_ntiles[0] - 1] (or ONLY cnt < 8 tiles when ONLY_LT8=true for hybrid prefill).
 template <bool DN, bool ONLY_LT8 = false>
@@ -286,30 +227,13 @@ __global__ void __launch_bounds__(128) k_grp_q8_unified(const uint8_t* __restric
     });
 }
 
-// Launch helper for grouped Q8 verify:
-// Mode 0 (default): single-launch LPT-sorted k_grp_q8_unified (zero inter-bucket GPU drains, low VGPRs).
-// Mode 1 (STRATA_Q4_GRP_SPLIT=1): separate per-bucket launches (cnt==1, cnt==2, 3..4, 5..8) for A/B tuning.
+// Launch helper for grouped Q8 verify (single-launch LPT-sorted k_grp_q8_unified, zero inter-bucket drains).
 template <bool DN>
 inline void launch_grouped_q8_gfx11(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base,
                                     const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, int I,
                                     const Q8Blk* act_q8, float* out, cudaStream_t s) {
-    static const int split_mode = []() {
-        const char* e = std::getenv("STRATA_Q4_GRP_SPLIT");
-        return (e && e[0] == '1') ? 1 : 0;
-    }();
     const int gx = (rows + 31) / 32;
     const uint32_t* e8p = e8p_dev();
-    if (split_mode == 1) {
-        const int m0 = std::min(w.max_tiles, P);
-        const int m1 = std::min(w.max_tiles, P / 2);
-        const int m2 = std::min(w.max_tiles, P / 3);
-        const int m3 = std::min(w.max_tiles, P / 5);
-        if (m3 > 0) k_grp_q8_bucket<DN, 8, 5, 1><<<dim3(gx, m3), 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.q8_tile_e, w.q8_tile_off, w.q8_tile_cnt, w.q8_ntiles, 3, top_k, rows, K, I, act_q8, out, e8p);
-        if (m2 > 0) k_grp_q8_bucket<DN, 4, 3, 1><<<dim3(gx, m2), 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.q8_tile_e, w.q8_tile_off, w.q8_tile_cnt, w.q8_ntiles, 2, top_k, rows, K, I, act_q8, out, e8p);
-        if (m1 > 0) k_grp_q8_bucket<DN, 2, 2, 1><<<dim3(gx, m1), 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.q8_tile_e, w.q8_tile_off, w.q8_tile_cnt, w.q8_ntiles, 1, top_k, rows, K, I, act_q8, out, e8p);
-        if (m0 > 0) k_grp_q8_bucket<DN, 1, 1, 2><<<dim3(gx, m0), 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.q8_tile_e, w.q8_tile_off, w.q8_tile_cnt, w.q8_ntiles, 0, top_k, rows, K, I, act_q8, out, e8p);
-        return;
-    }
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / 8 + w.n_exp + 1));
     k_grp_q8_unified<DN, false><<<dim3(gx, max_tiles), 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm,
                                                                      w.q8_tile_e, w.q8_tile_off, w.q8_tile_cnt, w.q8_ntiles,

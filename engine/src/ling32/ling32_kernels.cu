@@ -16,9 +16,6 @@
 #include <cstdlib>
 
 namespace strata::ling32::gpu {
-int g_w2_nt = [] { const char* e = std::getenv("STRATA_L32_W2_NT"); return e ? std::atoi(e) : 0; }();
-int g_w2_pack = [] { const char* e = std::getenv("STRATA_L32_W2_PACK"); return e ? std::atoi(e) : -1; }();   // AMD trunk GEMM from a coalesced repack of the S8 weights: 1 on, 0 off, -1 = by the device (on for gfx12)
-int g_w2_etn = [] { const char* e = std::getenv("STRATA_L32_W2_ETN"); return e ? std::atoi(e) : 0; }();
 
 #define L32_CHECK(call)                                                                                    \
     do {                                                                                                   \
@@ -470,27 +467,7 @@ __global__ void __launch_bounds__(128) gemv_s8p1_kernel(const int8_t* __restrict
     }
 }
 
-#if defined(STRATA_USE_HIP)
-#define W2_SUNROLL 4
-#include "ling32_wmma2.inc"
-#endif
-
 }  // namespace
-
-#if defined(STRATA_USE_HIP)
-const void* w2_split_acts(const float* x, size_t rows_n, int K, int mode, cudaStream_t s, size_t* dl, size_t* dm) {
-    return (mode & 1) ? w2_split_impl<1>(x, rows_n, K, s, dl, dm) : w2_split_impl<0>(x, rows_n, K, s, dl, dm);
-}
-void w2_reserve(cudaStream_t s) {
-    if (g_w2_pack > 0) (void)w2p_scratch(s);   // the repack scratch of the packed trunk GEMM, taken here with the other scratch (before the KV cache); nullptr = no room, the unpacked kernel is used
-    std::lock_guard<std::mutex> lk(w2_mu());
-    W2Scratch& sc = w2_map()[s];
-    if (!sc.p) {
-        sc.cap = static_cast<size_t>(1024) * 8192;
-        if (cudaMalloc(reinterpret_cast<void**>(&sc.p), w2_scratch_halves(sc.cap) * sizeof(__half)) != cudaSuccess) { std::fprintf(stderr, "ling32: no memory for the split activations\n"); std::abort(); }
-    }
-}
-#endif
 
 // ------------------------------------------------------------------------------------------------ host launchers
 void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t s) {
@@ -520,59 +497,10 @@ void gemv_s8p1(const int8_t* q, const float* ep, int rows, int K, const float* x
     launch_pdl(gemv_s8p1_kernel, dim3((rows + 3) / 4), dim3(128), 0, s, q, ep, rows, K, x, out, accumulate ? 1 : 0);
 }
 
-int g_tc_min_n = 0;   // 0: the float / dp4a GEMV always; n > 0: float activations with at least n tokens go through the tensor-core GEMM
-
-int g_tc_mode = 0;   // bit 0: split the activation in three fp16 terms (exact float); bit 1: a fresh accumulator per MMA, summed in fp32 (no long chain in the tensor core)
-
-template <int CODE, int MODE>
-static void launch_tc_mode(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
-    launch_w2<CODE, MODE>(W, rows, K, x, N, out, out_stride, accumulate, s);   // AMD: WMMA from registers (ling32_wmma2.inc)
-    return;
-#else
-    const size_t vx = volta_extra_smem();   // sm_70: the per-warp accumulator tiles of the WMMA group step
-    const size_t smem1 = 1 * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2 + 64 * 4 + vx, smem2 = 2 * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2 + 64 * 4 + vx;   // the weight stage(s), the weight tile, the hi / lo (/ mid) activation tiles
-    static_assert(1 * Stage<CODE>::kBytes + kTcM * kTcLd * 2 >= kTcN * (kTcM + 4) * 4, "epilogue tile fits the staging area (and the weight tile behind it, free by then)");
-    static std::atomic<int> pick[16] = {};   // per device: 0 unknown, 1 two stages, 2 one stage (prefer_one_stage)
-    int dev = 0;
-    cudaGetDevice(&dev);
-    dev &= 15;
-    if (!pick[dev].load()) pick[dev].store(prefer_one_stage(gemm_sk_tc_kernel<CODE, MODE, false>, smem2, gemm_sk_tc_kernel<CODE, MODE, true>, smem1, 128) ? 2 : 1);
-    const dim3 grid((rows + kTcM - 1) / kTcM, (N + kTcN - 1) / kTcN);
-    if (pick[dev].load() == 2) {
-        static std::atomic<unsigned> attr1{0};
-        if (!(attr1.load() & (1u << dev))) { set_dyn_smem(gemm_sk_tc_kernel<CODE, MODE, true>, smem1, 0, "gemm_sk_tc_kernel"); attr1.fetch_or(1u << dev); }
-        gemm_sk_tc_kernel<CODE, MODE, true><<<grid, 128, smem1, s>>>(W, rows, K, x, N, out, out_stride, accumulate ? 1 : 0);
-    } else {
-        static std::atomic<unsigned> attr2{0};
-        if (!(attr2.load() & (1u << dev))) { set_dyn_smem(gemm_sk_tc_kernel<CODE, MODE, false>, smem2, 0, "gemm_sk_tc_kernel"); attr2.fetch_or(1u << dev); }
-        gemm_sk_tc_kernel<CODE, MODE, false><<<grid, 128, smem2, s>>>(W, rows, K, x, N, out, out_stride, accumulate ? 1 : 0);
-    }
-#endif
-}
-
-template <int CODE>
-static void launch_tc_code(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
-    switch (g_tc_mode & 3) {
-    case 1: launch_tc_mode<CODE, 1>(W, rows, K, x, N, out, out_stride, accumulate, s); break;
-    case 2: launch_tc_mode<CODE, 2>(W, rows, K, x, N, out, out_stride, accumulate, s); break;
-    case 3: launch_tc_mode<CODE, 3>(W, rows, K, x, N, out, out_stride, accumulate, s); break;
-    default: launch_tc_mode<CODE, 0>(W, rows, K, x, N, out, out_stride, accumulate, s); break;
-    }
-}
-
-void gemm_sk_tc(const uint8_t* W, int code, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
-    switch (code) {
-    case 4: launch_tc_code<4>(W, rows, K, x, N, out, out_stride, accumulate, s); break;
-    case 5: launch_tc_code<5>(W, rows, K, x, N, out, out_stride, accumulate, s); break;
-    case 6: launch_tc_code<6>(W, rows, K, x, N, out, out_stride, accumulate, s); break;
-    case 8: launch_tc_code<8>(W, rows, K, x, N, out, out_stride, accumulate, s); break;
-    default: std::fprintf(stderr, "ling32: gemm_sk_tc: unknown S_K code %d\n", code); std::abort();
-    }
-}
+int g_tc_min_n = 0;   // kept for ABI compat; HIP dense prefill uses q4_moe INT8 WMMA (dense_gemm)
+int g_tc_mode = 0;
 
 void gemv_sk(const uint8_t* W, int code, int rows, int K, const void* act, bool act_q8, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
-    if (!act_q8 && g_tc_min_n > 0 && N >= g_tc_min_n && (K & 255) == 0) { gemm_sk_tc(W, code, rows, K, static_cast<const float*>(act), N, out, out_stride, accumulate, s); return; }
     switch (code) {
     case 2: launch_gemv_code<2>(W, rows, K, act, act_q8, N, out, out_stride, accumulate, s); break;
     case 3: launch_gemv_code<3>(W, rows, K, act, act_q8, N, out, out_stride, accumulate, s); break;

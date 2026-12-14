@@ -97,39 +97,22 @@ bool tc8_split(GroupWork& w, const float* x, size_t n_rows, int K, int ns, cudaS
 
 template <bool DN, int NS, int TN, int C>
 void tc8_run(const TcArgs& a, int min_nt = 0) {
-    static const int use_dx = std::getenv("STRATA_Q4_PF_I8_DIRX") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIRX")) : 1;
+    (void)min_nt;
     const GroupWork& wd = *a.w;
-    if (use_dx) {
-        const int c_off = DN ? 9 : 0;
-        const int gx = (a.rows + 127) / 128;
-        if (wd.use_code_lists && wd.code_tile_e && wd.code_ntiles && wd.code_cursor) {
-            const int h_cnt = wd.h_code_ntiles[c_off + C];
-            const int max_tiles_d = h_cnt >= 0 ? h_cnt : std::min(wd.max_tiles, a.P / TN + wd.n_exp + 1);
-            if (max_tiles_d > 0) {
-                static const int max_persist = std::max(48, halo_q4_mp_count() * 8);
-                const int grid_x = std::min(gx * max_tiles_d, max_persist);
-                k_i8_dirx_lds_c<C, DN, NS, TN / 16><<<static_cast<unsigned>(grid_x), 128, 0, a.s>>>(
-                    a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm,
-                    wd.code_tile_e + c_off * wd.code_stride, wd.code_tile_j + c_off * wd.code_stride, wd.code_stride,
-                    wd.exp_start, wd.exp_cnt, wd.code_ntiles + c_off, wd.code_cursor + c_off,
-                    gx, a.top_k, a.rows, a.K, a.I,
-                    reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev());
-            }
-            return;
-        }
-        const int max_tiles_d = std::min(wd.max_tiles, a.P / TN + wd.n_exp + 1);
-        const dim3 grid_d(static_cast<unsigned>(gx), static_cast<unsigned>(max_tiles_d));
-        k_i8_dirx_lds<C, DN, NS, TN / 16><<<grid_d, 128, 0, a.s>>>(
-            a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm, wd.tile_e, wd.tile_j, wd.exp_start, wd.exp_cnt, wd.ntiles,
-            a.top_k, a.rows, a.K, a.I, reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl),
-            wd.xs, a.out, e8p_dev(), min_nt);
-        return;
+    const int c_off = DN ? 9 : 0;
+    const int gx = (a.rows + 127) / 128;
+    const int h_cnt = wd.h_code_ntiles[c_off + C];
+    const int max_tiles_d = h_cnt >= 0 ? h_cnt : std::min(wd.max_tiles, a.P / TN + wd.n_exp + 1);
+    if (max_tiles_d > 0) {
+        static const int max_persist = std::max(48, halo_q4_mp_count() * 8);
+        const int grid_x = std::min(gx * max_tiles_d, max_persist);
+        k_i8_dirx_lds_c<C, DN, NS, TN / 16><<<static_cast<unsigned>(grid_x), 128, 0, a.s>>>(
+            a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm,
+            wd.code_tile_e + c_off * wd.code_stride, wd.code_tile_j + c_off * wd.code_stride, wd.code_stride,
+            wd.exp_start, wd.exp_cnt, wd.code_ntiles + c_off, wd.code_cursor + c_off,
+            gx, a.top_k, a.rows, a.K, a.I,
+            reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev());
     }
-    const size_t smem = tc8_smem_bytes<C>(NS, TN);
-    const int max_tiles = std::min(wd.max_tiles, a.P / TN + wd.n_exp + 1);
-    const dim3 grid((a.rows + kTcM - 1) / kTcM, max_tiles);
-    k_tc8<C, DN, NS, TN><<<grid, 128, smem, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm, wd.tile_e, wd.tile_j, wd.exp_start, wd.exp_cnt, wd.ntiles, a.top_k, a.rows, a.K, a.I,
-                                                    reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev());
 }
 
 template <bool DN, int NS, int TN>
@@ -163,18 +146,16 @@ bool tc8_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
     const int K = dn ? I : D;
     const int rows = dn ? D : 2 * I;
     const size_t n_rows = dn ? static_cast<size_t>(P) : static_cast<size_t>(P / top_k);
-    static const int halo_ns = halo_q4_env_sub_int("STRATA_HALO_Q4_PF_I8_NS", 1);
-    if ((halo_ns == 1 || halo_ns == 2) && halo_q4_fast()) ns = halo_ns;
+    const auto& rcfg = Q4RuntimeConfig::get();
+    if ((rcfg.halo_pf_i8_ns == 1 || rcfg.halo_pf_i8_ns == 2) && halo_q4_fast()) ns = rcfg.halo_pf_i8_ns;
 
-    static const bool bucket_moe = halo_q4_env_sub("STRATA_HALO_Q4_BUCKET_MOE", true);
-    static const int use_dx_b = std::getenv("STRATA_Q4_PF_I8_DIRX") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIRX")) : 1;
-    static const bool compact_en = []() {
-        const char* e = std::getenv("STRATA_Q4_MOE_COMPACT");
-        return !(e && e[0] == '0');
-    }();
+    const bool bucket_moe = rcfg.halo_bucket_moe;
+    static const int use_dx_b = Q4RuntimeConfig::env_int("STRATA_Q4_PF_I8_DIRX", 1);
+    const bool compact_en = rcfg.moe_compact;
 
     const int c_off = dn ? 9 : 0;
     const bool can_compact = compact_en && use_dx_b && w.n_exp <= 256 && w.code_tile_e && w.code_ntiles && w.code_cursor && desc != nullptr;
+    if (!can_compact) return false;   // caller falls back to exact scalar k_grouped (all 8 codecs)
 
     // Hybrid bucketed mode for sparse TN=16 batches (P <= 2048):
     //   cnt in 1..7  -> lean k_grp_q8_unified using pre-allocated w.q8_buf (zero untracked alloc, zero WMMA padding waste!)

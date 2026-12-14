@@ -1,7 +1,6 @@
 // src/q4lite/q4_engine.cu - see q4_engine.hpp
 #include "q4_engine.hpp"
 #include "q4_arch_switches.hpp"
-#include "q4_hc_bf16_prefill.cuh"
 
 #include "q4_glue.hpp"
 #include "q4_mixers.hpp"
@@ -10,9 +9,9 @@
 #include "q4_router.hpp"
 #include "q4_spec.hpp"
 #include "q4_halo.hpp"
-#include "q4_sublayer_mega.cuh"
 #include "q4/kfd_replay.hpp"
 #include "q4/mem_pool.hpp"
+#include "q4/runtime_config.hpp"
 #include "../harness/snapshot_io.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/core/q4_arch_switch.hpp"
@@ -219,11 +218,10 @@ struct Q4Engine::Impl {
     float *xr = nullptr, *rlog = nullptr, *rw = nullptr, *sh_a = nullptr, *sh_y = nullptr, *sg = nullptr, *gu = nullptr, *act = nullptr, *ye = nullptr;
     int* ridx = nullptr;
     float *ple_emb = nullptr, *ple_key = nullptr, *ple_kn = nullptr, *ple_qn = nullptr, *ple_val = nullptr, *ple_gv = nullptr, *ple_gvn = nullptr, *ple_gvn_pf = nullptr, *ple_hist = nullptr, *ple_tmp = nullptr;
-    // Phase 2 PR 2.4: Lifetime-aliased PLE/MoE scratch union slab (STRATA_Q4_SCRATCH_ALIAS) + BF16 HC residual (STRATA_Q4_HC_BF16)
+    // Phase 2 PR 2.4 + R3: Lifetime-aliased PLE/MoE/HC/Mixers/MTP transient scratch union slab (STRATA_Q4_SCRATCH_ALIAS)
     uint8_t* scratch_union = nullptr;
+    size_t scratch_union_bytes = 0;
     bool scratch_aliased = false;
-    uint16_t* h_bf16 = nullptr;
-    float* hc_rstd = nullptr;
     float *lg = nullptr, *xlast = nullptr;
     int* d_argmax = nullptr;
     float* ple_snap = nullptr;         // speculative window: PLE conv history before the window
@@ -338,7 +336,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     m_ = &model;
     opt = o;
     if (opt.logits_rows <= 0) opt.logits_rows = opt.max_tokens;
-    auto env_int = [](const char* name, int dflt) { const char* e = std::getenv(name); return e && e[0] ? std::atoi(e) : dflt; };
+    const auto& rcfg = Q4RuntimeConfig::get();
+    Q4RuntimeConfig::log_overrides_once();
+    auto env_int = [](const char* name, int dflt) { return Q4RuntimeConfig::env_int(name, dflt); };
 #if defined(STRATA_USE_HIP)
     constexpr int kTcDefault = 0;   // the HIP tensor-core paths are Ling's (gemv_sk g_tc_min_n), not these kernels
 #else
@@ -367,35 +367,15 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
             if (cudaGetDeviceProperties(&dp, opt.device) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0)) pf_default = 1;
         }
 #endif
-        const int all = env_int("STRATA_Q4_PF_I8", pf_default);
-        gpu::g_pf_i8_moe = slices(env_int("STRATA_Q4_PF_I8_MOE", all));
-        gpu::g_pf_i8_dense = slices(env_int("STRATA_Q4_PF_I8_DENSE", all));
+        const int all = rcfg.pf_i8_all >= 0 ? rcfg.pf_i8_all : pf_default;
+        gpu::g_pf_i8_moe = slices(rcfg.pf_i8_moe >= 0 ? rcfg.pf_i8_moe : all);
+        gpu::g_pf_i8_dense = slices(rcfg.pf_i8_dense >= 0 ? rcfg.pf_i8_dense : all);
 #if defined(STRATA_USE_HIP)
-        // HIP: with the int8 dense GEMM on, the trunk projections of prompt batches (N >= 16) take the register-direct int8 WMMA kernel (q4_moe_i8_direct.inc) instead of Ling's fp16 GEMM;
-        // STRATA_Q4_PF_I8_TRUNK=0 keeps them on Ling's (the shared expert still uses the int8 GEMM)
-        if (gpu::g_pf_i8_dense > 0 && gpu::g_dense_tc_min_n == 0 && env_int("STRATA_Q4_PF_I8_TRUNK", 1) != 0) gpu::g_dense_tc_min_n = 16;
+        if (gpu::g_pf_i8_dense > 0 && gpu::g_dense_tc_min_n == 0 && rcfg.pf_i8_trunk) gpu::g_dense_tc_min_n = 16;
 #endif
     }
     const Q4Cfg& c = model.cfg;
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
-#if defined(STRATA_USE_HIP)
-    {   // AMD wave32 WMMA (gfx11 / gfx12): the trunk projections of prompt batches go through Ling's WMMA GEMM (exact integer weights, group-scaled hi/lo activations, tc mode 2), as the Ling engine's defaults do;
-        // other AMD targets (RDNA2) keep the dp4a / float GEMV.  STRATA_Q4_TC_MIN_N=0 turns it off, n > 0 sets the batch size from which it is used.
-        cudaDeviceProp dp{};
-        if (cudaGetDeviceProperties(&dp, opt.device) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0)) {
-            const char* e = std::getenv("STRATA_Q4_TC_MIN_N");
-            ling32::gpu::g_tc_min_n = e ? std::atoi(e) : 16;
-            ling32::gpu::g_tc_mode = 2;
-            if (std::strncmp(dp.gcnArchName, "gfx12", 5) == 0) {
-                if (ling32::gpu::g_w2_nt == 0) ling32::gpu::g_w2_nt = 4;
-                if (ling32::gpu::g_w2_etn == 0) ling32::gpu::g_w2_etn = 2;
-                if (ling32::gpu::g_w2_pack < 0) ling32::gpu::g_w2_pack = 1;
-            } else {
-                ling32::gpu::g_w2_pack = 0;
-            }
-        }
-    }
-#endif
     Impl& I = *p_;
     I.scratch_from_pool = global_pool().active();
     I.V = c.V;
@@ -408,19 +388,22 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     const size_t M = opt.max_tokens, D = c.D, HD = c.hcD();
     bool has_ple_early = false;
     for (const Layer& l : model.layers) has_ple_early = has_ple_early || l.ple.present;
-    const bool use_alias = arch::scratch_alias_on() && has_ple_early;
+    const bool use_alias = arch::scratch_alias_on();
     I.scratch_aliased = use_alias;
-    bool ok = dalloc(&I.d_ids, M, "ids", err) && dalloc(&I.h, M * HD, "h", err) && dalloc(&I.hn, M * HD, "hn", err) && dalloc(&I.u, M * HD, "u", err) &&
+    bool ok = dalloc(&I.d_ids, M, "ids", err) && dalloc(&I.h, M * HD, "h", err) && dalloc(&I.hn, M * HD, "hn", err) &&
               dalloc(&I.x, M * D, "x", err) && dalloc(&I.y, M * D, "y", err) && dalloc(&I.t, M * c.hc_rank, "t", err) && dalloc(&I.raw, M * c.hc, "raw", err) &&
               dalloc(&I.xr, M * D, "xr", err) && dalloc(&I.rlog, M * c.n_exp, "rlog", err) && dalloc(&I.rw, M * c.top_k, "rw", err) && dalloc(&I.ridx, M * c.top_k, "ridx", err) &&
               dalloc(&I.sh_a, M * c.I_shared, "sh_a", err) && dalloc(&I.sh_y, M * D, "sh_y", err) && dalloc(&I.sg, M, "sg", err) &&
               dalloc(&I.lg, static_cast<size_t>(opt.logits_rows) * c.V, "logits", err) && dalloc(&I.xlast, static_cast<size_t>(std::max(opt.logits_rows, 1)) * D, "xlast", err) &&
-              dalloc(&I.rot, M * HD, "rot", err) && dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err);
+              dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err);
     if (!ok) return false;
     if (use_alias) {
-        // Lifetime-aliased PLE/MoE scratch union slab (disjoint lifetimes):
-        //   MoE view:  gu [0, sz_gu) | act [sz_gu, sz_gu+sz_act) | ye [sz_gu+sz_act, moe_tot)
-        //   PLE view (intra-f_ple dead-range reuse):
+        // R3 cross-module single-stream transient scratch union slab (strictly disjoint lifetimes):
+        //   MoE view:    gu [0, sz_gu) | act [sz_gu, sz_gu+sz_act) | ye [sz_gu+sz_act, moe_tot)
+        //   HC view:     u [0, sz_hd) | rot [sz_hd, 2*sz_hd)
+        //   Mixers view: GDN/QSA projection + recurrence/attn scratch union (handed to Mixers::init)
+        //   MTP view:    MTP transient activations + attn scratch (handed to Q4Mtp::init)
+        //   PLE view (layer 1 only, intra-f_ple dead-range reuse):
         //     ple_embr   [0, sz_pe)                            (dead after ple_val)
         //     ple_kn     [sz_pe, sz_pe + sz_hd)                (dead after ple_gv)
         //     ple_key    [sz_pe + sz_hd, sz_pe + 2*sz_hd)      (dead after ple_kn; reused by ple_val + ple_qn!)
@@ -438,27 +421,32 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         const size_t sz_pe = al256(M * pe * sizeof(float));
         const size_t sz_hd = al256(M * HD * sizeof(float));
         const size_t sz_d  = al256(M * D * sizeof(float));
-        const size_t ple_tot = std::max(sz_pe + 2 * sz_hd, sz_pe + 3 * sz_hd + sz_d);
-        const size_t union_bytes = std::max(moe_tot, ple_tot);
+        const size_t hc_tot = 2 * sz_hd;
+        const size_t ple_tot = has_ple_early ? std::max(sz_pe + 2 * sz_hd, sz_pe + 3 * sz_hd + sz_d) : 0;
+        const size_t mix_tot = mixers_transient_bytes(model, opt);
+        const size_t union_bytes = std::max(std::max(moe_tot, ple_tot), std::max(hc_tot, mix_tot));
         if (!dalloc(&I.scratch_union, union_bytes, "scratch_union", err)) return false;
+        I.scratch_union_bytes = union_bytes;
         uint8_t* pm = I.scratch_union;
         I.gu  = reinterpret_cast<float*>(pm); pm += sz_gu;
         I.act = reinterpret_cast<float*>(pm); pm += sz_act;
         I.ye  = reinterpret_cast<float*>(pm);
-        uint8_t* pp = I.scratch_union;
-        I.ple_embr   = reinterpret_cast<float*>(pp);
-        I.ple_kn     = reinterpret_cast<float*>(pp + sz_pe);
-        I.ple_key    = reinterpret_cast<float*>(pp + sz_pe + sz_hd);
-        I.ple_val    = reinterpret_cast<float*>(pp + sz_pe + sz_hd);
-        I.ple_qn     = reinterpret_cast<float*>(pp + sz_pe + sz_hd + sz_d);
-        I.ple_gv     = reinterpret_cast<float*>(pp + sz_pe + 2 * sz_hd + sz_d);
-        I.ple_gvn_pf = reinterpret_cast<float*>(pp);
+        I.u   = reinterpret_cast<float*>(I.scratch_union);
+        I.rot = reinterpret_cast<float*>(I.scratch_union + sz_hd);
+        if (has_ple_early) {
+            uint8_t* pp = I.scratch_union;
+            I.ple_embr   = reinterpret_cast<float*>(pp);
+            I.ple_kn     = reinterpret_cast<float*>(pp + sz_pe);
+            I.ple_key    = reinterpret_cast<float*>(pp + sz_pe + sz_hd);
+            I.ple_val    = reinterpret_cast<float*>(pp + sz_pe + sz_hd);
+            I.ple_qn     = reinterpret_cast<float*>(pp + sz_pe + sz_hd + sz_d);
+            I.ple_gv     = reinterpret_cast<float*>(pp + sz_pe + 2 * sz_hd + sz_d);
+            I.ple_gvn_pf = reinterpret_cast<float*>(pp);
+        }
     } else {
-        ok = dalloc(&I.gu, M * c.top_k * 2 * c.I_moe, "gu", err) && dalloc(&I.act, M * c.top_k * c.I_moe, "act", err) && dalloc(&I.ye, M * c.top_k * D, "ye", err);
+        ok = dalloc(&I.u, M * HD, "u", err) && dalloc(&I.rot, M * HD, "rot", err) &&
+             dalloc(&I.gu, M * c.top_k * 2 * c.I_moe, "gu", err) && dalloc(&I.act, M * c.top_k * c.I_moe, "act", err) && dalloc(&I.ye, M * c.top_k * D, "ye", err);
         if (!ok) return false;
-    }
-    if (arch::hc_bf16_on(opt.device)) {
-        if (!dalloc(&I.h_bf16, M * HD, "h_bf16", err) || !dalloc(&I.hc_rstd, M * c.hc, "hc_rstd", err)) return false;
     }
     if (!cu_ok(cudaMemset(I.gu, 0, M * c.top_k * 2 * c.I_moe * sizeof(float)), "zero gu", err) ||
         !cu_ok(cudaMemset(I.act, 0, M * c.top_k * c.I_moe * sizeof(float)), "zero act", err))
@@ -508,11 +496,10 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     }
     I.has_ple = has_ple;
 #if defined(STRATA_USE_HIP)
-    // HIP graphs cost more than they save on RDNA (R9700, Compact: 46 tok/s with, 68 without): off unless STRATA_Q4_GRAPH=1 (or STRATA_HALO_Q4=1 on Strix Halo, where one-stream graphs are on)
-    if (const char* eg = std::getenv("STRATA_Q4_GRAPH")) I.graphs = eg[0] == '1';
-    else I.graphs = I.halo != 0 && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true);
+    if (rcfg.graphs_env >= 0) I.graphs = (rcfg.graphs_env == 1);
+    else I.graphs = I.halo != 0 && rcfg.halo_graph;
 #else
-    I.graphs = std::getenv("STRATA_Q4_GRAPH") == nullptr || std::getenv("STRATA_Q4_GRAPH")[0] != '0';
+    I.graphs = (rcfg.graphs_env != 0);
 #endif
     if (has_ple) {
         const size_t pe = static_cast<size_t>(c.ple_dim);
@@ -576,7 +563,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     const size_t max_moe_x = std::max<size_t>(M * D, M * static_cast<size_t>(c.top_k) * static_cast<size_t>(c.I_moe));
     if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp, max_moe_x)) { err = "grouped_alloc failed"; return false; }
     const size_t max_dense_x = std::max<size_t>(M * HD, std::max<size_t>(M * static_cast<size_t>(c.val_dim()), M * static_cast<size_t>(c.q_dim())));
-    const bool one_stream_init = (I.halo != 0 && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true)) || (std::getenv("STRATA_Q4_ONE_STREAM") != nullptr);
+    const bool one_stream_init = (I.halo != 0 && rcfg.halo_graph) || rcfg.one_stream;
     if (!gpu::dense_reserve(max_dense_x, 0, one_stream_init ? 1 : (I.s2 ? 2 : 1))) { err = "dense_reserve failed"; return false; }
 #else
     if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed"; return false; }
@@ -588,7 +575,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     I.moe.tc_mode = opt.moe_tc_mode;
     I.moe.tc = opt.moe_tc > 0 && gpu::grouped_tc_available(opt.device);   // the expert codes are read per call (the experts may be loaded after init)
     I.mix = make_mixers();
-    if (!I.mix || !I.mix->init(model, opt, err)) {
+    if (!I.mix || !I.mix->init(model, opt, err, I.scratch_aliased ? I.scratch_union : nullptr, I.scratch_aliased ? I.scratch_union_bytes : 0)) {
         if (err.empty()) err = "the token mixers failed to initialise";
         return false;
     }
@@ -703,13 +690,12 @@ void Q4Engine::destroy() {
     I.halo = 0;
     if (I.rctr) { dfree_scratch(I.rctr, fp_pool); I.rctr = nullptr; }
     if (I.scratch_aliased) {
-        I.gu = I.act = I.ye = nullptr;
+        I.u = I.rot = I.gu = I.act = I.ye = nullptr;
         I.ple_embr = I.ple_key = I.ple_kn = I.ple_qn = I.ple_val = I.ple_gv = I.ple_gvn_pf = nullptr;
         if (I.scratch_union) { dfree_scratch(I.scratch_union, fp_pool); I.scratch_union = nullptr; }
+        I.scratch_union_bytes = 0;
         I.scratch_aliased = false;
     }
-    if (I.h_bf16) { dfree_scratch(I.h_bf16, fp_pool); I.h_bf16 = nullptr; }
-    if (I.hc_rstd) { dfree_scratch(I.hc_rstd, fp_pool); I.hc_rstd = nullptr; }
     float** fp[] = {&I.h, &I.hn, &I.u, &I.x, &I.y, &I.t, &I.raw, &I.xr, &I.rlog, &I.rw, &I.sh_a, &I.sh_y, &I.sg, &I.gu, &I.act, &I.ye, &I.ple_emb, &I.ple_key, &I.ple_kn, &I.ple_qn, &I.ple_val,
                     &I.ple_gv, &I.ple_gvn, &I.ple_hist, &I.ple_tmp, &I.lg, &I.xlast, &I.rot, &I.trot, &I.shr, &I.ple_embr, &I.ple_snap};
     for (float** p : fp) if (*p) { dfree_scratch(*p, fp_pool); *p = nullptr; }
@@ -894,7 +880,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (!any) embd_in = nullptr;
     }
     // ---- the pieces of a forward pass: every one is plain kernel launches (no host work, no sync), so a run of them can be captured into a graph
-    static const bool no_fuse = std::getenv("STRATA_Q4_NOFUSE") != nullptr;
+    const auto& rcfg = Q4RuntimeConfig::get();
+    const bool no_fuse = rcfg.no_fuse;
     auto f_embed = [&](cudaStream_t st) {
         if (!embd_in && !opt.capture && !no_fuse && m_->embed.code == 8 && (D & 255) == 0) {
             if (m_->embed.p) gpu::embed_fwht_hc_s8k(m_->embed.p, D, I.d_ids, N, c.hc, I.h, st);
@@ -917,7 +904,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
     auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
-        static const bool halo_hc_pf = halo_q4_env_sub("STRATA_HALO_Q4_HC_PF", true);
+        const bool halo_hc_pf = rcfg.halo_hc_pf;
         static const bool halo_hc_q8 = halo_q4_env_sub("STRATA_HALO_Q4_HC_Q8", true);
         bool xr_fused = false;
         if (I.halo == 2 && !no_fuse && halo_hc_pf && N >= 128 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
@@ -954,7 +941,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
     auto f_inject_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
 #ifdef Q4_HC_HAS_FUSED_INJECT_READ
-        static const bool halo_hc_pf = halo_q4_env_sub("STRATA_HALO_Q4_HC_PF", true);
+        const bool halo_hc_pf = rcfg.halo_hc_pf;
         static const bool halo_hc_q8 = halo_q4_env_sub("STRATA_HALO_Q4_HC_Q8", true);
         if (I.halo == 2 && !no_fuse && halo_hc_pf && N >= 128 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || hw.inject.code == 8) &&
@@ -980,10 +967,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const MoeLayer& e = m_->layers[il].moe;
         if (!xr_ready && !xr_i8_ready) L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
         // the shared expert on a second stream (fork / join with events: on HIP with STRATA_HIP_GRAPH_1STREAM=1 or Halo, single-stream)
-        const bool halo_one_stream = I.halo != 0 && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true);
+        const bool halo_one_stream = I.halo != 0 && rcfg.halo_graph;
         const bool hip_in_graph = strata::core::q4_arch_env_on("STRATA_HIP_GRAPH_1STREAM") &&
             (I.win_mode || (I.graphs && !embd_in && !I.batch && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager));
-        const bool two = !opt.profile && I.s2 && !hip_in_graph && !std::getenv("STRATA_Q4_ONE_STREAM") && !halo_one_stream;
+        const bool two = !opt.profile && I.s2 && !hip_in_graph && !rcfg.one_stream && !halo_one_stream;
         cudaStream_t s2 = two ? I.s2 : st;
         if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
         const bool sh_min = (gpu::g_pf_i8_dense > 0 && N >= 32);
@@ -1009,7 +996,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gemv_dense(e.sh_up, I.xr, N, I.shr, c.I_shared, s2);
             gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);
         }
-        static const bool halo_moe_v3 = halo_q4_env_sub("STRATA_HALO_Q4_MOE_V3", true);
+        const bool halo_moe_v3 = rcfg.halo_moe_v3;
         int eff_grp_min = (I.win_mode && N <= 16) ? 0 : opt.moe_tc_min_n;
         static const int halo_win_grp = halo_q4_env_sub_int("STRATA_HALO_Q4_WIN_GRP", 2);
         if (I.halo && (I.win_mode || (I.batch && !I.seg && N <= 16)) && halo_win_grp > 0) eff_grp_min = halo_win_grp;
@@ -1022,7 +1009,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
             }
         }
-        const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") &&
+        const bool fused_router = !no_fuse &&
                                   ((gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || (I.win_mode && N <= 16))) ||
                                    (I.halo == 2 && I.batch && !I.seg && gpu::router_fused_ok_halo(c.n_exp, D, c.top_k, N)));
         const bool prefill_fused_router = !fused_router && !no_fuse && I.halo == 2 && e.gate_bf16 != nullptr &&
@@ -1075,30 +1062,6 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
         if (used_moe_v3_bf16) {
             gpu::moe_merge_bf16(reinterpret_cast<const uint16_t*>(I.ye), I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
-        } else if (fuse_inject && N >= 1 && N <= 8 && gpu::q4_sublayer_mega_enabled(opt.device)) {
-            gpu::Q4MoeHcSublayerParams mp{};
-            mp.M = N;
-            mp.D = D;
-            mp.hc = c.hc;
-            mp.top_k = c.top_k;
-            mp.eps = c.eps;
-            mp.ye = I.ye;
-            mp.rw = I.rw;
-            mp.sh_y = I.sh_y;
-            mp.sg = I.sg;
-            mp.raw_moe = I.raw;
-            mp.h = I.h;
-            if (il + 1 < c.n_layers) {
-                const Layer& Nxt = m_->layers[il + 1];
-                mp.prefetch_ptr0 = Nxt.hc_attn.down.qp ? static_cast<const void*>(Nxt.hc_attn.down.qp)
-                                                       : static_cast<const void*>(Nxt.hc_attn.down.p);
-                mp.prefetch_bytes0 = 256u * 1024u;
-                mp.prefetch_ptr1 = Nxt.is_full
-                                       ? (Nxt.attn.q.qp ? static_cast<const void*>(Nxt.attn.q.qp) : static_cast<const void*>(Nxt.attn.q.p))
-                                       : (Nxt.gdn.qkv.qp ? static_cast<const void*>(Nxt.gdn.qkv.qp) : static_cast<const void*>(Nxt.gdn.qkv.p));
-                mp.prefetch_bytes1 = 256u * 1024u;
-            }
-            gpu::launch_q4_moe_hc_sublayer(mp, opt.device, st);
         } else if (fuse_inject) gpu::moe_merge_inject_n(I.ye, I.rw, I.sh_y, I.sg, I.raw, N, c.top_k, D, c.hc, I.h, st);   // fused moe_merge + hc_inject
         else gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
     };
@@ -1197,7 +1160,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 
     // STRATA_Q4_D_PLE (default on, =0 off) (decode graph, one token): the PLE rows are only ISSUED here (the SSD reads run on the reader's thread) and collected just before the segment that holds the PLE layer, so the
     // GPU runs embed + the layers before it meanwhile (PleTable::issue / collect; the rows and their decode are the ones gather_batch returns)
-    static const bool ple_overlap = [] { const char* e = std::getenv("STRATA_Q4_D_PLE"); return !(e && e[0] == '0'); }();
+    const bool ple_overlap = rcfg.d_ple;
     const bool ple_split = ple_overlap && !(I.halo == 2 && m_->ple_seed_rows > 0) && I.ple && I.has_ple && N == 1 && n_logits == 1 && !embd_in && I.graphs && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req;
     bool ple_collected = !ple_split;
     bool win_ple_split = false;
@@ -1281,7 +1244,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (!cu_ok(cudaMemcpyAsync(I.d_p0, &I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "p0 H2D", err)) return false;
         if (!I.mix->set_window_pos(pos_, N, s, err)) return false;
         I.win_mode = true; g_win_gemv = true; g_win_dev = opt.device;
-        static const bool mi_win = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
+        const bool mi_win = rcfg.d_mi;
         auto run_win_layer = [&](int il, cudaStream_t st) -> bool {
             const Layer& Ly = m_->layers[il];
             if (Ly.ple.present && I.ple) {
@@ -1434,7 +1397,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (I.gdn_pos_dirty || !I.graph_ready) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
         // attention layers inside the graph (device-side position, constant-grid kernels) when the mixers support it: the only eager point left is the PLE gather.
         // STRATA_HALO_Q4: on in both exact and fast forms (attn_decode_dev runs the same kernels as attn_run at N=1); STRATA_HALO_Q4_ATTN_GRAPH=0 keeps attention eager
-        const bool attn_in_graph = I.mix->decode_graph_ok() && !std::getenv("STRATA_Q4_ATTN_EAGER") && (!I.halo || halo_q4_env_sub("STRATA_HALO_Q4_ATTN_GRAPH", true));
+        const bool attn_in_graph = I.mix->decode_graph_ok() && !rcfg.attn_eager && (!I.halo || rcfg.halo_attn_graph);
         const bool use_lsa_buckets = attn_in_graph && strata::kernels::qsa_lsa_scan_enabled();
         const int64_t lsa_bucket_blocks = use_lsa_buckets
             ? strata::kernels::qsa_lsa_bucket_blocks(static_cast<int64_t>(pos_) + 1, static_cast<int64_t>(opt.max_ctx) / 4 + 2)
@@ -1506,29 +1469,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                             return false;
                         }
                     }
-                    if (gpu::q4_sublayer_mega_enabled(opt.device) && N <= 8) {
-                        gpu::Q4AttnGdnSublayerParams ap{};
-                        ap.M = N;
-                        ap.D = D;
-                        ap.hc = c.hc;
-                        ap.eps = c.eps;
-                        ap.run_gdn_core = false;
-                        ap.run_hc_epilogue = true;
-                        ap.y_sub = I.y;
-                        ap.raw_prev = I.raw;
-                        ap.h = I.h;
-                        ap.prefetch_ptr0 = Ly.moe.gate_bf16 ? static_cast<const void*>(Ly.moe.gate_bf16)
-                                                            : static_cast<const void*>(Ly.moe.gate);
-                        ap.prefetch_bytes0 = 256u * 1024u;
-                        ap.prefetch_ptr1 = Ly.moe.sh_gate.qp ? static_cast<const void*>(Ly.moe.sh_gate.qp)
-                                                             : static_cast<const void*>(Ly.moe.sh_gate.p);
-                        ap.prefetch_bytes1 = 128u * 1024u;
-                        gpu::launch_q4_attn_or_gdn_sublayer(ap, Ly.is_full, !gpu::q4_sublayer_mega_exact(), opt.device, st);
-                        f_hc_read(Ly.hc_mlp, false, st);
-                    } else {
-                        f_inject_hc_read(Ly.hc_mlp, false, st);
-                    }
-                    static const bool mi = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
+                    f_inject_hc_read(Ly.hc_mlp, false, st);
+                    const bool mi = rcfg.d_mi;
                     if (mi && has_data(Ly.hc_mlp.inject)) {   // moe_merge + hc_inject in one launch
                         f_moe(l, st, true);
                     } else {
@@ -1577,7 +1519,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 
     // ---- generic path (prefill, verify batches, capture, profile)
     if (I.gdn_pos_dirty) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
-    static const bool batch_graph_env = [] { const char* e = std::getenv("STRATA_Q4_BATCH_GRAPH"); return !(e && e[0] == '0'); }();
+    const bool batch_graph_env = rcfg.batch_graph;
     const bool batch_kfd_graphs = batch_graph_env && q4_kfd_replay_available() && I.graphs && I.batch && !I.seg && !embd_in &&
                                   N >= 2 && N <= 16 && n_logits == N && !opt.capture && !opt.profile && !m_->stager &&
                                   I.mix->batch_kfd_replay_ok();
@@ -1630,7 +1572,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             };
 
             if (ent->state == 1) {
-                static const bool mi_gen_b = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
+                const bool mi_gen_b = rcfg.d_mi;
                 auto run_batch_layer = [&](int il, cudaStream_t st) -> bool {
                     const Layer& Ly = m_->layers[il];
                     if (Ly.ple.present && I.ple) f_ple(il, st);
@@ -1794,11 +1736,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     if (embd_fail) { err = "forward: the picture rows upload failed"; return false; }
     capture(-1, "embed", I.x, D);
     sec("embed");
-    const bool use_hc_bf16 = (I.h_bf16 != nullptr && I.hc_rstd != nullptr) && N >= 64 && !opt.capture &&
-                             !I.win_mode && !I.batch && !I.seg && D == 2048 && c.hc == 4 && c.hc_rank == 256;
-    static const bool halo_hc_pf_en = halo_q4_env_sub("STRATA_HALO_Q4_HC_PF", true);
-    static const bool halo_hc_bf16_en = halo_q4_env_sub("STRATA_HALO_Q4_HC_BF16", true);
-    bool use_halo_hc_bf16 = !use_hc_bf16 && I.halo == 2 && !no_fuse && halo_hc_pf_en && halo_hc_bf16_en &&
+    const bool halo_hc_pf_en = rcfg.halo_hc_pf;
+    const bool halo_hc_bf16_en = rcfg.halo_hc_bf16;
+    bool use_halo_hc_bf16 = I.halo == 2 && !no_fuse && halo_hc_pf_en && halo_hc_bf16_en &&
                             N >= 128 && !opt.capture && !I.win_mode && !I.batch && !I.seg &&
                             D == 2048 && c.hc == 4 && c.hc_rank == 256 && I.hn != nullptr &&
                             I.rot != nullptr && I.u != nullptr && I.trot != nullptr;
@@ -1812,23 +1752,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
     }
     uint16_t* halo_h_bf16 = use_halo_hc_bf16 ? reinterpret_cast<uint16_t*>(I.hn) : nullptr;
-    auto f_hc_read_bf16 = [&](const HcWeights& hw, bool scatter_prev, bool want_xr, cudaStream_t st) {
-        gpu::hc_scatter_norm_fwht_bf16(I.h_bf16, scatter_prev ? I.y : nullptr, scatter_prev ? I.raw : nullptr,
-                                       hw.norm, c.hc, D, c.eps, N, I.hc_rstd, I.rot, st);
-        gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
-        gpu::hc_down_act_rot_prefill(I.t, N, c.hc_rank, c.hc, I.trot, nullptr, st);
-        gemv_dense(hw.up, I.trot, N, I.u, HD, st);
-        gpu::hc_mix_bf16(I.u, I.h_bf16, hw.norm, I.hc_rstd, c.hc, D, N, I.x, st);
-        if (has_data(hw.inject)) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
-        if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
-    };
-    if (use_hc_bf16) {
-        gpu::hc_f32_to_bf16(I.h, I.h_bf16, static_cast<size_t>(N) * HD, s);
-    } else if (use_halo_hc_bf16) {
+    if (use_halo_hc_bf16) {
         gpu::hc_f32_to_bf16_halo(I.h, halo_h_bf16, static_cast<size_t>(N) * HD, s);
     }
     bool bf16_pending_scatter = false;
-    static const bool mi_gen = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
+    const bool mi_gen = rcfg.d_mi;
     auto run_layer = [&](int il) -> bool {
         const Layer& Ly = m_->layers[il];
         if (opt.capture) capture(il, "h_in", I.h, HD);
@@ -1845,27 +1773,19 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     I.d_ple_raw, static_cast<int>(rb), strata::kernels::PLE_HEAD_DIM, I.ple_emb);
             }
 #endif
-            if (use_hc_bf16) {
-                if (bf16_pending_scatter) { gpu::hc_inject_bf16(I.h_bf16, I.y, I.raw, c.hc, D, N, s); bf16_pending_scatter = false; }
-                gpu::hc_bf16_to_f32(I.h_bf16, I.h, static_cast<size_t>(N) * HD, s);
-            } else if (use_halo_hc_bf16) {
+            if (use_halo_hc_bf16) {
                 if (bf16_pending_scatter) { gpu::hc_inject_bf16_halo(halo_h_bf16, I.y, I.raw, c.hc, D, N, s); bf16_pending_scatter = false; }
                 gpu::hc_bf16_to_f32_halo(halo_h_bf16, I.h, static_cast<size_t>(N) * HD, s);
             }
             f_ple(il, s);
-            if (use_hc_bf16) {
-                gpu::hc_f32_to_bf16(I.h, I.h_bf16, static_cast<size_t>(N) * HD, s);
-            } else if (use_halo_hc_bf16) {
+            if (use_halo_hc_bf16) {
                 gpu::hc_f32_to_bf16_halo(I.h, halo_h_bf16, static_cast<size_t>(N) * HD, s);
             }
             capture(il, "after_ple", I.h, HD);
             sec("ple");
         }
         bool attn_xr_i8 = false;
-        if (use_hc_bf16) {
-            f_hc_read_bf16(Ly.hc_attn, bf16_pending_scatter, true, s);
-            bf16_pending_scatter = false;
-        } else if (use_halo_hc_bf16) {
+        if (use_halo_hc_bf16) {
             int8_t* xr_i8 = nullptr;
             float* xr_xs = nullptr;
             const bool can_i8 = !I.seg && !I.batch && !opt.capture && N >= 128 &&
@@ -1896,12 +1816,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         sec(Ly.is_full ? "attn" : "gdn");
         bool mlp_xr_ready = false;
         bool mlp_xr_i8 = false;
-        if (use_hc_bf16) {
-            // Fused into hc_mlp read: 1 BF16 read + 1 BF16 write instead of separate hc_inject + hc_norm + fwht128!
-            f_hc_read_bf16(Ly.hc_mlp, true, false, s);
-        } else if (use_halo_hc_bf16) {
-            static const bool halo_moe_v3_chk = halo_q4_env_sub("STRATA_HALO_Q4_MOE_V3", true);
-            static const bool halo_1s_chk = halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true);
+        if (use_halo_hc_bf16) {
+            const bool halo_moe_v3_chk = rcfg.halo_moe_v3;
+            const bool halo_1s_chk = rcfg.halo_graph;
             int8_t* xr_i8 = nullptr;
             float* xr_xs = nullptr;
             const bool can_mlp_i8 = halo_moe_v3_chk && halo_1s_chk && !I.seg && !I.batch && !opt.capture && N >= 128 &&
@@ -1927,7 +1844,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
         sec("hc_pre");
         capture(il, "mlp_x", I.x, D);
-        const bool fuse_moe_inj = !opt.capture && !use_hc_bf16 && !use_halo_hc_bf16 && mi_gen && has_data(Ly.hc_mlp.inject);
+        const bool fuse_moe_inj = !opt.capture && !use_halo_hc_bf16 && mi_gen && has_data(Ly.hc_mlp.inject);
         f_moe(il, s, fuse_moe_inj, mlp_xr_ready, mlp_xr_i8);
         if (!stage_err.empty()) { err = stage_err; return false; }
         if (opt.capture) {
@@ -1941,7 +1858,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             cap_["L" + std::to_string(il) + ".route_idx"] = std::move(rf);
             cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
         }
-        if (use_hc_bf16 || use_halo_hc_bf16) {
+        if (use_halo_hc_bf16) {
             bf16_pending_scatter = true;
         } else if (!fuse_moe_inj) {
             f_inject(s);
@@ -1952,10 +1869,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     for (int il = 0; il < c.n_layers; ++il) {
         if (!run_layer(il)) return false;
     }
-    if (use_hc_bf16) {
-        if (bf16_pending_scatter) { gpu::hc_inject_bf16(I.h_bf16, I.y, I.raw, c.hc, D, N, s); bf16_pending_scatter = false; }
-        gpu::hc_bf16_to_f32(I.h_bf16, I.h, static_cast<size_t>(N) * HD, s);
-    } else if (use_halo_hc_bf16) {
+    if (use_halo_hc_bf16) {
         if (bf16_pending_scatter) { gpu::hc_inject_bf16_halo(halo_h_bf16, I.y, I.raw, c.hc, D, N, s); bf16_pending_scatter = false; }
         gpu::hc_bf16_to_f32_halo(halo_h_bf16, I.h, static_cast<size_t>(N) * HD, s);
     }
@@ -2186,6 +2100,8 @@ bool Q4Engine::has_ple() const { return p_ && p_->ple != nullptr && p_->has_ple;
 
 const float* Q4Engine::streams_dev() const { return p_->h; }
 cudaStream_t Q4Engine::stream() const { return p_->s; }
+void* Q4Engine::shared_transient_buf() const { return (p_ && p_->scratch_aliased) ? p_->scratch_union : nullptr; }
+size_t Q4Engine::shared_transient_bytes() const { return (p_ && p_->scratch_aliased) ? p_->scratch_union_bytes : 0; }
 int Q4Engine::halo_mode() const { return p_ ? p_->halo : 0; }
 bool Q4Engine::last_argmax_finite() const { return !p_ || p_->h_fin == 0; }
 

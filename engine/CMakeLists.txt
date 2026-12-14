@@ -175,7 +175,6 @@ set(Q4_GPU_SOURCES
   # GDN + QSA mixer kernels
   src/kernels/cuda/qsa.cu
   src/kernels/cuda/qsa_decode_attn.cu
-  src/kernels/cuda/qsa_prompt_attn.cu
   src/kernels/cuda/qsa_select.cu
   src/kernels/cuda/fused_gdn.cu
   src/kernels/cuda/verify_kernels.cu
@@ -185,7 +184,6 @@ set(Q4_GPU_SOURCES
   src/kernels/cuda/native_rope.cu
   src/kernels/cuda/native_qsa.cu
   src/kernels/cuda/native_qsa_indexer.cu
-  src/prefill/gdn_chunk.cu
   # Qwen4 engine (gfx1103)
   src/q4lite/q4_model.cu
   src/q4lite/q4_glue.cu
@@ -199,12 +197,10 @@ set(Q4_GPU_SOURCES
   src/q4lite/q4_tier.cu
   src/q4lite/q4_mixers_fn.cu
   src/q4lite/q4_gdn.cu
-  src/q4lite/q4_gdn_tc.cu
   src/q4lite/q4_gdn_wmma.cu
   src/q4lite/q4_attn.cu
 )
 set_source_files_properties(${Q4_GPU_SOURCES} PROPERTIES LANGUAGE HIP)
-set_source_files_properties(src/prefill/gdn_chunk.cu PROPERTIES COMPILE_OPTIONS "-include;${Q4_FORCE_FP16}")
 
 add_library(q4_gpu STATIC ${Q4_GPU_SOURCES})
 if(Q4_HIP_COMPILE_JOBS GREATER 0)

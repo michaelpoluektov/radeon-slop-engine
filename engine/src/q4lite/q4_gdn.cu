@@ -6,13 +6,13 @@
 #include "q4_gdn_tc.hpp"
 #include "q4_halo.hpp"
 #include "q4_gdn_halo.cuh"
+#include "q4/runtime_config.hpp"
 
 #include "strata/core/geometry.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/kernels/verify_kernels.hpp"
-#include "strata/prefill/gdn_chunk.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -285,45 +285,23 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     conv_l2_kernel<<<dim3(N, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, C, qk_heads, kEps);
     conv_hist_kernel<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, C);
     if (!launch_ok(err, "gdn_run(conv)")) return false;
-    // the 64-token chunks (FP32 chunk-parallel scan, prefill/gdn_chunk.cu) then the remainder through the window kernels in groups of <= 16
+    // 64-token chunks via gfx11/gfx12 WMMA chunk scan (q4_gdn_wmma.cu); remainder (or full batch when disabled) via exact window kernels
 #if defined(STRATA_USE_HIP)
-    // HIP: the FP32 chunk scan of prefill/gdn_chunk.cu runs too (its wmma variant is CUDA-only); STRATA_Q4_HIP_NO_CHUNK=1 sends every token through the window kernels (A/B)
     static const bool no_chunk = std::getenv("STRATA_Q4_HIP_NO_CHUNK") != nullptr;
-    const int T64 = no_chunk ? 0 : N / 64 * 64;
 #else
-    // Pascal (sm_60 / sm_61) cannot give prefill/gdn_chunk.cu its dynamic shared memory (> 48 KB per block: "gdn_chunk kkt: invalid argument"): below compute capability 7 every token goes through the
-    // window kernels, as on HIP.  STRATA_Q4_NO_CHUNK=1 forces that path on any card (A/B)
-    static const bool no_chunk = [] {
-        if (std::getenv("STRATA_Q4_NO_CHUNK") != nullptr) return true;
-        int dev = 0, major = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) return major < 7;
-        return false;
-    }();
-    const int T64 = no_chunk ? 0 : N / 64 * 64;
+    static const bool no_chunk = std::getenv("STRATA_Q4_NO_CHUNK") != nullptr;
 #endif
+    const int T64 = no_chunk ? 0 : (N / 64) * 64;
+    int t_done = 0;
     if (T64 > 0) {
-        // STRATA_Q4_PF_GDN_TC (0.2.27): the scan on the tensor cores (q4_gdn_tc.cu, sm_80+, f16x3 products); 0 = the FP32 chunk scan below (default until the gates are done)
-#if defined(STRATA_USE_HIP)
-        // HIP (gfx11 / gfx12): the WMMA chunk scan with the norm fused (q4_gdn_wmma.cu), default ON (gdn_wmma_scan itself declines on other targets); STRATA_Q4_PF_GDN_TC=0 is the kill switch
-        static const bool tc_scan = [] { const char* v = std::getenv("STRATA_Q4_PF_GDN_TC"); return v == nullptr || std::atoi(v) != 0; }();
+        const bool tc_scan = Q4RuntimeConfig::get().pf_gdn_tc;
         if (tc_scan && gdn_wmma_scan(state_f32, sc.h, sc.gate, sc.beta, z, w.norm, kEps, sc.oc, T64, y, stream)) {
             if (!launch_ok(err, "gdn_run(wmma chunk)")) return false;
-        } else {
-            strata::prefill::gdn_chunk_recurrence(state_f32, sc.h, sc.gate, sc.beta, sc.oc, T64, stream);
-            out_norm_kernel<<<T64 * s.hv, S, 0, stream>>>(sc.oc, z, w.norm, y, kEps);
-            if (!launch_ok(err, "gdn_run(chunk)")) return false;
+            t_done = T64;
         }
-#else
-        static const bool tc_scan = [] { const char* v = std::getenv("STRATA_Q4_PF_GDN_TC"); return v == nullptr || std::atoi(v) != 0; }();   // default ON (gdn_tc_scan itself declines below sm_80); STRATA_Q4_PF_GDN_TC=0 is the kill switch
-        bool norm_done = false;
-        if (!(tc_scan && gdn_tc_scan(state_f32, sc.h, sc.gate, sc.beta, sc.oc, T64, stream, z, w.norm, kEps, y, &norm_done)))
-            strata::prefill::gdn_chunk_recurrence(state_f32, sc.h, sc.gate, sc.beta, sc.oc, T64, stream);
-        if (!norm_done) out_norm_kernel<<<T64 * s.hv, S, 0, stream>>>(sc.oc, z, w.norm, y, kEps);
-        if (!launch_ok(err, "gdn_run(chunk)")) return false;
-#endif
     }
     static const bool single_tail = strata::core::q4_arch_flag("STRATA_Q4_M_NORM_FUSE");
-    for (int t0 = T64; t0 < N; t0 += kGdnVerifyMax) {
+    for (int t0 = t_done; t0 < N; t0 += kGdnVerifyMax) {
         const int n = std::min(kGdnVerifyMax, N - t0);
         set_keep(sc, n, stream);
         int gdn_dev = 0;
@@ -350,8 +328,8 @@ bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState&
                          cudaStream_t stream, std::string& err) {
     y16_out = nullptr;
 #if defined(STRATA_USE_HIP)
-    static const bool h16_on = halo_q4_env_sub("STRATA_HALO_Q4_GDN_H16", true);
-    static const bool tc_scan = [] { const char* v = std::getenv("STRATA_Q4_PF_GDN_TC"); return v == nullptr || std::atoi(v) != 0; }();
+    const bool h16_on = Q4RuntimeConfig::get().halo_gdn_h16;
+    const bool tc_scan = Q4RuntimeConfig::get().pf_gdn_tc;
     if (!h16_on || !tc_scan || !halo_q4_fast() || N < 64 || (N & 63) != 0 || N > sc.max_n) return false;
     if (s.hk != 16 || s.hv != 32 || s.S != 128 || s.conv_k != 4) return false;
     if (!shape_ok(s, err)) return false;

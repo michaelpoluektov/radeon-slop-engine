@@ -119,6 +119,9 @@ public:
     // device [rows][hc*D]: the residual streams after layer 39 of the last forward() / forward_spec() (the MTP drafter's input); valid until the next forward
     const float* streams_dev() const;
     cudaStream_t stream() const;
+    // Shared single-stream transient scratch union slab (alive across Q4Engine lifetime; reusable by Q4Mtp when engine is idle)
+    void* shared_transient_buf() const;
+    size_t shared_transient_bytes() const;
     // STRATA_HALO_Q4 (Strix Halo, q4_halo.hpp): 0 = off (the stock paths), 1 = exact form, 2 = fast form; decided by init() for opt.device (card-guarded)
     int halo_mode() const;
     // STRATA_HALO_Q4 only: after a forward() that returned argmax_out, false when a logits row had a non-finite value at the indices the serve loop samples (every 97th, finite_row)

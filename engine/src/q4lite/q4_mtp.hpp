@@ -52,8 +52,10 @@ public:
 
     // reads MTP.strata (BF16 trunk widened to fp32, the 256 routed experts as one block) onto the current device
     bool load(const Q4File& f, int device, std::string& err);
-    // scratch for up to eo.max_tokens rows, the KV cache of eo.max_ctx positions; uses the target's embedding and lm_head and its stream
-    bool init(const GpuModel& target, const EngineOptions& eo, cudaStream_t stream, std::string& err);
+    // scratch for up to eo.max_tokens rows, the KV cache of eo.max_ctx positions; uses the target's embedding and lm_head and its stream.
+    // When `shared_transient` is non-null and large enough, transient activations & attn scratch alias Q4Engine's union slab.
+    bool init(const GpuModel& target, const EngineOptions& eo, cudaStream_t stream, std::string& err,
+              void* shared_transient = nullptr, size_t shared_transient_bytes = 0);
     void destroy();
     void reset();                       // empty KV cache (the next call starts at position 0)
 

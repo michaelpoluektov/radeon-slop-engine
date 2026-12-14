@@ -2,6 +2,7 @@
 // WMMA QSA block scorer, exact-union shared-KV verify attention, graph-capturable decode/window/tree paths).
 #include "q4_attn.hpp"
 #include "q4_halo.hpp"
+#include "q4/runtime_config.hpp"
 #include "q4_qsa_two_pass.cuh"
 #include "q4/mem_pool.hpp"
 
@@ -16,7 +17,6 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
-#include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/rope_scaling.hpp"
@@ -1664,11 +1664,7 @@ k_q4_verify_union_merge_gated(const float* __restrict__ part_acc, const float* _
 
 inline bool pf_fa_wmma_enabled() {
 #if STRATA_WMMA_GFX11
-    static const bool on = []() {
-        const char* e = std::getenv("STRATA_Q4_PF_ATTN_WMMA");
-        return !(e && e[0] == '0');
-    }();
-    return on;
+    return Q4RuntimeConfig::get().pf_attn_wmma;
 #else
     return false;
 #endif
@@ -1676,31 +1672,19 @@ inline bool pf_fa_wmma_enabled() {
 
 inline bool pf_score_wmma_enabled() {
 #if STRATA_WMMA_GFX11
-    static const bool on = []() {
-        const char* e = std::getenv("STRATA_Q4_SCORE_WMMA");
-        return !(e && e[0] == '0');
-    }();
-    return on;
+    return Q4RuntimeConfig::get().score_wmma;
 #else
     return false;
 #endif
 }
 
 inline bool verify_union_enabled() {
-    static const bool on = []() {
-        const char* e = std::getenv("STRATA_Q4_VERIFY_UNION");
-        return !(e && e[0] == '0');
-    }();
-    return on;
+    return Q4RuntimeConfig::get().verify_union;
 }
 
 inline bool verify_union_wmma_enabled() {
 #if STRATA_WMMA_GFX11
-    static const bool on = []() {
-        const char* e = std::getenv("STRATA_Q4_VERIFY_WMMA");
-        return !(e && e[0] == '0');
-    }();
-    return on;
+    return Q4RuntimeConfig::get().verify_wmma;
 #else
     return false;
 #endif
@@ -2459,8 +2443,6 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             }
         }
 #endif
-        if (!done && opt.prompt_tc && N >= 8)
-            done = K::qsa_prompt_attn_batch(sc.q, pools, sc.sel_ids, sc.steps, sc.cap, q, sc.attn, N, stream);
 #if defined(__HIPCC__)
         const int max_chunks_pf = (sc.cap + 63) / 64;
         if (!done && st.kv_fmt == kKvInt8 && N >= 16 && s.hd == 256 && s.nh == s.nkv * 8 &&

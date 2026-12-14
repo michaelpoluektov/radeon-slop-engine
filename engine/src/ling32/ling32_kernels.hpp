@@ -92,9 +92,6 @@ inline bool prefer_one_stage(F2 kern2, size_t smem2, F1 kern1, size_t smem1, int
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o1, kern1, threads, smem1);
     return o1 > o2;
 }
-extern int g_w2_nt;    // AMD WMMA GEMMs: tokens per block of the trunk GEMM = 16 x this (2 or 4; 0 = by the device: 4 on gfx12); STRATA_L32_W2_NT
-extern int g_w2_pack;   // AMD trunk GEMM from a coalesced repack of the S8 weights (bit-identical to the unpacked one): 1 on, 0 off, -1 = by the device (on for gfx12); STRATA_L32_W2_PACK
-extern int g_w2_etn;   // AMD WMMA routed experts: pairs per tile = 16 x this (1 or 2; 0 = by the device: 2 on gfx12); STRATA_L32_W2_ETN
 extern int g_kda_chunk_force;   // tests: 0 = by the device (32 where the 91 KiB of the 32-token chunk fit, else 16), 16 or 32 = that chunk length
 
 // Makes `d` the current CUDA device for a scope (stage contexts and stores run on their own device).
@@ -133,8 +130,7 @@ void gemv_s8p(const int8_t* q, const float* sc, int rows, int K, const float* x,
 void gemv_s8p1(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, bool accumulate, cudaStream_t s);
 // Tensor-core GEMM (wmma, fp16 tiles, fp32 accumulate) for float activations; gemv_sk routes there when N >= g_tc_min_n (> 0).
 extern int g_tc_min_n;
-extern int g_tc_mode;   // precision of the tensor-core paths: bit 0 = three-term activation split, bit 1 = fresh accumulator per MMA
-void gemm_sk_tc(const uint8_t* W, int code, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s);
+extern int g_tc_mode;
 void gemv_sk(const uint8_t* W, int code, int rows, int K, const void* act, bool act_q8, int N, float* out, int out_stride, bool accumulate,
              cudaStream_t s);
 // out[t][row] = dot(W_row, x_t) for a float32 matrix [rows, K] (routers, b_proj, g_proj).
@@ -253,12 +249,5 @@ void moe_combine_norm(float* x, const float* ye, const float* w, int N, int top_
 void moe_combine(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s, const float* ysh = nullptr);
 
 void argmax_rows(const float* logits, int N, int V, int* out, cudaStream_t s);
-
-#if defined(STRATA_USE_HIP)
-// AMD WMMA paths: the activations are split into fp16 hi / lo (/ mid) rows first (scratch per stream).  Returns the hi array; lo = hi + *dl, mid = hi + *dm (halves).
-const void* w2_split_acts(const float* x, size_t rows_n, int K, int mode, cudaStream_t s, size_t* dl, size_t* dm);
-// reserve the scratch of a stream now (a stream capture must not allocate)
-void w2_reserve(cudaStream_t s);
-#endif
 
 }  // namespace strata::ling32::gpu

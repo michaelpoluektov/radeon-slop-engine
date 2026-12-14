@@ -10,6 +10,7 @@
 #include "q4_halo.hpp"
 #include "q4_mtp_q4math.hpp"
 #include "q4/mem_pool.hpp"
+#include "q4/runtime_config.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -1045,7 +1046,8 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     return true;
 }
 
-bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t stream, std::string& err) {
+bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t stream, std::string& err,
+                 void* shared_transient, size_t shared_transient_bytes) {
     Impl& I = *p_;
     const Q4Cfg& c = I.c;
     if (!I.warena) { err = "Q4Mtp::init before load"; return false; }
@@ -1068,27 +1070,41 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     I.as.ixh = c.ix_heads; I.as.ixd = c.ix_dim; I.as.ixb = c.ix_group; I.as.ix_budget = c.ix_budget;
     const size_t M = I.M, D = c.D, HD = c.hcD();
     auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
-    const size_t fl[] = {M * D, M * D, M * D, M * D, M * HD, M * HD, M * HD, M * HD, M * HD, M * c.hc_rank, M * c.hc, M * D, M * D, M * D,
-                         M * 2 * c.q_dim(), M * c.kv_dim(), M * c.kv_dim(), M * I.as.ix_width(), M * c.q_dim(), M * c.n_exp, M * c.top_k, M * c.I_shared, M * c.I_shared, M * c.I_shared,
-                         M * D, M, M * c.top_k * 2 * c.I_moe, M * c.top_k * c.I_moe, M * c.top_k * D, static_cast<size_t>(c.V), D};
-    float** fp[] = {&I.E, &I.Ex, &I.en, &I.e2, &I.HN, &I.H2, &I.Rm, &I.hn, &I.u, &I.t, &I.raw, &I.x, &I.y, &I.xr, &I.pq, &I.pk, &I.pv, &I.pix, &I.po, &I.rlog, &I.rw, &I.shg, &I.shu, &I.sha,
-                    &I.shy, &I.sg, &I.gu, &I.act, &I.ye, &I.lg, &I.xlast};
-    static_assert(sizeof(fl) / sizeof(fl[0]) == sizeof(fp) / sizeof(fp[0]), "scratch table");
-    size_t total = al(M * 4) * 2 + al(M * c.top_k * 4);   // d_ids, d_arg, ridx
-    for (size_t n : fl) total += al(n * 4);
-    const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx)), ast_b = al(attn_state_bytes(I.as, I.max_ctx));
+    // R3: strictly transient activation + attn-scratch buffers (live only inside Q4Mtp::body on the engine stream;
+    // safe to alias Q4Engine::scratch_union when provided, saving ~48 MiB on MTP runs).
+    const size_t fl_t[] = {M * D, M * D, M * D, M * D, M * HD, M * HD, M * HD, M * HD, M * HD, M * c.hc_rank, M * c.hc, M * D, M * D, M * D,
+                           M * 2 * c.q_dim(), M * c.kv_dim(), M * c.kv_dim(), M * I.as.ix_width(), M * c.q_dim(), M * c.n_exp, M * c.top_k, M * c.I_shared, M * c.I_shared, M * c.I_shared,
+                           M * D, M, M * c.top_k * 2 * c.I_moe, M * c.top_k * c.I_moe, M * c.top_k * D};
+    float** fp_t[] = {&I.E, &I.Ex, &I.en, &I.e2, &I.HN, &I.H2, &I.Rm, &I.hn, &I.u, &I.t, &I.raw, &I.x, &I.y, &I.xr, &I.pq, &I.pk, &I.pv, &I.pix, &I.po, &I.rlog, &I.rw, &I.shg, &I.shu, &I.sha,
+                      &I.shy, &I.sg, &I.gu, &I.act, &I.ye};
+    static_assert(sizeof(fl_t) / sizeof(fl_t[0]) == sizeof(fp_t) / sizeof(fp_t[0]), "transient scratch table");
+    const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx));
+    size_t trans_total = asc_b;
+    for (size_t n : fl_t) trans_total += al(n * 4);
+    const bool use_shared = Q4RuntimeConfig::get().scratch_alias && shared_transient != nullptr && shared_transient_bytes >= trans_total;
+
+    const size_t ast_b = al(attn_state_bytes(I.as, I.max_ctx));
     const size_t win_b = al(attn_win_dev_bytes(I.as)), vb_b = al(attn_verify_bytes(I.as));
     const size_t sg_b = al(gpu::SpecGpuSamplerWs::slab_bytes());
-    total += asc_b + ast_b + win_b + vb_b + al(HD * 4) + al(128 * 4) + sg_b;
+    size_t total = al(M * 4) * 2 + al(M * c.top_k * 4) + al(static_cast<size_t>(c.V) * 4) + al(D * 4) +
+                   ast_b + win_b + vb_b + al(HD * 4) + al(128 * 4) + sg_b;
+    if (!use_shared) total += trans_total;
     if (!mtp_init_alloc(&I.arena, total, ArenaKind::Scratch, "MTP scratch + KV")) return false;
     I.arena_bytes = total;
     uint8_t* p = static_cast<uint8_t*>(I.arena);
     auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return static_cast<void*>(r); };
+    uint8_t* pt = use_shared ? static_cast<uint8_t*>(shared_transient) : nullptr;
+    auto take_t = [&](size_t b) {
+        if (!use_shared) return take(b);
+        uint8_t* r = pt; pt += al(b); return static_cast<void*>(r);
+    };
     I.d_ids = static_cast<int*>(take(M * 4));
     I.d_arg = static_cast<int*>(take(M * 4));
     I.ridx = static_cast<int*>(take(M * c.top_k * 4));
-    for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); ++i) *fp[i] = static_cast<float*>(take(fl[i] * 4));
-    if (!attn_scratch_assign(I.as, I.M, I.max_ctx, take(asc_b), I.asc)) { err = "MTP attn scratch"; return false; }
+    for (size_t i = 0; i < sizeof(fl_t) / sizeof(fl_t[0]); ++i) *fp_t[i] = static_cast<float*>(take_t(fl_t[i] * 4));
+    I.lg = static_cast<float*>(take(static_cast<size_t>(c.V) * 4));
+    I.xlast = static_cast<float*>(take(D * 4));
+    if (!attn_scratch_assign(I.as, I.M, I.max_ctx, take_t(asc_b), I.asc)) { err = "MTP attn scratch"; return false; }
     if (!attn_state_assign(I.as, I.max_ctx, take(ast_b), I.ast)) { err = "MTP attn state"; return false; }
     if (!attn_win_dev_assign(I.as, take(win_b), I.win) || !attn_verify_assign(I.as, take(vb_b), I.vb)) { err = "MTP attn window buffers"; return false; }
     I.Rsel = static_cast<float*>(take(HD * 4));

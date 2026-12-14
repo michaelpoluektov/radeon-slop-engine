@@ -19,8 +19,11 @@ namespace strata::q4lite {
 class Mixers {
 public:
     virtual ~Mixers() = default;
-    // allocate state for `opt.max_ctx` positions and scratch for `opt.max_tokens` tokens; may use the model's weights
-    virtual bool init(const GpuModel& m, const EngineOptions& opt, std::string& err) = 0;
+    // allocate state for `opt.max_ctx` positions and scratch for `opt.max_tokens` tokens; may use the model's weights.
+    // When `shared_transient` is non-null and >= mixers_transient_bytes(m, opt), single-stream transient projection/scratch
+    // buffers are aliased into it instead of allocated inside the mixers' own arena (zero extra RAM).
+    virtual bool init(const GpuModel& m, const EngineOptions& opt, std::string& err,
+                      void* shared_transient = nullptr, size_t shared_transient_bytes = 0) = 0;
     virtual void destroy() = 0;
     virtual void set_pass(int p) { (void)p; }                        // the owner's Loop: the core pass the next gdn() / attn() calls belong to (0 = the stock state)
     virtual void reset() = 0;                                        // position 0: zero recurrent state / histories / KV
@@ -176,5 +179,6 @@ public:
 
 // Defined by the implementation (q4_mixers_fn.cu): a new instance of the production mixers
 std::unique_ptr<Mixers> make_mixers();
+size_t mixers_transient_bytes(const GpuModel& m, const EngineOptions& opt);
 
 }  // namespace strata::q4lite

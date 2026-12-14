@@ -306,6 +306,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t
     }
 }
 
+#if !defined(STRATA_USE_HIP)
 // STRATA_Q4_D_HC (default on, =0 off), one token: norm + rotation + down + inject in ONE kernel (4 warps = the 4 branches).  Every block recomputes the group RMS and the FWHT-128 rotation of the whole 8192-vector in shared
 // memory with the very operations of the three-kernel path (the summation order of the 256-thread block of k_hc_norm_rot is emulated; the products h * r * (1 + w) are explicit __fmul_rn / __fadd_rn: the
 // compiler would contract them into an FMA and change the last bit, see phaseA-tests/qwen4/decode/hctest.cu), after it has issued every global load up front (weight row, the warp's group of h and of w).
@@ -485,6 +486,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_r_m(const float* __restrict__
         x[dd] = sum / static_cast<float>(hc);
     }
 }
+#endif
 
 // ---- STRATA_Q4_D_S8F=1, one token, cards without packed copies: the same kernels as k_s8_split2 / k_hc_up_mix over the FILE form of the S8_K matrices (262-byte superblocks; see k_s8f_split in q4_gemv.cu)
 typedef uint32_t hc_u32_a2_t __attribute__((aligned(2)));
@@ -731,79 +733,13 @@ __global__ void __launch_bounds__(128) k_s8_split2f_tile16(const uint8_t* __rest
         (isb ? out_b + static_cast<size_t>(t0 + t) * rows_b : out_a + static_cast<size_t>(t0 + t) * rows_a)[row] = ((part[0][t] + part[1][t]) + part[2][t]) + part[3][t];
 }
 
-// Wide windows (NT 5..16): RB rows per block share every activation load (rot[t] is read once per superblock and token for RB rows).  The arithmetic of each (row, token) is the one of k_s8_split2:
-// the superblocks split over the 4 warps by parity, the same sequence per lane, the same butterfly and the same ((p0 + p1) + p2) + p3 combine.  rows_a and rows_b are multiples of RB.
-template <int NT, int RB>
-__global__ void __launch_bounds__(128) k_s8_split2_nt(const int8_t* __restrict__ qa, const float* __restrict__ epa, int rows_a, const int8_t* __restrict__ qb, const float* __restrict__ epb, int rows_b, int K,
-                                                      const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b) {
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r0 = blockIdx.x * RB;
-    const bool isb = r0 >= rows_a;
-    const int row0 = isb ? r0 - rows_a : r0;
-    const int8_t* q = isb ? qb : qa;
-    const float* ep = isb ? epb : epa;
-    const int nsb = K >> 8, g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
-    float acc[RB][NT];
-#pragma unroll
-    for (int r = 0; r < RB; ++r)
-#pragma unroll
-        for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
-#pragma unroll 2
-    for (int sb = warp; sb < nsb; sb += 4) {
-        uint2 w[RB];
-        float eff[RB];
-#pragma unroll
-        for (int r = 0; r < RB; ++r) {
-            eff[r] = ep[static_cast<size_t>(row0 + r) * (K >> 6) + sb * 4 + g];
-            w[r] = *reinterpret_cast<const uint2*>(q + static_cast<size_t>(row0 + r) * K + sb * 256 + idx0);
-        }
-#pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
-            const float4 xa = xp[0], xb = xp[1];
-            const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
-#pragma unroll
-            for (int r = 0; r < RB; ++r) {
-                const uint32_t ww[2] = {w[r].x, w[r].y};
-                float s = 0.0f;
-#pragma unroll
-                for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
-                acc[r][t] += eff[r] * s;
-            }
-        }
-    }
-#pragma unroll
-    for (int r = 0; r < RB; ++r)
-#pragma unroll
-        for (int t = 0; t < NT; ++t)
-#pragma unroll
-            for (int off = 16; off >= 1; off >>= 1) acc[r][t] += __shfl_xor_sync(0xFFFFFFFFu, acc[r][t], off);
-    __shared__ float part[4][RB][NT];
-#pragma unroll
-    for (int r = 0; r < RB; ++r)
-#pragma unroll
-        for (int t = 0; t < NT; ++t)
-            if (lane == 0) part[warp][r][t] = acc[r][t];
-    __syncthreads();
-    for (int i = threadIdx.x; i < RB * NT; i += blockDim.x) {
-        const int r = i / NT, t = i % NT;
-        (isb ? out_b + static_cast<size_t>(t) * rows_b : out_a + static_cast<size_t>(t) * rows_a)[row0 + r] = ((part[0][r][t] + part[1][r][t]) + part[2][r][t]) + part[3][r][t];
-    }
-}
-
 template <int NT>
 void run_split2(const int8_t* q_down, const float* e_down, int rank, const int8_t* q_inj, const float* e_inj, int hc, int K, const float* rot, float* t, float* raw, cudaStream_t s) {
-    if constexpr (NT > 4) {   // wide windows: RB rows per block share the activation loads
-        constexpr int RB = NT >= 9 ? 4 : 2;
-        k_s8_split2_nt<NT, RB><<<(rank + (q_inj ? hc : 0)) / RB, 128, 0, s>>>(q_down, e_down, rank, q_inj ? q_inj : q_down, q_inj ? e_inj : e_down, hc, K, rot, t, raw);
-        return;
-    }
-    if constexpr (NT <= 4) {
     if (q_inj) k_s8_split2<NT><<<rank + hc, 128, 0, s>>>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw);
     else k_s8_split2<NT><<<rank, 128, 0, s>>>(q_down, e_down, rank, q_down, e_down, hc, K, rot, t, raw);
-    }
 }
 
+#if !defined(STRATA_USE_HIP)
 // the same for NT = 2..4 tokens in one block: the up weights of a position are read once for all NT tokens (grid D / 2, no token axis); every token's arithmetic is the one of k_hc_up_mix
 template <int NT>
 __global__ void __launch_bounds__(256) k_hc_up_mix_n(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D,
@@ -849,6 +785,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_n(const float* __restrict__ t
         x_all[static_cast<size_t>(tk) * D + dd] = sum / static_cast<float>(hc);
     }
 }
+#endif
 
 }  // namespace
 
@@ -880,40 +817,32 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
 #endif
     k_hc_norm_rot<<<dim3(hc, N), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
     const int K = hc * D;
-    switch (N) {
-        case 1: run_split2<1>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        case 2: run_split2<2>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        case 3: run_split2<3>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        case 4: run_split2<4>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        case 5: run_split2<5>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        case 6: run_split2<6>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        case 7: run_split2<7>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        case 8: run_split2<8>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        case 9: run_split2<9>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        case 10: run_split2<10>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        case 11: run_split2<11>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        case 12: run_split2<12>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        case 13: run_split2<13>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        case 14: run_split2<14>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        case 15: run_split2<15>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        case 16: run_split2<16>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
-        default: run_split2<16>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
+    for (int t0 = 0; t0 < N; t0 += 4) {
+        const int nb = (N - t0 < 4) ? (N - t0) : 4;
+        const float* rb = rot + static_cast<size_t>(t0) * K;
+        float* tb = t + static_cast<size_t>(t0) * rank;
+        float* rawb = raw + static_cast<size_t>(t0) * hc;
+        switch (nb) {
+            case 1: run_split2<1>(q_down, e_down, rank, q_inj, e_inj, hc, K, rb, tb, rawb, s); break;
+            case 2: run_split2<2>(q_down, e_down, rank, q_inj, e_inj, hc, K, rb, tb, rawb, s); break;
+            case 3: run_split2<3>(q_down, e_down, rank, q_inj, e_inj, hc, K, rb, tb, rawb, s); break;
+            default: run_split2<4>(q_down, e_down, rank, q_inj, e_inj, hc, K, rb, tb, rawb, s); break;
+        }
     }
     const float inv_hc = 1.0f / static_cast<float>(hc);
 #if defined(STRATA_USE_HIP)
-    static const bool hip_verify_n = strata::core::q4_arch_flag("STRATA_Q4_HC_DPB");
-    if (D % 4 == 0 && (!hip_verify_n || N == 1)) {
-        k_hc_up_mix_m<4><<<dim3(D / 4, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 4 positions per block: 6.4 us per call against 23.6 us for the 2-position kernel (R9700; 8 positions: 17 us, 16: 7.5 us)
+    if (D % 4 == 0) {
+        k_hc_up_mix_m<4><<<dim3(D / 4, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);
         return;
     }
+    k_hc_up_mix<<<dim3(D / 2, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);
 #else
     static const int cuda_dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 2, 4);
     if (cuda_dpb == 4 && N == 1 && D % 4 == 0) {
-        k_hc_up_mix_m<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 4 positions per block: halves silu+FWHT recomputation and keeps all 8 warps busy
+        k_hc_up_mix_m<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);
         return;
     }
-#endif
-    switch (N) {   // CUDA and HIP (when verify reuse active): a window of 2..16 tokens in one block (the up weights are read once across all tokens)
+    switch (N) {
         case 1: k_hc_up_mix<<<dim3(D / 2, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
         case 2: k_hc_up_mix_n<2><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
         case 3: k_hc_up_mix_n<3><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
@@ -932,6 +861,7 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
         case 16: k_hc_up_mix_n<16><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
         default: k_hc_up_mix_n<16><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
     }
+#endif
 }
 
 void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, float* hn, float* rot, float* t, float* raw,
@@ -2347,14 +2277,7 @@ __global__ void __launch_bounds__(128) k_skf_q8_halo(const uint8_t* __restrict__
 
 template <int CODE, int NT>
 void launch_skf_q8(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, int nv, float* out, int out_stride, cudaStream_t s) {
-    const int nsb = K >> 8;
-    if (rows >= 192 || nsb < 16) {
-        k_skf_q8_halo<CODE, 1, NT><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, xq, nv, out, out_stride);
-    } else if (nsb >= 32) {
-        k_skf_q8_halo<CODE, 4, NT><<<rows, 128, 0, s>>>(W, rows, K, xq, nv, out, out_stride);
-    } else {
-        k_skf_q8_halo<CODE, 2, NT><<<(rows + 1) / 2, 128, 0, s>>>(W, rows, K, xq, nv, out, out_stride);
-    }
+    k_skf_q8_halo<CODE, 1, NT><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, xq, nv, out, out_stride);
 }
 
 template <int CODE>

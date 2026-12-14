@@ -14,14 +14,11 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "q4/runtime_config.hpp"
+
 namespace strata::q4lite::arch {
 
-inline int env_tri(const char* name) {
-    const char* e = std::getenv(name);
-    if (!e || !e[0]) return -1;
-    if (e[0] == '0' || e[0] == 'f' || e[0] == 'F' || e[0] == 'n' || e[0] == 'N') return 0;
-    return 1;
-}
+inline int env_tri(const char* name) { return strata::q4lite::Q4RuntimeConfig::env_tri(name); }
 
 inline bool master_on() {
     static const bool on = env_tri("STRATA_Q4_ARCH") == 1 || env_tri("STRATA_Q4_ARCH_EXACT") == 1;
@@ -106,30 +103,10 @@ inline bool moe_unified_on(int dev) {
 #endif
 }
 
-// PR 2.4: BF16 4-stream HC residual in prefill (exact mode keeps FP32 I.h)
-inline bool hc_bf16_on(int dev) {
-    static const bool req = sub_on("STRATA_Q4_HC_BF16", "STRATA_Q4_HC_BF16_EXACT");
-    if (!req) return false;
-    if (sub_exact("STRATA_Q4_HC_BF16_EXACT")) return false;
-#if defined(STRATA_USE_HIP)
-    (void)dev;
-    return false;
-#else
-    return cuda_cc_major(dev) >= 8;
-#endif
-}
-
 // PR 2.4: Lifetime-aliased scratch slab (PLE / GDN / QSA disjoint lifetimes - lossless in both exact & fast).
 // Default ON (set STRATA_Q4_SCRATCH_ALIAS=0 to disable).
 inline bool scratch_alias_on() {
-    static const bool req = []() {
-        const int ex = env_tri("STRATA_Q4_SCRATCH_ALIAS_EXACT");
-        if (ex == 1) return true;
-        const int e = env_tri("STRATA_Q4_SCRATCH_ALIAS");
-        if (e >= 0) return e == 1;
-        return true;
-    }();
-    return req;
+    return strata::q4lite::Q4RuntimeConfig::get().scratch_alias;
 }
 
 // PR 2.4: Fused [12352, 2048] GDN input GEMM + single tail scan + cached device attrs.

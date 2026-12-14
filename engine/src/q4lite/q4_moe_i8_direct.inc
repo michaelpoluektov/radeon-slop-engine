@@ -1354,48 +1354,6 @@ __global__ void __launch_bounds__(128) k_i8_dirx_lds_c(const uint8_t* __restrict
 #endif
 }
 
-// Non-compacted fallback (only when n_exp > 256 so code_tile lists are inactive).
-template <int C, bool DN, int NS, int NQ>
-__global__ void __launch_bounds__(128) k_i8_dirx_lds(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base,
-                                                     const uint8_t* const* __restrict__ slab_ptrs, const int* __restrict__ perm,
-                                                     const int* __restrict__ tile_e, const int* __restrict__ tile_j,
-                                                     const int* __restrict__ exp_start, const int* __restrict__ exp_cnt,
-                                                     const int* __restrict__ ntiles, int top_k, int rows, int K, int I,
-                                                     const int8_t* __restrict__ x1, const int8_t* __restrict__ x2,
-                                                     const float* __restrict__ xs, float* __restrict__ out,
-                                                     const uint32_t* __restrict__ e8p, int min_nt = 0) {
-#if defined(__GFX11__)
-    const int tile = blockIdx.y;
-    if (tile >= ntiles[0]) return;
-    const int e = tile_e[tile], jt = tile_j[tile];
-    const int ecnt = exp_cnt[e];
-    if (ecnt < min_nt) return;
-    const ExpertDesc d = desc[layer_base + e];
-    if ((DN ? d.dn_code : d.gu_code) != C) return;
-    const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + e] : (sec4 + d.off);
-    if (!slab) return;
-
-    __shared__ __align__(16) uint32_t s_tab[(C == 1 || C == 7) ? 512 : 1];
-    __shared__ __align__(16) uint8_t s_B[2][NS][NQ * 16][kI8Ld];
-    __shared__ __align__(16) float s_xs[2][NQ * 16];
-    __shared__ int s_trow[NQ * 16];
-    __shared__ int s_opair[NQ * 16];
-
-    const int tid = threadIdx.x;
-    if constexpr (C == 7) {
-        reinterpret_cast<uint4*>(s_tab)[tid] = reinterpret_cast<const uint4*>(e8p)[tid];
-        __syncthreads();
-    } else if constexpr (C == 1) {
-        reinterpret_cast<uint4*>(s_tab)[tid] = reinterpret_cast<const uint4*>(g_trit_tab)[tid];
-        __syncthreads();
-    }
-    const int first = exp_start[e] + jt * (NQ * 16);
-    const int nt = min(NQ * 16, ecnt - jt * (NQ * 16));
-    dirx_lds_tile<C, DN, NS, NQ>(slab + (DN ? d.dn_off : 2 * I), static_cast<int>(blockIdx.x), rows, K, perm + first, nt, top_k,
-                                 x1, x2, xs, out, s_tab, s_B, s_xs, s_trow, s_opair);
-#endif
-}
-
 // ----------------------------------------------------------------------------------------------------------------------------------------------
 // Wave 3 Routed MoE: Zero-split 4-bucket ({128, 64, 32, 16}) non-persistent XOR-swizzled LDS A+B INT8 WMMA + Fused Gate+Up SwiGLU -> BF16!
 // - Eliminates 2.2x padding waste on sparse experts, doubles occupancy to 8-12 waves/SIMD (<=125 VGPRs, 0 spills, 2-4 blocks/CU),

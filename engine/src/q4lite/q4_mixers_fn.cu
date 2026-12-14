@@ -32,7 +32,8 @@ class Q4Mixers final : public Mixers {
 public:
     ~Q4Mixers() override { destroy(); }
 
-    bool init(const GpuModel& m, const EngineOptions& opt, std::string& err) override {
+    bool init(const GpuModel& m, const EngineOptions& opt, std::string& err,
+              void* shared_transient = nullptr, size_t shared_transient_bytes = 0) override {
         destroy();
         m_ = &m;
         const Q4Cfg& c = m.cfg;
@@ -87,6 +88,7 @@ public:
         const size_t gsc = al(gdn_scratch_bytes(gs_, maxn_)), asc = al(attn_scratch_bytes(as_, maxn_, max_ctx_));
         const bool alias_mix = arch::scratch_alias_on();
         const size_t mix_union = alias_mix ? std::max(gdn_proj + gsc, attn_proj + asc) : 0;
+        const bool use_shared_mix = alias_mix && shared_transient != nullptr && shared_transient_bytes >= mix_union;
         const size_t proj = alias_mix ? 0 : (al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs_.hv * 4) + al(M * c.val_dim() * 4) + al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) +
                             al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4));
         max_ver_n_ = opt.enable_verify ? kGdnVerifyMax : 0;
@@ -105,7 +107,7 @@ public:
         const size_t per_gdn_nv = per_gdn - gdn_ver_b, per_attn_nv = per_attn - attn_ver_b;
         KW_ = (S_ > 1 && !use_batched_) ? std::min(8, S_) : 0;   // worker streams of the batched recurrences (0 when STRATA_HALO_Q4 single-stream batched path is active)
         const size_t wscr = static_cast<size_t>(KW_) * (al(gdn_scratch_bytes(gs_, 1)) + al(attn_scratch_bytes(as_, 1, max_ctx_)) + al(attn_decode_dev_bytes()));
-        total = (alias_mix ? mix_union : (proj + gsc + asc)) + al(attn_decode_dev_bytes()) + win_dev_b + per_gdn * n_g + per_attn * n_a +
+        total = (alias_mix ? (use_shared_mix ? 0 : mix_union) : (proj + gsc + asc)) + al(attn_decode_dev_bytes()) + win_dev_b + per_gdn * n_g + per_attn * n_a +
                 static_cast<size_t>(S_ - 1) * (per_gdn_nv * n_g + per_attn_nv * n_a) + wscr;
         if (global_pool().active()) {
             arena_ = global_pool().alloc(ArenaKind::GdnSlots, total, 256, "q4_mixers_arena", err);
@@ -128,8 +130,9 @@ public:
         uint8_t* p = (uint8_t*) arena_;
         auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return (void*) r; };
         if (alias_mix) {
-            // Phase 2 PR 2.4: GDN and QSA layers have strictly disjoint lifetimes -> alias projections & scratch in one union slab!
-            uint8_t* ubase = (uint8_t*) take(mix_union);
+            // Phase 2 PR 2.4 + R3: GDN and QSA layers have strictly disjoint lifetimes -> alias projections & scratch in one union slab
+            // (shared with Q4Engine::scratch_union when provided, eliminating duplicate mixer transient scratch).
+            uint8_t* ubase = use_shared_mix ? static_cast<uint8_t*>(shared_transient) : (uint8_t*) take(mix_union);
             uint8_t* pg = ubase;
             auto take_g = [&](size_t b) { uint8_t* r = pg; pg += al(b); return (void*) r; };
             pj_qkv_ = (float*) take_g((size_t) maxn_ * c.conv_dim() * 4);
@@ -1437,5 +1440,37 @@ private:
 }  // namespace
 
 std::unique_ptr<Mixers> make_mixers() { return std::unique_ptr<Mixers>(new Q4Mixers()); }
+
+size_t mixers_transient_bytes(const GpuModel& m, const EngineOptions& opt) {
+    if (!arch::scratch_alias_on()) return 0;
+    const Q4Cfg& c = m.cfg;
+    GdnShape gs{};
+    gs.hk = c.gdn_kheads; gs.hv = c.gdn_vheads; gs.S = c.gdn_kdim; gs.conv_k = c.conv_k;
+    AttnShape as{};
+    as.nh = c.n_head; as.nkv = c.n_kv; as.hd = c.head_dim; as.n_rot = c.rope_dim;
+    as.ixh = c.ix_heads; as.ixd = c.ix_dim; as.ixb = c.ix_group; as.ix_budget = c.ix_budget;
+    const int maxn = std::max(opt.max_tokens, kGdnVerifyMax);
+    const int S = std::max(1, std::min(opt.slots, maxn));
+    const bool use_halo = halo_q4_on(opt.device);
+    const char* paged_env = std::getenv("Q4_PAGED_KV");
+    const bool paged_env_ok = !(paged_env && (paged_env[0] == '0' || paged_env[0] == 'f' || paged_env[0] == 'F' || paged_env[0] == 'n' || paged_env[0] == 'N'));
+    const bool use_radix = (opt.use_paged_kv && paged_env_ok && S >= 1) ||
+                           (use_halo && halo_q4_env_sub("STRATA_HALO_Q4_PAGED_KV", true) && S >= 2);
+    const int max_ctx = use_radix ? ((opt.max_ctx + 63) / 64 * 64) : ((opt.max_ctx + 3) / 4 * 4);
+    int n_a = 0;
+    for (int il = 0; il < c.n_layers; ++il) if (c.is_full[il]) ++n_a;
+    int kv_fmt = opt.kv_format;
+    if (halo_q4_fast(opt.device) && S >= 2) {
+        kv_fmt = StrixRadixPagedArena::pick_kv_format_for_budget(as, n_a, S, max_ctx, kv_fmt, opt.device);
+    }
+    attn_set_kv_format(kv_fmt);
+    auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
+    const size_t M = static_cast<size_t>(maxn);
+    const size_t gdn_proj = al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs.hv * 4) + al(M * c.val_dim() * 4) + al(M * c.val_dim() * 4);
+    const size_t attn_proj = al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) + al(M * as.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4);
+    const size_t gsc = al(gdn_scratch_bytes(gs, maxn));
+    const size_t asc = al(attn_scratch_bytes(as, maxn, max_ctx));
+    return std::max(gdn_proj + gsc, attn_proj + asc);
+}
 
 }  // namespace strata::q4lite
