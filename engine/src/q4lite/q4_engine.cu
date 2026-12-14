@@ -22,6 +22,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -64,6 +65,11 @@ struct MoeScratch {
     bool tc = false;          // tensor-core grouped kernels for batches of >= tc_min_n tokens
     int tc_min_n = 64, tc_mode = 0;
     unsigned tc_mask = 0;     // the expert codes of the model
+    // Per-layer exact GU/DN code masks & per-code expert counts (host-only, populated once experts are loaded)
+    std::vector<unsigned> layer_gu_mask;
+    std::vector<unsigned> layer_dn_mask;
+    std::vector<std::array<int, 9>> layer_gu_cnt;
+    std::vector<std::array<int, 9>> layer_dn_cnt;
     // STRATA_HALO_Q4 fast form (STRATA_HALO_Q4_ACTQ8, default on there): the per-pair kernels of 1..q8_max tokens run on Q8_1 activations (v_dot4: xr and the expert activations quantised)
     gpu::Q8Blk* q8x = nullptr;   // [q8_max][D / 64]
     gpu::Q8Blk* q8a = nullptr;   // [q8_max * top_k][I_moe / 64]
@@ -74,6 +80,28 @@ bool tc_codes_ok(const GpuModel& m, MoeScratch& ms) {
     unsigned mask = 0;
     for (int code = 0; code < 16; ++code) if (m.has_code[code]) mask |= 1u << code;
     ms.tc_mask = mask;
+    if (mask != 0 && ms.layer_gu_mask.empty() && !m.experts.empty()) {
+        const int nl = m.cfg.n_layers, ne = m.cfg.n_exp;
+        if (static_cast<int>(m.experts.size()) >= nl * ne) {
+            ms.layer_gu_mask.assign(nl, 0u);
+            ms.layer_dn_mask.assign(nl, 0u);
+            ms.layer_gu_cnt.assign(nl, std::array<int, 9>{});
+            ms.layer_dn_cnt.assign(nl, std::array<int, 9>{});
+            for (int il = 0; il < nl; ++il) {
+                for (int e = 0; e < ne; ++e) {
+                    const auto& d = m.experts[static_cast<size_t>(il) * ne + e];
+                    if (d.gu_code >= 1 && d.gu_code <= 8) {
+                        ms.layer_gu_mask[il] |= (1u << d.gu_code);
+                        ms.layer_gu_cnt[il][d.gu_code] += 1;
+                    }
+                    if (d.dn_code >= 1 && d.dn_code <= 8) {
+                        ms.layer_dn_mask[il] |= (1u << d.dn_code);
+                        ms.layer_dn_cnt[il][d.dn_code] += 1;
+                    }
+                }
+            }
+        }
+    }
     return mask != 0 && (mask & ~((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8))) == 0;
 }
 void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s,
@@ -826,10 +854,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
         static const bool halo_hc_pf = halo_q4_env_sub("STRATA_HALO_Q4_HC_PF", true);
         static const bool halo_hc_q8 = halo_q4_env_sub("STRATA_HALO_Q4_HC_Q8", true);
+        bool xr_fused = false;
         if (I.halo == 2 && !no_fuse && halo_hc_pf && N >= 128 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || hw.inject.code == 8) &&
-            gpu::hc_read_prefill_halo(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw, I.x, st)) {
-            // STRATA_HALO_Q4 fast form (HIP gfx11/gfx12): fused prefill HC read (~112 GB -> ~31 GB DRAM per 4K chunk)
+            gpu::hc_read_prefill_halo(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw, I.x, st, want_xr ? I.xr : nullptr)) {
+            xr_fused = want_xr;
+            // STRATA_HALO_Q4 fast form (HIP gfx11/gfx12): fused prefill HC read (with fused fwht128 -> xr when want_xr)
         } else if (I.halo && !no_fuse && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok_halo(c.hc, D, c.hc_rank, HD, N) &&
             (N <= 4 || I.win_mode || (I.batch && !I.seg))) {
@@ -854,7 +884,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
             if (has_data(hw.inject)) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
         }
-        if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
+        if (want_xr && !xr_fused) L::fwht128(I.x, I.xr, N, D, st);
     };
     auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
     auto f_inject_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
@@ -863,8 +893,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         static const bool halo_hc_q8 = halo_q4_env_sub("STRATA_HALO_Q4_HC_Q8", true);
         if (I.halo == 2 && !no_fuse && halo_hc_pf && N >= 128 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || hw.inject.code == 8) &&
-            gpu::hc_inject_read_prefill_halo(I.h, I.y, I.raw, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw, I.x, st)) {
-            if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
+            gpu::hc_inject_read_prefill_halo(I.h, I.y, I.raw, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw, I.x, st, want_xr ? I.xr : nullptr)) {
             return;
         }
         if (I.halo && !no_fuse && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
@@ -882,9 +911,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         f_hc_read(hw, want_xr, st);
     };
     std::string stage_err;   // the SSD tier's failure (f_moe cannot return one)
-    auto f_moe = [&](int il, cudaStream_t st, bool fuse_inject = false) {
+    auto f_moe = [&](int il, cudaStream_t st, bool fuse_inject = false, bool xr_ready = false, bool xr_i8_ready = false) {
         const MoeLayer& e = m_->layers[il].moe;
-        L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
+        if (!xr_ready && !xr_i8_ready) L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
         // the shared expert on a second stream (fork / join with events: on HIP with STRATA_HIP_GRAPH_1STREAM=1 or Halo, single-stream)
         const bool halo_one_stream = I.halo != 0 && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true);
         const bool hip_in_graph = strata::core::q4_arch_env_on("STRATA_HIP_GRAPH_1STREAM") &&
@@ -893,8 +922,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         cudaStream_t s2 = two ? I.s2 : st;
         if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
         const bool sh_min = (gpu::g_pf_i8_dense > 0 && N >= 32);
-        const bool sh_tc = N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
-                           gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
+        const bool sh_gate_ok = N > 1 && sh_min &&
+                                (xr_i8_ready && !two
+                                     ? gpu::dense_gemm_reuse(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, nullptr, N, I.sh_a, c.I_shared, s2)
+                                     : gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2));
+        const bool sh_tc = sh_gate_ok &&
+                           gpu::dense_gemm_reuse(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
         bool xr_q8_ready = false;
         if (sh_tc) {
             gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: tensor-core GEMMs + SwiGLU
@@ -911,12 +944,25 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gemv_dense(e.sh_up, I.xr, N, I.shr, c.I_shared, s2);
             gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);
         }
-        L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
-        gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
+        static const bool halo_moe_v3 = halo_q4_env_sub("STRATA_HALO_Q4_MOE_V3", true);
+        int eff_grp_min = (I.win_mode && N <= 16) ? 0 : opt.moe_tc_min_n;
+        static const int halo_win_grp = halo_q4_env_sub_int("STRATA_HALO_Q4_WIN_GRP", 2);
+        if (I.halo && I.win_mode && halo_win_grp > 0) eff_grp_min = halo_win_grp;
+        const bool try_moe_v3 = halo_moe_v3 && I.halo == 2 && !no_fuse && !opt.capture && !fuse_inject && N >= 128 &&
+                                eff_grp_min > 0 && I.moe.tc && N >= I.moe.tc_min_n && I.moe.gw.perm && tc_codes_ok(*m_, I.moe);
+        const bool defer_sh_dn = sh_tc && !two && try_moe_v3;
+        if (!defer_sh_dn) {
+            if (!(sh_tc && gpu::dense_gemm_fwht(e.sh_down.p, e.sh_down.code, e.sh_down.rows, e.sh_down.cols, e.sh_down.qp, e.sh_down.ep, I.sh_a, N, I.sh_y, D, s2))) {
+                L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
+                gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
+            }
+        }
         const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") &&
                                   ((gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || (I.win_mode && N <= 16))) ||
                                    (I.halo == 2 && I.batch && !I.seg && gpu::router_fused_ok_halo(c.n_exp, D, c.top_k, N)));
-        if (!fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
+        const bool prefill_fused_router = !fused_router && !no_fuse && I.halo == 2 && e.gate_bf16 != nullptr &&
+                                          gpu::router_prefill_bf16_wmma_ok(c.n_exp, D, c.top_k, N);
+        if (!fused_router && !prefill_fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
         if (two) cudaEventRecord(I.ev_join, s2);
         if (fused_router) {
             if (e.gate_bf16) {
@@ -924,6 +970,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             } else {
                 gpu::router_fused(e.gate, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);   // router + shared-expert gate dot + softmax/top-k in one launch
             }
+        } else if (prefill_fused_router) {
+            gpu::router_prefill_bf16_wmma(e.gate_bf16, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.sg, I.ridx, I.rw, st);
         } else {
             if (e.gate_bf16) gpu::gemv_bf16(e.gate_bf16, c.n_exp, D, I.x, N, I.rlog, st);
             else L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
@@ -931,17 +979,38 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
         if (opt.profile) sec("router_shared");
         if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";
+        bool used_moe_v3_bf16 = false;
         {
-            int eff_grp_min = (I.win_mode && N <= 16) ? 0 : opt.moe_tc_min_n;
-            static const int halo_win_grp = halo_q4_env_sub_int("STRATA_HALO_Q4_WIN_GRP", 2);
-            if (I.halo && I.win_mode && halo_win_grp > 0) eff_grp_min = halo_win_grp;
-            const bool use_moe_q8 = (I.halo == 2 && I.moe.q8_max > 0 && N <= I.moe.q8_max);
-            moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, nullptr,
-                       use_moe_q8 ? I.moe.q8x : nullptr, use_moe_q8 ? I.moe.q8a : nullptr, xr_q8_ready);
+            if (try_moe_v3) {
+                const int lb = il * c.n_exp;
+                const bool have_layer_codes = static_cast<int>(I.moe.layer_gu_mask.size()) > il;
+                const unsigned gu_m = have_layer_codes ? I.moe.layer_gu_mask[il] : I.moe.tc_mask;
+                const unsigned dn_m = have_layer_codes ? I.moe.layer_dn_mask[il] : I.moe.tc_mask;
+                const int* gu_cnt = have_layer_codes ? I.moe.layer_gu_cnt[il].data() : nullptr;
+                const int* dn_cnt = have_layer_codes ? I.moe.layer_dn_cnt[il].data() : nullptr;
+                used_moe_v3_bf16 = gpu::grouped_tc_moe_v3_bf16(
+                    I.moe.gw, m_->d_sec4, m_->d_experts, lb, m_->d_slab_ptrs,
+                    I.ridx, N, c.top_k, D, c.I_moe, I.xr,
+                    reinterpret_cast<uint16_t*>(I.act), reinterpret_cast<uint16_t*>(I.ye),
+                    gu_m, dn_m, st, gu_cnt, dn_cnt, defer_sh_dn);
+            }
+            if (!used_moe_v3_bf16) {
+                const bool use_moe_q8 = (I.halo == 2 && I.moe.q8_max > 0 && N <= I.moe.q8_max);
+                moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, nullptr,
+                           use_moe_q8 ? I.moe.q8x : nullptr, use_moe_q8 ? I.moe.q8a : nullptr, xr_q8_ready);
+            }
+        }
+        if (defer_sh_dn) {
+            if (!gpu::dense_gemm_fwht(e.sh_down.p, e.sh_down.code, e.sh_down.rows, e.sh_down.cols, e.sh_down.qp, e.sh_down.ep, I.sh_a, N, I.sh_y, D, st)) {
+                L::fwht128(I.sh_a, I.shr, N, c.I_shared, st);
+                gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, st);
+            }
         }
         if (opt.profile) sec("moe_routed");
         if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
-        if (fuse_inject && N >= 1 && N <= 8 && gpu::q4_sublayer_mega_enabled(opt.device)) {
+        if (used_moe_v3_bf16) {
+            gpu::moe_merge_bf16(reinterpret_cast<const uint16_t*>(I.ye), I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
+        } else if (fuse_inject && N >= 1 && N <= 8 && gpu::q4_sublayer_mega_enabled(opt.device)) {
             gpu::Q4MoeHcSublayerParams mp{};
             mp.M = N;
             mp.D = D;
@@ -1412,6 +1481,22 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     sec("embed");
     const bool use_hc_bf16 = (I.h_bf16 != nullptr && I.hc_rstd != nullptr) && N >= 64 && !opt.capture &&
                              !I.win_mode && !I.batch && !I.seg && D == 2048 && c.hc == 4 && c.hc_rank == 256;
+    static const bool halo_hc_pf_en = halo_q4_env_sub("STRATA_HALO_Q4_HC_PF", true);
+    static const bool halo_hc_bf16_en = halo_q4_env_sub("STRATA_HALO_Q4_HC_BF16", true);
+    bool use_halo_hc_bf16 = !use_hc_bf16 && I.halo == 2 && !no_fuse && halo_hc_pf_en && halo_hc_bf16_en &&
+                            N >= 128 && !opt.capture && !I.win_mode && !I.batch && !I.seg &&
+                            D == 2048 && c.hc == 4 && c.hc_rank == 256 && I.hn != nullptr &&
+                            I.rot != nullptr && I.u != nullptr && I.trot != nullptr;
+    if (use_halo_hc_bf16) {
+        for (int il = 0; il < c.n_layers && use_halo_hc_bf16; ++il) {
+            const auto& ha = m_->layers[il].hc_attn;
+            const auto& hm = m_->layers[il].hc_mlp;
+            if (!ha.down.p || !ha.up.p || ha.down.code != 8 || ha.up.code != 8 || (ha.inject.p && ha.inject.code != 8) ||
+                !hm.down.p || !hm.up.p || hm.down.code != 8 || hm.up.code != 8 || (hm.inject.p && hm.inject.code != 8))
+                use_halo_hc_bf16 = false;
+        }
+    }
+    uint16_t* halo_h_bf16 = use_halo_hc_bf16 ? reinterpret_cast<uint16_t*>(I.hn) : nullptr;
     auto f_hc_read_bf16 = [&](const HcWeights& hw, bool scatter_prev, bool want_xr, cudaStream_t st) {
         gpu::hc_scatter_norm_fwht_bf16(I.h_bf16, scatter_prev ? I.y : nullptr, scatter_prev ? I.raw : nullptr,
                                        hw.norm, c.hc, D, c.eps, N, I.hc_rstd, I.rot, st);
@@ -1424,6 +1509,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     if (use_hc_bf16) {
         gpu::hc_f32_to_bf16(I.h, I.h_bf16, static_cast<size_t>(N) * HD, s);
+    } else if (use_halo_hc_bf16) {
+        gpu::hc_f32_to_bf16_halo(I.h, halo_h_bf16, static_cast<size_t>(N) * HD, s);
     }
     bool bf16_pending_scatter = false;
     static const bool mi_gen = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
@@ -1434,34 +1521,78 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (use_hc_bf16) {
                 if (bf16_pending_scatter) { gpu::hc_inject_bf16(I.h_bf16, I.y, I.raw, c.hc, D, N, s); bf16_pending_scatter = false; }
                 gpu::hc_bf16_to_f32(I.h_bf16, I.h, static_cast<size_t>(N) * HD, s);
+            } else if (use_halo_hc_bf16) {
+                if (bf16_pending_scatter) { gpu::hc_inject_bf16_halo(halo_h_bf16, I.y, I.raw, c.hc, D, N, s); bf16_pending_scatter = false; }
+                gpu::hc_bf16_to_f32_halo(halo_h_bf16, I.h, static_cast<size_t>(N) * HD, s);
             }
             f_ple(il, s);
             if (use_hc_bf16) {
                 gpu::hc_f32_to_bf16(I.h, I.h_bf16, static_cast<size_t>(N) * HD, s);
+            } else if (use_halo_hc_bf16) {
+                gpu::hc_f32_to_bf16_halo(I.h, halo_h_bf16, static_cast<size_t>(N) * HD, s);
             }
             capture(il, "after_ple", I.h, HD);
             sec("ple");
         }
+        bool attn_xr_i8 = false;
         if (use_hc_bf16) {
             f_hc_read_bf16(Ly.hc_attn, bf16_pending_scatter, true, s);
+            bf16_pending_scatter = false;
+        } else if (use_halo_hc_bf16) {
+            int8_t* xr_i8 = nullptr;
+            float* xr_xs = nullptr;
+            const bool can_i8 = !I.seg && !I.batch && !opt.capture && N >= 128 &&
+                                gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
+                                (Ly.is_full ? (Ly.attn.q.p != nullptr && Ly.attn.q.code == 8)
+                                            : (Ly.gdn.qkv.p != nullptr && Ly.gdn.qkv.code == 8)) &&
+                                gpu::dense_ws_prepare_i8(static_cast<size_t>(N) * static_cast<size_t>(D), s, xr_i8, xr_xs);
+            // Attention mixer never reads unrotated I.x; skipping I.x write on full-attn layers saves 8.4 MB/layer!
+            float* attn_x_out = (Ly.is_full && !I.seg && !I.batch && !opt.capture) ? nullptr : I.x;
+            gpu::hc_inject_read_prefill_halo_bf16(halo_h_bf16, bf16_pending_scatter ? I.y : nullptr, bf16_pending_scatter ? I.raw : nullptr,
+                                                  Ly.hc_attn.norm, Ly.hc_attn.down.p, Ly.hc_attn.up.p, Ly.hc_attn.inject.p,
+                                                  c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw,
+                                                  attn_x_out, can_i8 ? nullptr : I.xr, s, xr_i8, xr_xs);
+            attn_xr_i8 = can_i8;
             bf16_pending_scatter = false;
         } else {
             f_hc_read(Ly.hc_attn, true, s);
         }
         sec("hc_pre");
         capture(il, "attn_x", I.x, D);
+        const float* mix_xr = attn_xr_i8 ? nullptr : I.xr;
         const bool okm = I.seg ? (Ly.is_full ? I.mix->attn_seg(il, I.x, I.xr, N, static_cast<int>(I.sg_slot.size()), I.sg_slot.data(), I.sg_row0.data(), I.sg_n.data(), I.sg_pos.data(), I.y, s, err)
                                               : I.mix->gdn_seg(il, I.x, I.xr, N, static_cast<int>(I.sg_slot.size()), I.sg_slot.data(), I.sg_row0.data(), I.sg_n.data(), I.sg_pos.data(), I.y, s, err))
                          : I.batch ? (Ly.is_full ? I.mix->attn_batch(il, I.x, I.xr, N, I.bslot.data(), I.bpos.data(), I.y, s, err) : I.mix->gdn_batch(il, I.x, I.xr, N, I.bslot.data(), I.bpos.data(), I.y, s, err))
-                                 : (Ly.is_full ? I.mix->attn(il, I.x, I.xr, N, pos_, I.y, s, err) : I.mix->gdn(il, I.x, I.xr, N, pos_, I.y, s, err));
+                                 : (Ly.is_full ? I.mix->attn(il, I.x, mix_xr, N, pos_, I.y, s, err) : I.mix->gdn(il, I.x, mix_xr, N, pos_, I.y, s, err));
         if (!okm) return false;
         capture(il, "mixer_y", I.y, D);
         sec(Ly.is_full ? "attn" : "gdn");
+        bool mlp_xr_ready = false;
+        bool mlp_xr_i8 = false;
         if (use_hc_bf16) {
             // Fused into hc_mlp read: 1 BF16 read + 1 BF16 write instead of separate hc_inject + hc_norm + fwht128!
             f_hc_read_bf16(Ly.hc_mlp, true, false, s);
+        } else if (use_halo_hc_bf16) {
+            static const bool halo_moe_v3_chk = halo_q4_env_sub("STRATA_HALO_Q4_MOE_V3", true);
+            static const bool halo_1s_chk = halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true);
+            int8_t* xr_i8 = nullptr;
+            float* xr_xs = nullptr;
+            const bool can_mlp_i8 = halo_moe_v3_chk && halo_1s_chk && !I.seg && !I.batch && !opt.capture && N >= 128 &&
+                                    Ly.moe.sh_gate.p && Ly.moe.sh_up.p && Ly.moe.sh_gate.code == 8 && Ly.moe.sh_up.code == 8 &&
+                                    opt.moe_tc_min_n > 0 && I.moe.tc && N >= I.moe.tc_min_n && I.moe.gw.perm && tc_codes_ok(*m_, I.moe) &&
+                                    gpu::dense_ws_prepare_i8(static_cast<size_t>(N) * static_cast<size_t>(D), s, xr_i8, xr_xs);
+            gpu::hc_inject_read_prefill_halo_bf16(halo_h_bf16, I.y, I.raw,
+                                                  Ly.hc_mlp.norm, Ly.hc_mlp.down.p, Ly.hc_mlp.up.p, Ly.hc_mlp.inject.p,
+                                                  c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw,
+                                                  I.x, can_mlp_i8 ? nullptr : I.xr, s, xr_i8, xr_xs);
+            mlp_xr_ready = !can_mlp_i8;
+            mlp_xr_i8 = can_mlp_i8;
         } else if (!opt.capture) {
-            f_inject_hc_read(Ly.hc_mlp, false, s);
+            const bool fuse_mlp_xr = (I.halo == 2 && !no_fuse && halo_hc_pf_en && N >= 128 &&
+                                      Ly.hc_mlp.down.p && Ly.hc_mlp.up.p && Ly.hc_mlp.down.code == 8 && Ly.hc_mlp.up.code == 8 &&
+                                      (!Ly.hc_mlp.inject.p || Ly.hc_mlp.inject.code == 8) && D == 2048 && c.hc == 4 && c.hc_rank == 256);
+            f_inject_hc_read(Ly.hc_mlp, fuse_mlp_xr, s);
+            mlp_xr_ready = fuse_mlp_xr;
         } else {
             f_inject(s);
             capture(il, "h_attn", I.h, HD);
@@ -1469,8 +1600,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
         sec("hc_pre");
         capture(il, "mlp_x", I.x, D);
-        const bool fuse_moe_inj = !opt.capture && !use_hc_bf16 && mi_gen && has_data(Ly.hc_mlp.inject);
-        f_moe(il, s, fuse_moe_inj);
+        const bool fuse_moe_inj = !opt.capture && !use_hc_bf16 && !use_halo_hc_bf16 && mi_gen && has_data(Ly.hc_mlp.inject);
+        f_moe(il, s, fuse_moe_inj, mlp_xr_ready, mlp_xr_i8);
         if (!stage_err.empty()) { err = stage_err; return false; }
         if (opt.capture) {
             capture(il, "moe_y", I.y, D);
@@ -1483,7 +1614,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             cap_["L" + std::to_string(il) + ".route_idx"] = std::move(rf);
             cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
         }
-        if (use_hc_bf16) {
+        if (use_hc_bf16 || use_halo_hc_bf16) {
             bf16_pending_scatter = true;
         } else if (!fuse_moe_inj) {
             f_inject(s);
@@ -1491,11 +1622,15 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         capture(il, "h_out", I.h, HD);
         return true;
     };
-    for (int il = 0; il < c.n_layers; ++il)
+    for (int il = 0; il < c.n_layers; ++il) {
         if (!run_layer(il)) return false;
+    }
     if (use_hc_bf16) {
         if (bf16_pending_scatter) { gpu::hc_inject_bf16(I.h_bf16, I.y, I.raw, c.hc, D, N, s); bf16_pending_scatter = false; }
         gpu::hc_bf16_to_f32(I.h_bf16, I.h, static_cast<size_t>(N) * HD, s);
+    } else if (use_halo_hc_bf16) {
+        if (bf16_pending_scatter) { gpu::hc_inject_bf16_halo(halo_h_bf16, I.y, I.raw, c.hc, D, N, s); bf16_pending_scatter = false; }
+        gpu::hc_bf16_to_f32_halo(halo_h_bf16, I.h, static_cast<size_t>(N) * HD, s);
     }
     f_final(s);
     if (!I.hint.empty() && !opt.profile) {

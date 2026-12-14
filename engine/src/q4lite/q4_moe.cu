@@ -1686,11 +1686,11 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
             const char* e = std::getenv("STRATA_Q4_PF_I8_128");
             return (e && e[0] == '0') ? 0 : 1;
         }();
-        const bool is_128 = (W && nq == 4 && use_128 && N >= 128 && rows >= 512);
-        const int blocks = is_128 ? (((rows + 127) / 128) * ((N + 127) / 128))
-                                  : (((rows + 127) / 128) * ((N + nq * 16 - 1) / (nq * 16)));
+        const bool is_64x128 = (W && i8 == 1 && nq == 4 && use_128 && N >= 128 && rows >= 256);
+        const int blocks = is_64x128 ? (((rows + 63) / 64) * ((N + 127) / 128))
+                                     : (((rows + 127) / 128) * ((N + nq * 16 - 1) / (nq * 16)));
         // On 12-CU (6-WGP) gfx1103, 36 blocks already fills 3 blocks/CU (12-24 waves/CU); avoid wasteful split-K + k_sum_z DRAM round-trips!
-        const int z_target = halo_q4_is_gfx1103(dev) ? (is_128 ? 24 : 36) : (halo_m == 2 ? 80 : 192);
+        const int z_target = halo_q4_is_gfx1103(dev) ? (is_64x128 ? 24 : 36) : (halo_m == 2 ? 80 : 192);
         int z = 1;
         while (blocks * z < z_target && z < 8 && nsb_d % (z * 2) == 0 && nsb_d / (z * 2) >= 2) z *= 2;
         float* dst_d = out;
@@ -1808,6 +1808,25 @@ bool dense_gemm_fwht(const uint8_t* W, int code, int rows, int K, const int8_t* 
 bool dense_gemm_fwht_h16(const uint8_t* W, int code, int rows, int K, const uint16_t* y16, int N, float* out, int out_stride, cudaStream_t s) {
     return dense_gemm_hip_impl(W, code, rows, K, nullptr, nullptr, y16, N, out, out_stride, s, 3);
 }
+bool dense_ws_prepare_i8(size_t elems, cudaStream_t s, int8_t*& x1_out, float*& xs_out) {
+    x1_out = nullptr;
+    xs_out = nullptr;
+    if (g_pf_i8_dense <= 0 || elems == 0 || (elems & 63u) != 0) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (halo_q4_mode(dev) != 2 || !tc8_available(dev)) return false;
+    static const int halo_ns = halo_q4_env_sub_int("STRATA_HALO_Q4_PF_I8_NS", 1);
+    if (halo_ns != 1) return false;
+    DenseWsH* ws = dense_ws_for_stream(s);
+    if (!ws) return false;
+    if (elems > ws->x_cap || !ws->x1 || !ws->xs) {
+        std::lock_guard<std::mutex> lk(g_dw_mu);
+        if (!dense_ws_alloc_locked(*ws, elems, ws->part_cap ? ws->part_cap : (4ULL << 20))) return false;
+    }
+    x1_out = ws->x1;
+    xs_out = ws->xs;
+    return true;
+}
 void dense_release() {
     std::lock_guard<std::mutex> lk(g_dw_mu);
     for (int i = 0; i < kMaxDenseStreams; ++i) {
@@ -1856,6 +1875,31 @@ bool grouped_tc_gu(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, in
 bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, int mode,
                    unsigned code_mask, cudaStream_t s) {
     return tc_go(true, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, mode, code_mask, s);
+}
+
+bool grouped_tc_moe_v3_bf16(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs,
+                            const int* d_idx, int N, int top_k, int D, int I, const float* d_xr, uint16_t* d_act_bf16, uint16_t* d_ye_bf16,
+                            unsigned gu_mask, unsigned dn_mask, cudaStream_t s,
+                            const int* gu_code_cnt, const int* dn_code_cnt, bool reuse_dense_xr) {
+#if defined(STRATA_USE_HIP)
+    const int8_t* pre_x1 = nullptr;
+    const float* pre_xs = nullptr;
+    if (reuse_dense_xr) {
+        static const int halo_ns = halo_q4_env_sub_int("STRATA_HALO_Q4_PF_I8_NS", 1);
+        DenseWsH* ws = dense_ws_for_stream(s);
+        if (halo_ns == 1 && ws && ws->x1 && ws->xs && ws->x_cap >= static_cast<size_t>(N) * static_cast<size_t>(D)) {
+            pre_x1 = ws->x1;
+            pre_xs = ws->xs;
+        }
+    }
+    return tc8_v3_moe_bf16(w, sec4, desc, layer_base, slab_ptrs, d_idx, N, top_k, D, I, d_xr, d_act_bf16, d_ye_bf16,
+                           gu_mask, dn_mask, gu_code_cnt, dn_code_cnt, pre_x1, pre_xs, s);
+#else
+    (void)w; (void)sec4; (void)desc; (void)layer_base; (void)slab_ptrs; (void)d_idx; (void)N; (void)top_k; (void)D; (void)I;
+    (void)d_xr; (void)d_act_bf16; (void)d_ye_bf16; (void)gu_mask; (void)dn_mask; (void)s;
+    (void)gu_code_cnt; (void)dn_code_cnt; (void)reuse_dense_xr;
+    return false;
+#endif
 }
 
 bool dense_gemm_gdn_in_fused(const uint8_t*, int, int, const uint8_t*, int, int, const float*, const float*, int, int, const float*, const float*, int,

@@ -433,14 +433,19 @@ __device__ __forceinline__ fa_h16 fa_decode_16(const FaKvRaw<KV_MODE, IS_V>& raw
         out = __builtin_bit_cast(fa_h16, ab);
     } else if constexpr (is_i8) {
         const _Float16 sc = __builtin_bit_cast(_Float16, raw.sc);
+        const fa_h2 sc2 = {sc, sc};
         const uint32_t w[4] = {raw.p0.x, raw.p0.y, raw.p0.z, raw.p0.w};
+        fa_h2 out2[8];
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            out[4 * k + 0] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>(w[k]      ))) * sc;
-            out[4 * k + 1] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>(w[k] >>  8))) * sc;
-            out[4 * k + 2] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>(w[k] >> 16))) * sc;
-            out[4 * k + 3] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>(w[k] >> 24))) * sc;
+            const fa_h2 a = {static_cast<_Float16>(static_cast<int8_t>(w[k]      )),
+                             static_cast<_Float16>(static_cast<int8_t>(w[k] >>  8))};
+            const fa_h2 b = {static_cast<_Float16>(static_cast<int8_t>(w[k] >> 16)),
+                             static_cast<_Float16>(static_cast<int8_t>(w[k] >> 24))};
+            out2[2 * k + 0] = a * sc2;
+            out2[2 * k + 1] = b * sc2;
         }
+        out = __builtin_bit_cast(fa_h16, out2);
     } else {
         const _Float16 sc = __builtin_bit_cast(_Float16, raw.sc);
         const int hi = g_d & 1;

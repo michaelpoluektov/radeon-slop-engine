@@ -250,6 +250,35 @@ void moe_merge(const float* ye, const float* w, const float* sh, const float* sg
     moe_merge_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(ye, w, sh, sg, top_k, D, y);
 }
 
+namespace {
+__global__ void __launch_bounds__(256)
+k_moe_merge_bf16_v4(const uint16_t* __restrict__ ye_b, const float* __restrict__ rw, const float* __restrict__ sh_y,
+                    const float* __restrict__ sg, int top_k, int D, float* __restrict__ y_out) {
+    const int tk = static_cast<int>(blockIdx.y);
+    const int d4 = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) * 4;
+    if (d4 >= D) return;
+    const float g = 1.0f / (1.0f + __expf(-sg[tk]));
+    const float4 sy = *reinterpret_cast<const float4*>(sh_y + static_cast<size_t>(tk) * D + d4);
+    float a0 = g * sy.x, a1 = g * sy.y, a2 = g * sy.z, a3 = g * sy.w;
+    const int base_p = tk * top_k;
+    for (int k = 0; k < top_k; ++k) {
+        const float w = rw[base_p + k];
+        const uint2 r = *reinterpret_cast<const uint2*>(ye_b + static_cast<size_t>(base_p + k) * D + d4);
+        a0 = fmaf(w, __uint_as_float((r.x & 0xFFFFu) << 16), a0);
+        a1 = fmaf(w, __uint_as_float(r.x & 0xFFFF0000u), a1);
+        a2 = fmaf(w, __uint_as_float((r.y & 0xFFFFu) << 16), a2);
+        a3 = fmaf(w, __uint_as_float(r.y & 0xFFFF0000u), a3);
+    }
+    *reinterpret_cast<float4*>(y_out + static_cast<size_t>(tk) * D + d4) = make_float4(a0, a1, a2, a3);
+}
+}  // namespace
+
+void moe_merge_bf16(const uint16_t* ye_bf16, const float* w, const float* sh, const float* sg, int N, int top_k, int D, float* y, cudaStream_t s) {
+    if (N <= 0 || D <= 0) return;
+    const unsigned gx = static_cast<unsigned>(((D >> 2) + 255) / 256);
+    k_moe_merge_bf16_v4<<<dim3(gx, static_cast<unsigned>(N)), 256, 0, s>>>(ye_bf16, w, sh, sg, top_k, D, y);
+}
+
 // moe_merge + hc_inject for one token: h[c*D + d] += y[d] * 2 * sigmoid(raw[c] / hc) with y = sum_k w_k ye_k + sigmoid(sg) * sh (the same float operations as the two kernels)
 namespace {
 __global__ void moe_merge_inject_kernel(const float* __restrict__ ye, const float* __restrict__ w, const float* __restrict__ sh, const float* __restrict__ sg, const float* __restrict__ raw, int top_k, int D, int hc,

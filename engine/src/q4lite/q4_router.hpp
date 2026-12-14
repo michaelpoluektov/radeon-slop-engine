@@ -13,6 +13,9 @@ bool router_fused_ok_halo(int E, int D, int top_k, int N);
 void router_fused(const float* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s);
 // Native BF16 gate[E][D] multi-token (NT <= 4) tiled router
 void router_fused_bf16(const uint16_t* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s);
+// Prefill (N >= 32, E == 256): single-launch fused BF16 HI+LO WMMA router + sh_gate_w dot + warp-register softmax/top-k (reads x once, zero rlog DRAM!)
+bool router_prefill_bf16_wmma_ok(int E, int D, int top_k, int N);
+void router_prefill_bf16_wmma(const uint16_t* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* sg, int* idx, float* w, cudaStream_t s);
 // out = W (BF16 [rows, D]) . x [N, D]
 void gemv_bf16(const uint16_t* W, int rows, int D, const float* x, int N, float* out, cudaStream_t s);
 // out_a = A . x, out_b = B . x for two BF16 [rows_each, D] matrices.

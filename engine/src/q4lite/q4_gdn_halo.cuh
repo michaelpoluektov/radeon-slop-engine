@@ -699,25 +699,23 @@ __device__ __forceinline__ void hgw_lds_barrier() {
 #endif
 }
 
-// 16-token sliding-window conv1d + SiLU + L2 norm -> FP16 h16 [N, C].
-// Reads qkv ~1.19x instead of 4.0x and writes 67 MB FP16 instead of 134 MB FP32 (-14.1 GB across 30 layers!).
+// 64-token sliding-window conv1d + SiLU + L2 norm -> FP16 h16 [N, C].
+// Ping-pong part[2][4] halves barriers (1/tok instead of 2), 64-tok tile cuts boundary overlap to 4.7%.
 __global__ void __launch_bounds__(kS) k_halo_gdn_conv_l2_h16(const float* __restrict__ hist, const float* __restrict__ qkv,
                                                              const float* __restrict__ w, _Float16* __restrict__ h16,
                                                              int N, int C, int qk_heads, float eps) {
-    __shared__ float part[4];
-    const int t0 = static_cast<int>(blockIdx.x) * 16;
+    __shared__ float part[2][4];
+    const int t0 = static_cast<int>(blockIdx.x) * 64;
     const int head = static_cast<int>(blockIdx.y);
     const int tid = threadIdx.x;
     const int c = head * kS + tid;
-    const float w0 = w[static_cast<size_t>(c) * 4 + 0];
-    const float w1 = w[static_cast<size_t>(c) * 4 + 1];
-    const float w2 = w[static_cast<size_t>(c) * 4 + 2];
-    const float w3 = w[static_cast<size_t>(c) * 4 + 3];
+    const float4 wv = *reinterpret_cast<const float4*>(w + static_cast<size_t>(c) * 4);
+    const float w0 = wv.x, w1 = wv.y, w2 = wv.z, w3 = wv.w;
     auto rd = [&](int j) -> float {
         return j >= 0 ? qkv[static_cast<size_t>(j) * C + c] : hist[static_cast<size_t>(c) * 3 + (j + 3)];
     };
     float x0 = rd(t0 - 3), x1 = rd(t0 - 2), x2 = rd(t0 - 1);
-    const int t1 = min(t0 + 16, N);
+    const int t1 = min(t0 + 64, N);
     const bool is_qk = head < qk_heads;
     const int lane = tid & 31, warp = tid >> 5;
 #pragma unroll 1
@@ -726,14 +724,14 @@ __global__ void __launch_bounds__(kS) k_halo_gdn_conv_l2_h16(const float* __rest
         const float sum = fmaf(x3, w3, fmaf(x2, w2, fmaf(x1, w1, x0 * w0)));
         float y = sum / (1.0f + __expf(-sum));
         if (is_qk) {
+            const int pb = t & 1;
             float sq = y * y;
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
-            if (lane == 0) part[warp] = sq;
+            if (lane == 0) part[pb][warp] = sq;
             __syncthreads();
-            const float ss = (part[0] + part[1]) + (part[2] + part[3]);
+            const float ss = (part[pb][0] + part[pb][1]) + (part[pb][2] + part[pb][3]);
             y *= rsqrtf(ss + eps);
-            __syncthreads();
         }
         h16[static_cast<size_t>(t) * C + c] = (_Float16) y;
         x0 = x1; x1 = x2; x2 = x3;
@@ -829,9 +827,7 @@ __device__ __forceinline__ unsigned hgw_touch_h16(const _Float16* __restrict__ h
                                                   int64_t t0, int64_t T, int vh, int qh) {
     const int t = threadIdx.x >> 4, part = threadIdx.x & 15, kind = part >> 2;
     if (t0 + t >= T) return 0u;
-    if (kind == 3) {
-        return __float_as_uint(z[(t0 + t) * HV * kS + vh * kS + 32 * (part & 3)]);
-    }
+    if (kind == 3) return __float_as_uint(z[(t0 + t) * HV * kS + vh * kS + 32 * (part & 3)]);
     const _Float16* p = kind == 0 ? h16 + (t0 + t) * C + HK * kS + qh * kS
                       : kind == 1 ? h16 + (t0 + t) * C + qh * kS
                                   : h16 + (t0 + t) * C + 2 * HK * kS + vh * kS;
