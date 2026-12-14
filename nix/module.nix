@@ -136,11 +136,12 @@ in
 
     poolMib = lib.mkOption {
       type = lib.types.ints.unsigned;
-      default = 24576;
+      default = 18432;
       description = ''
         Hard-bounded unified StaticPool memory cap in MiB (`--pool-mib`).
-        Defaults to 24576 MiB (24 GiB), suitable for Compact-v3 on 32 GiB UMA hosts.
-        Set to 0 to disable the static pool.
+        Defaults to 18432 MiB (18 GiB), sized for Compact-v3 + MTP + up to 64K INT8 KV +
+        transient Vision inside a 75% RAM budget on 32 GiB UMA hosts (~27 GiB OS RAM with
+        4 GiB BIOS VRAM carveout). Set to 0 to disable the static pool.
       '';
     };
 
@@ -263,14 +264,14 @@ in
     memoryMax = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      example = "26G";
+      example = "20G";
       description = "Hard cgroup `MemoryMax` limit applied to the systemd slice and service.";
     };
 
     memoryHigh = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      example = "24G";
+      example = "19G";
       description = "Throttling cgroup `MemoryHigh` threshold applied to the systemd slice and service.";
     };
 
@@ -283,7 +284,7 @@ in
 
     limitMemlock = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
-      default = "24G";
+      default = "20G";
       description = "Systemd `LimitMEMLOCK` ceiling for zero-copy UMA / pinned GPU memory.";
     };
 

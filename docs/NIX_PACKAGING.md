@@ -123,8 +123,9 @@ If you also want `pkgs.qwen4-engine` available everywhere via the overlay, add `
     mtpPath = "/var/lib/qwen4-engine/Qwen4-35B-A3B-MTP.strata";
     visionPath = "/var/lib/qwen4-engine/Qwen4-35B-A3B-Vision.strata";
 
-    # Compact-v3 tuned defaults for 32 GiB / 24 GiB GTT UMA host
-    poolMib = 24576;
+    # Compact-v3 tuned defaults (~75% of 27.05 GiB OS RAM with 4 GiB BIOS VRAM carveout;
+    # raise to 19456-22528 MiB if lowering BIOS UMA carveout to 512 MiB or using a larger checkpoint)
+    poolMib = 18432;
     kvFormat = "int8";
     maxContext = 32768;
     chunkSize = 1024;
@@ -138,9 +139,9 @@ If you also want `pkgs.qwen4-engine` available everywhere via the overlay, add `
 
     # Systemd slice & OS memory policy hooks (qwen4-engine.slice)
     memoryLow = "16G";
-    memoryHigh = "24G";
-    memoryMax = "26G";
-    limitMemlock = "24G";
+    memoryHigh = "19G";
+    memoryMax = "20G";
+    limitMemlock = "20G";
     oomScoreAdjust = 200;
 
     # `autoStart` defaults to false because `qwen4-engine --serve` uses stdin/stdout
