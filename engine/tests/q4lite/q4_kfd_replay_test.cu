@@ -43,6 +43,18 @@ __global__ void k_add_bias(float* buf, uint32_t bias, uint32_t n) {
     }
 }
 
+struct TestSubArg {
+    float* dst[2];
+    int32_t pos[2];
+};
+
+__global__ void k_write_pos_subarg(TestSubArg a, int32_t mult) {
+    const int r = threadIdx.x;
+    if (r < 2) {
+        a.dst[r][0] += static_cast<float>(a.pos[r] * mult);
+    }
+}
+
 int main() {
     CHECK(q4_kfd_replay_available() == 1);
 
@@ -145,6 +157,40 @@ int main() {
     for (uint32_t i = 0; i < kN; ++i) CHECK(std::fabs(h_out[i] - (h_b[i] * 2.0f + 4.0f)) < 1e-4f);
 
     CHECK(hipGraphExecDestroy(exec) == hipSuccess);
+
+    // 3. Multi-site struct-subfield patching (models B=2 pos[0..B-1] patching across attn layers)
+    //    + unused lazy-stream create/destroy check.
+    hipStream_t unused_s = nullptr;
+    CHECK(hipStreamCreate(&unused_s) == hipSuccess);
+    CHECK(hipStreamSynchronize(unused_s) == hipSuccess);
+    CHECK(hipStreamDestroy(unused_s) == hipSuccess);
+
+    TestSubArg sa{{slot0_base, slot1_base}, {10, 20}};
+    hipGraph_t g_sub = nullptr;
+    hipGraphExec_t ge_sub = nullptr;
+    CHECK(hipMemset(slot0_base, 0, sizeof(float)) == hipSuccess);
+    CHECK(hipMemset(slot1_base, 0, sizeof(float)) == hipSuccess);
+    CHECK(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal) == hipSuccess);
+    k_write_pos_subarg<<<1, 64, 0, s>>>(sa, 1);
+    k_write_pos_subarg<<<1, 64, 0, s>>>(sa, 10);
+    CHECK(hipStreamEndCapture(s, &g_sub) == hipSuccess);
+    CHECK(hipGraphInstantiate(&ge_sub, g_sub, nullptr, nullptr, 0) == hipSuccess);
+    CHECK(hipGraphDestroy(g_sub) == hipSuccess);
+
+    int32_t b_pos = -1;
+    CHECK(q4_kfd_graph_bind_subarg(ge_sub, &b_pos, 0, 0, static_cast<uint32_t>(offsetof(TestSubArg, pos)), 2 * sizeof(int32_t)) == hipSuccess);
+    CHECK(q4_kfd_graph_bind_subarg(ge_sub, &b_pos, 1, 0, static_cast<uint32_t>(offsetof(TestSubArg, pos)), 2 * sizeof(int32_t)) == hipSuccess);
+    const int32_t new_pos[2] = {3, 7};
+    CHECK(q4_kfd_graph_patch_bytes(ge_sub, b_pos, new_pos, sizeof(new_pos)) == hipSuccess);
+    CHECK(hipGraphLaunch(ge_sub, s) == hipSuccess);
+    CHECK(hipStreamSynchronize(s) == hipSuccess);
+    float s0_val = 0.0f, s1_val = 0.0f;
+    CHECK(hipMemcpy(&s0_val, slot0_base, sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hipMemcpy(&s1_val, slot1_base, sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(std::fabs(s0_val - 33.0f) < 1e-4f);  // 3*1 + 3*10 = 33
+    CHECK(std::fabs(s1_val - 77.0f) < 1e-4f);  // 7*1 + 7*10 = 77
+    CHECK(hipGraphExecDestroy(ge_sub) == hipSuccess);
+
     CHECK(hipFree(d_arena) == hipSuccess);
     CHECK(hipFree(d_in_b) == hipSuccess);
     CHECK(hipFree(d_in_a) == hipSuccess);

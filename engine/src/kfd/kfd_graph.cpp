@@ -190,6 +190,7 @@ hipError_t Runtime::instantiate_graph(Graph* g, GraphExec** out_exec) {
 
 hipError_t Runtime::launch_graph(GraphExec* ge, Stream* s) {
     if (!ge || !s) return hipErrorInvalidValue;
+    if (!ensure_queue(s)) return hipErrorOutOfMemory;
     if (ge->max_private_fixed > 0 && !ensure_scratch(s, ge->max_private_fixed)) {
         return hipErrorOutOfMemory;
     }
@@ -388,6 +389,45 @@ hipError_t q4_kfd_graph_bind_kernel_arg(hipGraphExec_t exec, size_t pkt_idx, uin
     const int32_t id = static_cast<int32_t>(ge->bindings.size());
     ge->bindings.push_back(std::move(b));
     *out_binding_id = id;
+    return hipSuccess;
+}
+
+hipError_t q4_kfd_graph_bind_subarg(hipGraphExec_t exec, int32_t* inout_binding_id,
+                                    size_t pkt_idx, uint32_t user_arg_idx,
+                                    uint32_t sub_offset, uint32_t sub_bytes) {
+    auto* ge = reinterpret_cast<q4kfd::GraphExec*>(exec);
+    if (!ge || !inout_binding_id || sub_bytes == 0 ||
+        pkt_idx >= ge->pkt_kernels.size() || !ge->pkt_kernels[pkt_idx]) {
+        return q4kfd::set_error(hipErrorInvalidValue);
+    }
+    const q4kfd::KernelInfo* ki = ge->pkt_kernels[pkt_idx];
+    if (user_arg_idx >= ki->explicit_args.size()) {
+        return q4kfd::set_error(hipErrorInvalidValue);
+    }
+    const q4kfd::ArgDesc& a = ki->explicit_args[user_arg_idx];
+    if (sub_offset > a.size || sub_bytes > a.size - sub_offset) {
+        return q4kfd::set_error(hipErrorInvalidValue);
+    }
+
+    auto& rt = q4kfd::Runtime::get();
+    std::lock_guard<std::mutex> lk(rt.mu);
+
+    const q4kfd::PatchSite site{ge->pkt_kernarg_offsets[pkt_idx] + a.offset + sub_offset, 0ULL};
+    if (*inout_binding_id < 0) {
+        q4kfd::PatchBinding b;
+        b.value_bytes = sub_bytes;
+        b.is_ptr_range = false;
+        b.sites.push_back(site);
+        const int32_t id = static_cast<int32_t>(ge->bindings.size());
+        ge->bindings.push_back(std::move(b));
+        *inout_binding_id = id;
+        return hipSuccess;
+    }
+    const size_t bid = static_cast<size_t>(*inout_binding_id);
+    if (bid >= ge->bindings.size() || ge->bindings[bid].is_ptr_range || ge->bindings[bid].value_bytes != sub_bytes) {
+        return q4kfd::set_error(hipErrorInvalidValue);
+    }
+    ge->bindings[bid].sites.push_back(site);
     return hipSuccess;
 }
 

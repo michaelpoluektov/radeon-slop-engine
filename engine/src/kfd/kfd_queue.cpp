@@ -13,6 +13,14 @@ namespace q4kfd {
 
 Stream* Runtime::create_stream() {
     auto* s = new Stream();
+    live_streams.push_back(s);
+    return s;
+}
+
+bool Runtime::ensure_queue(Stream* s) {
+    if (!s) return false;
+    if (s->q != nullptr) return true;
+
     const uint32_t gtt_cu = KFD_IOC_ALLOC_MEM_FLAGS_GTT | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
                             KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT |
                             KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
@@ -33,17 +41,14 @@ Stream* Runtime::create_stream() {
               kfd_alloc(ring_bytes, ring_fl, true, s->ring_mem) &&
               (kfd_alloc(4096u, eop_fl, false, s->eop_mem) || kfd_alloc(4096u, eop_gtt, false, s->eop_mem)) &&
               kfd_alloc(static_cast<size_t>(cwsr_size) + ctl_stack_size + 4096u, cwsr_fl, true, s->cwsr_mem) &&
-              kfd_alloc(s->kernarg_size, karg_fl, true, s->kernarg_mem) &&
-              kfd_alloc(s->stage_size, karg_fl, true, s->stage_mem);
+              kfd_alloc(s->kernarg_size, karg_fl, true, s->kernarg_mem);
     if (!ok) {
-        kfd_free(s->stage_mem);
-        kfd_free(s->kernarg_mem);
-        kfd_free(s->cwsr_mem);
-        kfd_free(s->eop_mem);
-        kfd_free(s->ring_mem);
-        kfd_free(s->queue_mem);
-        delete s;
-        return nullptr;
+        kfd_free(s->kernarg_mem); s->kernarg_mem = KfdAlloc{};
+        kfd_free(s->cwsr_mem);    s->cwsr_mem = KfdAlloc{};
+        kfd_free(s->eop_mem);     s->eop_mem = KfdAlloc{};
+        kfd_free(s->ring_mem);    s->ring_mem = KfdAlloc{};
+        kfd_free(s->queue_mem);   s->queue_mem = KfdAlloc{};
+        return false;
     }
 
     s->q = reinterpret_cast<AmdQueue*>(s->queue_mem.va);
@@ -80,14 +85,14 @@ Stream* Runtime::create_stream() {
     cq.ctl_stack_size = ctl_stack_size;
     if (ioctl(kfd_fd, AMDKFD_IOC_CREATE_QUEUE, &cq) != 0) {
         std::fprintf(stderr, "[q4kfd] CREATE_QUEUE failed: errno=%d\n", errno);
-        kfd_free(s->stage_mem);
-        kfd_free(s->kernarg_mem);
-        kfd_free(s->cwsr_mem);
-        kfd_free(s->eop_mem);
-        kfd_free(s->ring_mem);
-        kfd_free(s->queue_mem);
-        delete s;
-        return nullptr;
+        s->q = nullptr;
+        s->ring = nullptr;
+        kfd_free(s->kernarg_mem); s->kernarg_mem = KfdAlloc{};
+        kfd_free(s->cwsr_mem);    s->cwsr_mem = KfdAlloc{};
+        kfd_free(s->eop_mem);     s->eop_mem = KfdAlloc{};
+        kfd_free(s->ring_mem);    s->ring_mem = KfdAlloc{};
+        kfd_free(s->queue_mem);   s->queue_mem = KfdAlloc{};
+        return false;
     }
 
     s->queue_id = cq.queue_id;
@@ -101,14 +106,15 @@ Stream* Runtime::create_stream() {
             std::fprintf(stderr, "[q4kfd] doorbell mmap failed: errno=%d\n", errno);
             struct kfd_ioctl_destroy_queue_args dq{s->queue_id, 0};
             (void)ioctl(kfd_fd, AMDKFD_IOC_DESTROY_QUEUE, &dq);
-            kfd_free(s->stage_mem);
-            kfd_free(s->kernarg_mem);
-            kfd_free(s->cwsr_mem);
-            kfd_free(s->eop_mem);
-            kfd_free(s->ring_mem);
-            kfd_free(s->queue_mem);
-            delete s;
-            return nullptr;
+            s->queue_id = 0xffffffffu;
+            s->q = nullptr;
+            s->ring = nullptr;
+            kfd_free(s->kernarg_mem); s->kernarg_mem = KfdAlloc{};
+            kfd_free(s->cwsr_mem);    s->cwsr_mem = KfdAlloc{};
+            kfd_free(s->eop_mem);     s->eop_mem = KfdAlloc{};
+            kfd_free(s->ring_mem);    s->ring_mem = KfdAlloc{};
+            kfd_free(s->queue_mem);   s->queue_mem = KfdAlloc{};
+            return false;
         }
         doorbell_page = db;
         doorbell_mmap_off = page_off;
@@ -124,9 +130,7 @@ Stream* Runtime::create_stream() {
         s->sync_event_mailbox = s->sync_sig->event_mailbox_ptr;
         s->sync_event_trigger = s->sync_sig->event_id;
     }
-    register_va_range(s->stage_mem);
-    live_streams.push_back(s);
-    return s;
+    return true;
 }
 
 void Runtime::destroy_stream(Stream* s) {
@@ -141,7 +145,7 @@ void Runtime::destroy_stream(Stream* s) {
     }
     destroy_kfd_event(s->sync_event_id);
     s->sync_event_id = 0;
-    unregister_va_range(s->stage_mem.va);
+    if (s->stage_mem.va) unregister_va_range(s->stage_mem.va);
     kfd_free(s->scratch_mem);
     kfd_free(s->stage_mem);
     kfd_free(s->kernarg_mem);
@@ -158,6 +162,7 @@ Stream* Runtime::resolve_stream(hipStream_t st) {
 }
 
 bool Runtime::ensure_scratch(Stream* s, uint32_t priv_bytes_per_lane) {
+    if (!ensure_queue(s)) return false;
     if (priv_bytes_per_lane <= s->scratch_priv_per_lane) return true;
     // Drain queue before swapping scratch backing allocation.
     sync_stream(s);
@@ -240,8 +245,27 @@ void Runtime::sync_all_streams() {
 }
 
 void* Runtime::alloc_stage(Stream* s, size_t bytes) {
+    if (!s || bytes == 0) return nullptr;
+    constexpr size_t kMinStage = 256u << 10;  // 256 KiB initial lazy staging ring
+    constexpr size_t kMaxStage = 4u << 20;    // 4 MiB cap (covers 1024-tok unpinned PLE H2D)
     const size_t sz = (bytes + 63u) & ~size_t(63u);
-    if (sz > s->stage_size) return nullptr;
+    if (sz > kMaxStage) return nullptr;
+    if (!s->stage_mem.va || sz > s->stage_size) {
+        if (s->stage_mem.va) {
+            sync_stream(s);
+            unregister_va_range(s->stage_mem.va);
+            kfd_free(s->stage_mem);
+            s->stage_mem = KfdAlloc{};
+            s->stage_size = 0;
+        }
+        const size_t want = std::min(kMaxStage, std::max(kMinStage, (sz + 65535u) & ~size_t(65535u)));
+        const uint32_t karg_fl = KFD_IOC_ALLOC_MEM_FLAGS_USERPTR | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
+                                 KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT;
+        if (!kfd_alloc(want, karg_fl, true, s->stage_mem)) return nullptr;
+        s->stage_size = want;
+        s->stage_cursor = 0;
+        register_va_range(s->stage_mem);
+    }
     if (s->stage_cursor + sz > s->stage_size) {
         sync_stream(s);
     }

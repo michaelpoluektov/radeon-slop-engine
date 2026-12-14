@@ -54,6 +54,14 @@ hipError_t q4_kfd_graph_bind_ptr_range(hipGraphExec_t exec, const void* orig_bas
 hipError_t q4_kfd_graph_bind_kernel_arg(hipGraphExec_t exec, size_t pkt_idx, uint32_t user_arg_idx,
                                         int32_t* out_binding_id);
 
+// Bind (or append to an existing *inout_binding_id >= 0) a byte subrange
+// [sub_offset, sub_offset + sub_bytes) inside a by-value struct kernel argument.
+// Enables patching e.g. per-step pos[0..B-1] subfields across all full-attention
+// layers in a single q4_kfd_graph_patch_bytes call with zero kernel modifications.
+hipError_t q4_kfd_graph_bind_subarg(hipGraphExec_t exec, int32_t* inout_binding_id,
+                                    size_t pkt_idx, uint32_t user_arg_idx,
+                                    uint32_t sub_offset, uint32_t sub_bytes);
+
 // Hot-path in-place patching (zero heap allocations; automatically synchronizes only if
 // the prior launch of `exec` has not yet been synced).
 hipError_t q4_kfd_graph_patch_bytes(hipGraphExec_t exec, int32_t binding_id,
@@ -93,6 +101,9 @@ static inline hipError_t q4_kfd_graph_bind_ptr_range(hipGraphExec_t, const void*
     return hipErrorNotSupported;
 }
 static inline hipError_t q4_kfd_graph_bind_kernel_arg(hipGraphExec_t, size_t, uint32_t, int32_t*) {
+    return hipErrorNotSupported;
+}
+static inline hipError_t q4_kfd_graph_bind_subarg(hipGraphExec_t, int32_t*, size_t, uint32_t, uint32_t, uint32_t) {
     return hipErrorNotSupported;
 }
 static inline hipError_t q4_kfd_graph_patch_bytes(hipGraphExec_t, int32_t, const void*, size_t) {

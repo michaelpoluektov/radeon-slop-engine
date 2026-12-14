@@ -873,6 +873,60 @@ public:
         return radix_arena_.ensure_slot_writable_range(k, pos0, n, s, err);
     }
 
+    bool batch_kfd_replay_ok() const override { return use_batched_; }
+
+    bool prepare_batch_kfd(int B, const int* slots_of, const int* pos_of, cudaStream_t s, std::string& err) override {
+        if (!use_batched_ || B < 1 || B > maxn_) { err = "prepare_batch_kfd: invalid B"; return false; }
+        for (int r = 0; r < B; ++r) {
+            const int k = slots_of[r];
+            if (k < 0 || k >= S_) { err = "prepare_batch_kfd: invalid slot"; return false; }
+            for (int il : attn_layers_) {
+                const int sl = il + k * nl_ * T_;
+                if (pos_of[r] != pos_[sl]) {
+                    err = "prepare_batch_kfd: slot " + std::to_string(k) + " position " + std::to_string(pos_of[r]) +
+                          " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[sl]);
+                    return false;
+                }
+            }
+            if (radix_arena_.active() && !radix_arena_.ensure_slot_writable_range(k, pos_of[r], 1, s, err)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void batch_committed(const int* slots_of, const int* pos_of, int B) override {
+        for (int r = 0; r < B; ++r) {
+            const int base = slots_of[r] * nl_ * T_;
+            const int next_p = pos_of[r] + 1;
+            for (int il = 0; il < nl_; ++il) {
+                pos_[base + il] = next_p;
+            }
+        }
+    }
+
+    int batch_topk_regime(int B, const int* pos_of) const override {
+        static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
+        static const bool stream_wide = [] {
+            const char* v = std::getenv("STRATA_TOPK_STREAM");
+            return v == nullptr || v[0] != '0';
+        }();
+        static const int64_t reg_min = [] {
+            const char* v = std::getenv("STRATA_TOPK_REG_MIN_BLOCKS");
+            return v != nullptr ? static_cast<int64_t>(std::atoll(v)) : static_cast<int64_t>(7168);
+        }();
+        int64_t max_active = 1;
+        for (int r = 0; r < B; ++r) {
+            const int64_t act = static_cast<int64_t>(pos_of[r] + 1) / as_.ixb + 1;
+            if (act > max_active) max_active = act;
+        }
+        const int64_t reach = max_active < asc_.max_blocks ? max_active : static_cast<int64_t>(asc_.max_blocks);
+        if (old || reach < reg_min) return 0;                  // block_topk_ref
+        if (reach > 1024 * 66 || (stream_wide && reach > 22528)) return 1;  // block_topk_wide_kernel
+        if (reach <= 1024 * 33) return 2;                      // block_topk_reg_kernel<33>
+        return 3;                                              // block_topk_reg_kernel<66>
+    }
+
     bool truncate_slot(int k, int new_pos, cudaStream_t s, uint32_t& freed_pages, std::string& err) override {
         freed_pages = 0;
         if (!m_ || k < 0 || k >= S_) { err = "truncate_slot: invalid slot"; return false; }

@@ -122,6 +122,7 @@ hipError_t hipLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void**
         return hipSuccess;
     }
 
+    if (!rt.ensure_queue(s)) return q4kfd::set_error(hipErrorOutOfMemory);
     if (ki->private_fixed > 0 && !rt.ensure_scratch(s, ki->private_fixed)) {
         return q4kfd::set_error(hipErrorOutOfMemory);
     }
@@ -558,6 +559,7 @@ hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t ev_h, unsigned int)
     }
 
     if (!ev->recorded || !ev->sig) return hipSuccess;
+    if (!rt.ensure_queue(s)) return q4kfd::set_error(hipErrorOutOfMemory);
     q4kfd::HsaBarrierAndPkt bp{};
     bp.dep_signal[0] = reinterpret_cast<uint64_t>(ev->sig);
     const uint16_t hdr = q4kfd::make_aql_header(q4kfd::HSA_PKT_BARRIER_AND, true,
@@ -601,6 +603,7 @@ hipError_t hipEventRecord(hipEvent_t ev_h, hipStream_t stream) {
     ev->capture_graph = nullptr;
     ev->capture_node_id = -1;
     ev->capture_stream = nullptr;
+    if (!rt.ensure_queue(s)) return q4kfd::set_error(hipErrorOutOfMemory);
     ev->sig = rt.alloc_signal();
     ev->recorded = true;
     q4kfd::HsaBarrierAndPkt bp{};

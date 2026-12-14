@@ -3220,6 +3220,12 @@ struct HaloIxAppendSlots {
     int32_t pos[kHaloBatchChunk];
 };
 
+// Invariants relied upon by parameterized KFD AQL batch-graph pos subfield patching (q4_engine.cu).
+static_assert(offsetof(HaloBatchPosChunk, pos) == 0u, "HaloBatchPosChunk::pos offset changed");
+static_assert(offsetof(HaloKvFp16Slots, pos) == 384u, "HaloKvFp16Slots::pos offset changed");
+static_assert(offsetof(HaloKvI8Slots, pos) == 640u, "HaloKvI8Slots::pos offset changed");
+static_assert(offsetof(HaloIxAppendSlots, pos) == 768u, "HaloIxAppendSlots::pos offset changed");
+
 // Bit-identical batched form of native_qsa_indexer_append (with g_cos/g_sin table) + inline two-pass INT8 sync.
 __global__ void __launch_bounds__(256) k_halo_batch_ix_append(HaloIxAppendSlots a, const float* __restrict__ raw,
                                                               const float* __restrict__ gamma, const float* __restrict__ cos_tab,

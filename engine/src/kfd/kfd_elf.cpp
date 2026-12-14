@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <elf.h>
+#include <malloc.h>
 
 namespace q4kfd {
 
@@ -438,6 +439,8 @@ bool Runtime::load_module(FatbinModule* mod) {
         if (s) s->need_sys_acquire = true;
     }
     mod->loaded = true;
+    // Release glibc heap pages temporarily grown by ZSTD CCOB decompression of large .hsaco bundles.
+    (void)malloc_trim(0);
     return true;
 }
 

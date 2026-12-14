@@ -96,6 +96,12 @@ public:
     virtual bool gdn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)y; (void)s; err = "gdn_batch_dev: not supported"; return false; }
     virtual bool attn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)y; (void)s; err = "attn_batch_dev: not supported"; return false; }
     virtual void batch_committed(const int* slots, const int* pos, int B) { (void)slots; (void)pos; (void)B; }
+    // Direct /dev/kfd parameterized AQL replay helpers for B>=2 batched decode (zero-copy pos subfield patching)
+    virtual bool batch_kfd_replay_ok() const { return false; }
+    virtual bool prepare_batch_kfd(int B, const int* slots, const int* pos, cudaStream_t s, std::string& err) {
+        (void)B; (void)slots; (void)pos; (void)s; (void)err; return false;
+    }
+    virtual int batch_topk_regime(int B, const int* pos) const { (void)B; (void)pos; return 0; }
 
     // ---- Track 3: Bounded paged KV arena telemetry, CoW fork/truncate, and GDN/KV snapshot state access
     struct KvArenaStats {

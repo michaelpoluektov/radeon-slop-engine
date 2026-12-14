@@ -271,9 +271,9 @@ struct Stream {
     volatile uint64_t* doorbell = nullptr;
     uint32_t scratch_priv_per_lane = 0;
     size_t kernarg_cursor = 0;
-    size_t kernarg_size = 4u << 20;  // 4 MiB ring
+    size_t kernarg_size = 256u << 10;  // 256 KiB ring (~1000-2000 eager launches before auto-sync)
     size_t stage_cursor = 0;
-    size_t stage_size = 4u << 20;    // 4 MiB coherent H2D/D2H staging ring
+    size_t stage_size = 0;             // lazily allocated (256 KiB..4 MiB) on first unpinned async H2D
     bool need_sys_acquire = true;
     // Dedicated sync signal + KFD interrupt event for hybrid spin/wait_events blocking
     AmdSignal* sync_sig = nullptr;
@@ -354,6 +354,7 @@ struct Runtime {
 
     // kfd_queue.cpp
     Stream* create_stream();
+    bool ensure_queue(Stream* s);
     void destroy_stream(Stream* s);
     Stream* resolve_stream(hipStream_t st);
     bool ensure_scratch(Stream* s, uint32_t priv_bytes_per_lane);

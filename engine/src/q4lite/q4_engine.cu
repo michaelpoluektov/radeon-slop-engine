@@ -11,6 +11,7 @@
 #include "q4_spec.hpp"
 #include "q4_halo.hpp"
 #include "q4_sublayer_mega.cuh"
+#include "q4/kfd_replay.hpp"
 #include "q4/mem_pool.hpp"
 #include "../harness/snapshot_io.hpp"
 #include "ling32_kernels.hpp"
@@ -281,6 +282,29 @@ struct Q4Engine::Impl {
     // forward_batch: one token per row, row r = slot bslot[r] at position bpos[r]
     bool batch = false;
     std::vector<int> bslot, bpos;
+    // Direct /dev/kfd parameterized AQL batch-graph cache (B=2..16): captures once per slot tuple / regime,
+    // patches the 30 attn pos[0..B-1] subfields in-place (~150 ns), and replays with 1 doorbell per segment.
+    struct BatchGraphKey {
+        int B = 0;
+        int cur = 0;
+        int topk_regime = 0;
+        uint8_t flags = 0;  // bit0: want_argmax, bit1: want_fin, bit2: split_ple
+        int16_t slots[16] = {};
+        bool operator==(const BatchGraphKey& o) const {
+            if (B != o.B || cur != o.cur || topk_regime != o.topk_regime || flags != o.flags) return false;
+            for (int i = 0; i < B; ++i) if (slots[i] != o.slots[i]) return false;
+            return true;
+        }
+    };
+    struct BatchGraphEntry {
+        BatchGraphKey key{};
+        int state = 0;  // 0 = warmup eager, 1 = capture+bind, 2 = replay ready, -1 = eager fallback
+        cudaGraphExec_t pre_exec = nullptr;
+        cudaGraphExec_t post_exec = nullptr;
+        int32_t pre_pos_bid = -1;
+        int32_t post_pos_bid = -1;
+    };
+    std::vector<BatchGraphEntry> batch_graphs;
     // forward_segments: the joint read of several prompts; segment j = n[j] consecutive tokens of slot sg_slot[j] from position sg_pos[j], starting at row sg_row0[j].  sg_lrow = the rows whose logits are wanted
     bool seg = false;
     std::vector<int> sg_slot, sg_row0, sg_n, sg_pos, sg_lrow;
@@ -625,6 +649,11 @@ void Q4Engine::destroy() {
     I.gexec.clear();
     for (auto& kv : I.gexec_buckets) for (cudaGraphExec_t g : kv.second) if (g) cudaGraphExecDestroy(g);
     I.gexec_buckets.clear();
+    for (auto& bg : I.batch_graphs) {
+        if (bg.pre_exec) cudaGraphExecDestroy(bg.pre_exec);
+        if (bg.post_exec) cudaGraphExecDestroy(bg.post_exec);
+    }
+    I.batch_graphs.clear();
     for (size_t k = 1; k < I.slots.size(); ++k) {
         for (cudaGraphExec_t g : I.slots[k].gexec) if (g) cudaGraphExecDestroy(g);
         I.slots[k].gexec.clear();
@@ -1548,6 +1577,219 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 
     // ---- generic path (prefill, verify batches, capture, profile)
     if (I.gdn_pos_dirty) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
+    static const bool batch_graph_env = [] { const char* e = std::getenv("STRATA_Q4_BATCH_GRAPH"); return !(e && e[0] == '0'); }();
+    const bool batch_kfd_graphs = batch_graph_env && q4_kfd_replay_available() && I.graphs && I.batch && !I.seg && !embd_in &&
+                                  N >= 2 && N <= 16 && n_logits == N && !opt.capture && !opt.profile && !m_->stager &&
+                                  I.mix->batch_kfd_replay_ok();
+    if (batch_kfd_graphs) {
+        const bool want_argmax = (argmax_out != nullptr);
+        const bool want_fin = want_argmax && I.halo && I.d_fin != nullptr;
+#if defined(STRATA_Q4_PLE_BATCH_BUILD)
+        const bool split_ple = batch_ple_split && win_ple_pending && I.ple_layer > 0;
+#else
+        const bool split_ple = false;
+#endif
+        Impl::BatchGraphKey bkey{};
+        bkey.B = N;
+        bkey.cur = I.cur;
+        bkey.topk_regime = I.mix->batch_topk_regime(N, I.bpos.data());
+        bkey.flags = static_cast<uint8_t>((want_argmax ? 1u : 0u) | (want_fin ? 2u : 0u) | (split_ple ? 4u : 0u));
+        for (int i = 0; i < N; ++i) bkey.slots[i] = static_cast<int16_t>(I.bslot[i]);
+
+        Impl::BatchGraphEntry* ent = nullptr;
+        for (auto& e : I.batch_graphs) {
+            if (e.key == bkey) { ent = &e; break; }
+        }
+        if (!ent) {
+            if (I.batch_graphs.size() >= 8) {
+                auto& old = I.batch_graphs.front();
+                if (old.pre_exec) cudaGraphExecDestroy(old.pre_exec);
+                if (old.post_exec) cudaGraphExecDestroy(old.post_exec);
+                I.batch_graphs.erase(I.batch_graphs.begin());
+            }
+            I.batch_graphs.push_back(Impl::BatchGraphEntry{bkey, 0, nullptr, nullptr, -1, -1});
+            ent = &I.batch_graphs.back();
+        }
+
+        if (ent->state == 0) {
+            // First step for this (B, slot_tuple, cur, topk_regime) runs eagerly to warm up modules & scratch.
+            ent->state = 1;
+        } else if (ent->state == 1 || ent->state == 2) {
+            if (!I.mix->prepare_batch_kfd(N, I.bslot.data(), I.bpos.data(), s, err)) return false;
+
+            auto collect_batch_ple_h2d = [&]() -> bool {
+#if defined(STRATA_Q4_PLE_BATCH_BUILD)
+                win_ple_pending = false;
+                if (!I.ple->collect_batch_raw(err)) { err = "PLE collect_batch_raw: " + err; return false; }
+                const size_t total_rows = static_cast<size_t>(N) * strata::kernels::PLE_N_HEADS;
+                const size_t rb = I.ple->row_bytes();
+                return cu_ok(cudaMemcpyAsync(I.d_ple_raw, I.ple_raw_host.data(), total_rows * rb, cudaMemcpyHostToDevice, s), "ple raw H2D", err);
+#else
+                return true;
+#endif
+            };
+
+            if (ent->state == 1) {
+                static const bool mi_gen_b = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
+                auto run_batch_layer = [&](int il, cudaStream_t st) -> bool {
+                    const Layer& Ly = m_->layers[il];
+                    if (Ly.ple.present && I.ple) f_ple(il, st);
+                    f_hc_read(Ly.hc_attn, true, st);
+                    const bool okm = Ly.is_full
+                        ? I.mix->attn_batch(il, I.x, I.xr, N, I.bslot.data(), I.bpos.data(), I.y, st, err)
+                        : I.mix->gdn_batch(il, I.x, I.xr, N, I.bslot.data(), I.bpos.data(), I.y, st, err);
+                    if (!okm) return false;
+                    f_inject_hc_read(Ly.hc_mlp, false, st);
+                    const bool fuse_moe_inj = mi_gen_b && has_data(Ly.hc_mlp.inject);
+                    f_moe(il, st, fuse_moe_inj, false, false);
+                    if (!stage_err.empty()) { err = stage_err; return false; }
+                    if (!fuse_moe_inj) f_inject(st);
+                    return true;
+                };
+                auto capture_bgraph = [&](cudaGraphExec_t& ge, const std::function<bool(cudaStream_t)>& body) -> bool {
+                    if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "batch graph begin", err)) return false;
+                    const bool bok = body(s);
+                    cudaGraph_t g = nullptr;
+                    cudaError_t ce = cudaStreamEndCapture(s, &g);
+                    if (!bok || ce != cudaSuccess) {
+                        if (g) cudaGraphDestroy(g);
+                        if (ce != cudaSuccess) err = std::string("batch graph end: ") + cudaGetErrorString(ce);
+                        return false;
+                    }
+                    ce = cudaGraphInstantiate(&ge, g, 0);
+                    cudaGraphDestroy(g);
+                    if (ce != cudaSuccess) { err = std::string("batch graph instantiate: ") + cudaGetErrorString(ce); return false; }
+                    return true;
+                };
+                auto bind_pos_subargs = [&](cudaGraphExec_t ge, int32_t& bid, size_t& pos_steps_hits) -> bool {
+                    bid = -1;
+                    pos_steps_hits = 0;
+                    if (!ge) return true;
+                    const uint32_t pbytes = static_cast<uint32_t>(N) * sizeof(int32_t);
+                    const size_t npkts = q4_kfd_graph_kernel_count(ge);
+                    for (size_t i = 0; i < npkts; ++i) {
+                        const char* nm = q4_kfd_graph_kernel_name(ge, i);
+                        if (!nm) continue;
+                        if (std::strstr(nm, "k_halo_batch_pos_steps")) {
+                            if (q4_kfd_graph_bind_subarg(ge, &bid, i, 0, 0u, pbytes) != hipSuccess) return false;
+                            ++pos_steps_hits;
+                        } else if (std::strstr(nm, "k_halo_kv_append_i8_slots")) {
+                            if (q4_kfd_graph_bind_subarg(ge, &bid, i, 0, 640u, pbytes) != hipSuccess) return false;
+                        } else if (std::strstr(nm, "k_halo_kv_append_fp16_slots")) {
+                            if (q4_kfd_graph_bind_subarg(ge, &bid, i, 0, 384u, pbytes) != hipSuccess) return false;
+                        } else if (std::strstr(nm, "k_halo_batch_ix_append")) {
+                            if (q4_kfd_graph_bind_subarg(ge, &bid, i, 0, 768u, pbytes) != hipSuccess) return false;
+                        }
+                    }
+                    return true;
+                };
+                auto body_pre = [&](cudaStream_t st) -> bool {
+                    f_embed(st);
+                    for (int il = 0; il < I.ple_layer; ++il) {
+                        if (!run_batch_layer(il, st)) return false;
+                    }
+                    return true;
+                };
+                auto body_post = [&](cudaStream_t st) -> bool {
+                    if (split_ple) {
+#if defined(STRATA_Q4_PLE_BATCH_BUILD)
+                        const size_t total_rows = static_cast<size_t>(N) * strata::kernels::PLE_N_HEADS;
+                        const size_t rb = I.ple->row_bytes();
+                        const unsigned tpb = static_cast<unsigned>((strata::kernels::PLE_HEAD_DIM + 31) & ~31);
+                        k_ple_iq4nl_dequant<<<static_cast<unsigned>(total_rows), tpb, 0, st>>>(
+                            I.d_ple_raw, static_cast<int>(rb), strata::kernels::PLE_HEAD_DIM, I.ple_emb);
+#endif
+                    } else {
+                        f_embed(st);
+                    }
+                    for (int il = split_ple ? I.ple_layer : 0; il < c.n_layers; ++il) {
+                        if (!run_batch_layer(il, st)) return false;
+                    }
+                    f_final(st);
+                    if (want_argmax) {
+                        gpu::argmax_rows_q4(I.lg, N, c.V, I.d_argmax, 0, st);
+                        if (want_fin) {
+                            cudaMemsetAsync(I.d_fin, 0, sizeof(int), st);
+                            k_halo_finite97<<<N, 256, 0, st>>>(I.lg, c.V, I.d_fin);
+                        }
+                    }
+                    return true;
+                };
+
+                bool ok = true;
+                if (split_ple) {
+                    ok = capture_bgraph(ent->pre_exec, body_pre) &&
+                         cu_ok(cudaGraphLaunch(ent->pre_exec, s), "batch pre graph launch", err) &&
+                         collect_batch_ple_h2d() &&
+                         capture_bgraph(ent->post_exec, body_post) &&
+                         cu_ok(cudaGraphLaunch(ent->post_exec, s), "batch post graph launch", err);
+                } else {
+                    ok = capture_bgraph(ent->post_exec, body_post) &&
+                         cu_ok(cudaGraphLaunch(ent->post_exec, s), "batch graph launch", err);
+                }
+                if (!ok) {
+                    if (ent->pre_exec) { cudaGraphExecDestroy(ent->pre_exec); ent->pre_exec = nullptr; }
+                    if (ent->post_exec) { cudaGraphExecDestroy(ent->post_exec); ent->post_exec = nullptr; }
+                    ent->state = -1;
+                    return false;
+                }
+                size_t n_attn = 0;
+                for (int il = 0; il < c.n_layers; ++il) if (m_->layers[il].is_full) ++n_attn;
+                size_t pre_hits = 0, post_hits = 0;
+                if (bind_pos_subargs(ent->pre_exec, ent->pre_pos_bid, pre_hits) &&
+                    bind_pos_subargs(ent->post_exec, ent->post_pos_bid, post_hits) &&
+                    (pre_hits + post_hits) == n_attn) {
+                    ent->state = 2;
+                } else {
+                    if (ent->pre_exec) { cudaGraphExecDestroy(ent->pre_exec); ent->pre_exec = nullptr; }
+                    if (ent->post_exec) { cudaGraphExecDestroy(ent->post_exec); ent->post_exec = nullptr; }
+                    ent->pre_pos_bid = ent->post_pos_bid = -1;
+                    ent->state = -1;
+                }
+            } else {
+                // Steady-state parameterized AQL replay: ~1-3 us in-place pos patch + single-doorbell launch!
+                const size_t pbytes = static_cast<size_t>(N) * sizeof(int32_t);
+                if (ent->pre_pos_bid >= 0 &&
+                    !cu_ok(q4_kfd_graph_patch_bytes(ent->pre_exec, ent->pre_pos_bid, I.bpos.data(), pbytes), "batch pre pos patch", err)) {
+                    return false;
+                }
+                if (ent->post_pos_bid >= 0 &&
+                    !cu_ok(q4_kfd_graph_patch_bytes(ent->post_exec, ent->post_pos_bid, I.bpos.data(), pbytes), "batch post pos patch", err)) {
+                    return false;
+                }
+                if (split_ple) {
+                    if (!cu_ok(cudaGraphLaunch(ent->pre_exec, s), "batch pre graph launch", err)) return false;
+                    if (!collect_batch_ple_h2d()) return false;
+                    if (!cu_ok(cudaGraphLaunch(ent->post_exec, s), "batch post graph launch", err)) return false;
+                } else {
+                    if (!cu_ok(cudaGraphLaunch(ent->post_exec, s), "batch graph launch", err)) return false;
+                }
+                I.mix->batch_committed(I.bslot.data(), I.bpos.data(), N);
+            }
+
+            if (logits) {
+                logits->resize(static_cast<size_t>(N) * c.V);
+                if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
+            }
+            if (want_argmax) {
+                if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, static_cast<size_t>(N) * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
+                if (want_fin) {
+                    I.h_fin = 0;
+                    if (!cu_ok(cudaMemcpyAsync(&I.h_fin, I.d_fin, sizeof(int), cudaMemcpyDeviceToHost, s), "finite flag D2H", err)) return false;
+                }
+            }
+            if (!cu_ok(cudaStreamSynchronize(s), "forward_batch graph", err)) return false;
+            for (int i = 0; i < N; ++i) {
+                const int k = I.bslot[i];
+                int32_t* cx = k == I.cur ? I.ple_ctx : I.slots[k].ctx;
+                cx[0] = cx[1];
+                cx[1] = ids[i];
+                if (k == I.cur) ++pos_; else ++I.slots[k].pos;
+            }
+            last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            return true;
+        }
+    }
     f_embed(s);
     if (embd_fail) { err = "forward: the picture rows upload failed"; return false; }
     capture(-1, "embed", I.x, D);
