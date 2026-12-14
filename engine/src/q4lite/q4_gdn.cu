@@ -190,7 +190,7 @@ bool gdn_scratch_assign(const GdnShape& s, int max_n, void* base, GdnScratch& o)
 }
 size_t gdn_verify_bytes(const GdnShape& s, int max_n) {
     const size_t n = static_cast<size_t>(std::max(kGdnVerifyMax, max_n));
-    return 2 * al16(n * s.conv_dim() * 4) + 2 * al16(n * s.hv * 4) + al16(static_cast<size_t>(kGdnVerifyMax) * s.val_dim() * 4);
+    return 2 * al16(n * s.conv_dim() * 4) + 2 * al16(n * s.hv * 4);
 }
 bool gdn_verify_assign(const GdnShape& s, void* base, GdnVerifyBuf& o, int max_n) {
     if (!base) return false;
@@ -200,8 +200,8 @@ bool gdn_verify_assign(const GdnShape& s, void* base, GdnVerifyBuf& o, int max_n
     o.qkv = (float*) p;  p += al16(n * s.conv_dim() * 4);
     o.h = (float*) p;    p += al16(n * s.conv_dim() * 4);
     o.gate = (float*) p; p += al16(n * s.hv * 4);
-    o.beta = (float*) p; p += al16(n * s.hv * 4);
-    o.z = (float*) p;
+    o.beta = (float*) p;
+    o.z = nullptr;
     o.n = 0;
     o.cap = cap;
     return true;

@@ -221,6 +221,16 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
 
     // ---- read Section 4 in file order: directly into mapped WeightsNonCoherent (zero H2D bounce), or through a 64 MiB staging buffer
     const uint64_t base = f.section_offset(4);
+    const uint64_t prog_step = 256ull << 20;   // ~1 update per layer (~290 MiB/layer on 35B MoE)
+    uint64_t loaded_exp = 0, last_reported = 0;
+    auto tick_progress = [&](uint64_t added) {
+        if (!plan.on_progress) return;
+        loaded_exp += added;
+        if (loaded_exp - last_reported >= prog_step || loaded_exp >= total) {
+            last_reported = loaded_exp;
+            plan.on_progress(std::min(loaded_exp, total));
+        }
+    };
     bool ok = true;
     if (host_bytes == 0 && sec4_host_ != nullptr) {
         size_t i = 0;
@@ -239,10 +249,12 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
             if (j == i) {
                 const uint64_t b = experts[by_file[i]].body_bytes;
                 if (!f.reader().read_at(base + w0, sec4_host_ + p0, static_cast<size_t>(b), err)) { ok = false; break; }
+                tick_progress(b);
                 ++i;
                 continue;
             }
             if (!f.reader().read_at(base + w0, sec4_host_ + p0, static_cast<size_t>(w1 - w0), err)) { ok = false; break; }
+            tick_progress(w1 - w0);
             i = j;
         }
     } else {
@@ -285,6 +297,7 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
                     ++a;
                 }
             }
+            tick_progress(w1 - w0);
             i = j;
         }
         if (stage_from_pool) {

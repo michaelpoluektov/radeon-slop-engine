@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -141,6 +142,7 @@ struct LoadOptions {
     bool embed_on_host = false;      // keep embed_tokens in pinned host memory (12 GB cards; the lookup copies N rows)
     bool embed_on_disk = false;      // offload embed_tokens to NVMe O_DIRECT + bounded LRU (~8.2 MiB, saves 520 MiB RAM)
     int embed_cache_rows = 4096;     // LRU row capacity when embed_on_disk == true
+    std::function<void(uint64_t)> on_progress;   // optional cumulative loaded trunk-byte callback (null outside --serve)
 };
 
 // Which routed experts live in VRAM (GpuModel::load_experts, q4_tier.cu).  The rest are read in place from pinned host memory through the slab_ptrs table.
@@ -148,6 +150,7 @@ struct ExpertPlan {
     uint64_t vram_budget = ~0ull;      // bytes of the VRAM pool for expert slabs (all of them when it is large enough)
     double vram_frac = -1.0;           // >= 0: instead, this fraction of the expert BYTES goes to VRAM (measurements)
     std::vector<uint32_t> order;       // (layer * n_exp + expert), hottest first; empty = expert id order
+    std::function<void(uint64_t)> on_progress;   // optional cumulative loaded expert-byte callback (null outside --serve)
 };
 
 // An expert tier that has experts which are in neither the card nor pinned RAM (the SSD tier): before the routed experts of layer il run, the engine calls stage() with the

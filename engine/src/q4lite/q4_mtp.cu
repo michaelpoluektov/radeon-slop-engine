@@ -1048,7 +1048,9 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     };
     I.tgt = &target;
     I.s = stream;
-    I.M = std::max(eo.max_tokens, 16);
+    // Cap MTP scratch batch width to max(64, prompt_tail_limit): saves ~550 MiB at chunk=1024; step() chunks n > I.M transparently.
+    const int mtp_cap = std::max(64, mtp_prompt_tail_limit());
+    I.M = std::min(std::max(eo.max_tokens, 16), mtp_cap);
     I.max_ctx = (eo.max_ctx + 3) / 4 * 4;
     I.as.nh = c.n_head; I.as.nkv = c.n_kv; I.as.hd = c.head_dim; I.as.n_rot = c.rope_dim;
     I.as.ixh = c.ix_heads; I.as.ixd = c.ix_dim; I.as.ixb = c.ix_group; I.as.ix_budget = c.ix_budget;
@@ -1368,8 +1370,18 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
     if (!I.arena) { err = "Q4Mtp::step before init"; return false; }
     I.conf_dst = nullptr;
     I.tok2_dst = nullptr;
-    if (n < 1 || n > I.M) { err = "MTP step: n out of range"; return false; }
+    if (n < 1) { err = "MTP step: n out of range"; return false; }
     if (pos0 < 0 || pos0 + n > I.max_ctx) { err = "MTP step: context full"; return false; }
+    if (n > I.M) {
+        const size_t hd = static_cast<size_t>(I.c.hcD());
+        for (int off = 0; off < n; off += I.M) {
+            const int nb = std::min(I.M, n - off);
+            const bool last = (off + nb == n);
+            if (!step(d_R + static_cast<size_t>(off) * hd, toks + off, nb, pos0 + off, last ? next_tok : nullptr, err))
+                return false;
+        }
+        return true;
+    }
     cudaStream_t s = I.s;
     auto tprev = std::chrono::steady_clock::now();
     auto sec = [&](const char* name) {

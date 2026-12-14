@@ -1524,16 +1524,19 @@ struct DenseWsH {
 std::mutex g_dw_mu;
 DenseWsH g_dense_ws[kMaxDenseStreams];
 
-bool dense_ws_alloc_locked(DenseWsH& ws, size_t x_elems, size_t part_floats) {
+bool dense_ws_alloc_locked(DenseWsH& ws, size_t x_elems, size_t part_floats, bool need_x2) {
     const size_t new_x = std::max(x_elems, ws.x_cap);
     const size_t new_p = std::max(part_floats, ws.part_cap);
-    if (ws.slab && new_x <= ws.x_cap && new_p <= ws.part_cap) return true;
+    const bool have_x2 = ws.x2 != nullptr;
+    if (ws.slab && new_x <= ws.x_cap && new_p <= ws.part_cap && (!need_x2 || have_x2)) return true;
     if (global_pool().active() && global_pool().sealed()) return false;
 
+    const bool alloc_x2 = need_x2 || have_x2;
     const size_t sz_x = moe_align256(new_x);
     const size_t sz_xs = moe_align256((new_x / 64u) * sizeof(float));
     const size_t sz_part = moe_align256(new_p * sizeof(float));
-    const size_t total = sz_x * 2u + sz_xs + sz_part;
+    const size_t x_total = alloc_x2 ? (sz_x * 2u) : sz_x;
+    const size_t total = x_total + sz_xs + sz_part;
 
     moe_scratch_free(ws.slab, ws.from_pool);
     ws.slab = nullptr;
@@ -1548,12 +1551,20 @@ bool dense_ws_alloc_locked(DenseWsH& ws, size_t x_elems, size_t part_floats) {
     ws.slab = base;
     ws.from_pool = fp;
     ws.x1 = reinterpret_cast<int8_t*>(base);
-    ws.x2 = reinterpret_cast<int8_t*>(base + sz_x);
-    ws.xs = reinterpret_cast<float*>(base + sz_x * 2u);
-    ws.part = (sz_part > 0) ? reinterpret_cast<float*>(base + sz_x * 2u + sz_xs) : nullptr;
+    ws.x2 = alloc_x2 ? reinterpret_cast<int8_t*>(base + sz_x) : nullptr;
+    ws.xs = reinterpret_cast<float*>(base + x_total);
+    ws.part = (sz_part > 0) ? reinterpret_cast<float*>(base + x_total + sz_xs) : nullptr;
     ws.x_cap = new_x;
     ws.part_cap = new_p;
     return true;
+}
+
+bool dense_ws_default_need_x2() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int halo_m = halo_q4_mode(dev);
+    static const int halo_ns = halo_q4_env_sub_int("STRATA_HALO_Q4_PF_I8_NS", 1);
+    return !(halo_m == 2 && halo_ns == 1);
 }
 
 DenseWsH* dense_ws_for_stream(cudaStream_t s) {
@@ -1595,11 +1606,12 @@ bool dense_reserve(size_t max_elems, size_t max_part_floats, int max_streams) {
     if (max_elems == 0) return true;
     const size_t eff_part = (max_part_floats > 0) ? max_part_floats : (4ULL << 20);   // 16 MiB covers split-K on gfx1103
     const int nst = std::max(1, std::min(max_streams, kMaxDenseStreams));
+    const bool need_x2 = dense_ws_default_need_x2();
     std::lock_guard<std::mutex> lk(g_dw_mu);
     for (int i = 0; i < nst; ++i) {
         const size_t slot_elems = (i == 0) ? max_elems : std::max<size_t>(max_elems / 2u, 1ULL << 20);
         const size_t slot_part = (i == 0) ? eff_part : (eff_part / 2u);
-        if (!dense_ws_alloc_locked(g_dense_ws[i], slot_elems, slot_part)) return false;
+        if (!dense_ws_alloc_locked(g_dense_ws[i], slot_elems, slot_part, need_x2)) return false;
     }
     return true;
 }
@@ -1651,7 +1663,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     const size_t elems = static_cast<size_t>(N) * static_cast<size_t>(K);
     if (elems > ws->x_cap || !ws->x1 || (i8 >= 2 && !ws->x2) || !ws->xs) {
         std::lock_guard<std::mutex> lk(g_dw_mu);
-        if (!dense_ws_alloc_locked(*ws, elems, ws->part_cap ? ws->part_cap : (4ULL << 20))) return false;
+        if (!dense_ws_alloc_locked(*ws, elems, ws->part_cap ? ws->part_cap : (4ULL << 20), i8 >= 2)) return false;
     }
 
     if (split_mode == 1) {
@@ -1700,7 +1712,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
             size_t need = static_cast<size_t>(z) * N * rows;
             if (need > ws->part_cap) {
                 std::lock_guard<std::mutex> lk(g_dw_mu);
-                if (!dense_ws_alloc_locked(*ws, ws->x_cap, need)) {
+                if (!dense_ws_alloc_locked(*ws, ws->x_cap, need, i8 >= 2)) {
                     // Pool sealed: clamp z down until it fits pre-allocated part buffer (zero untracked allocs!).
                     while (z > 1 && static_cast<size_t>(z) * N * rows > ws->part_cap) z >>= 1;
                 }
@@ -1775,7 +1787,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
         const size_t need = static_cast<size_t>(nz) * N * rows;
         if (need > ws->part_cap) {
             std::lock_guard<std::mutex> lk(g_dw_mu);
-            if (!dense_ws_alloc_locked(*ws, ws->x_cap, need)) {
+            if (!dense_ws_alloc_locked(*ws, ws->x_cap, need, i8 >= 2)) {
                 while (nz > 1 && static_cast<size_t>(nz) * N * rows > ws->part_cap) nz >>= 1;
             }
         }
@@ -1821,7 +1833,7 @@ bool dense_ws_prepare_i8(size_t elems, cudaStream_t s, int8_t*& x1_out, float*& 
     if (!ws) return false;
     if (elems > ws->x_cap || !ws->x1 || !ws->xs) {
         std::lock_guard<std::mutex> lk(g_dw_mu);
-        if (!dense_ws_alloc_locked(*ws, elems, ws->part_cap ? ws->part_cap : (4ULL << 20))) return false;
+        if (!dense_ws_alloc_locked(*ws, elems, ws->part_cap ? ws->part_cap : (4ULL << 20), false)) return false;
     }
     x1_out = ws->x1;
     xs_out = ws->xs;

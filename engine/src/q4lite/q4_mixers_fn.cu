@@ -89,19 +89,23 @@ public:
         const size_t mix_union = alias_mix ? std::max(gdn_proj + gsc, attn_proj + asc) : 0;
         const size_t proj = alias_mix ? 0 : (al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs_.hv * 4) + al(M * c.val_dim() * 4) + al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) +
                             al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4));
-        max_ver_n_ = kGdnVerifyMax;
+        max_ver_n_ = opt.enable_verify ? kGdnVerifyMax : 0;
+        const size_t gdn_ver_b = max_ver_n_ > 0 ? al(gdn_verify_bytes(gs_, max_ver_n_)) : 0;
+        const size_t attn_ver_b = max_ver_n_ > 0 ? al(attn_verify_bytes(as_, max_ver_n_)) : 0;
+        const size_t win_dev_b = max_ver_n_ > 0 ? al(attn_win_dev_bytes(as_)) : 0;
+        if (max_ver_n_ == 0) { win_ok_ = false; win_wide_ok_ = false; }
         const size_t gdn_st_b = use_gdn_bf16_ ? gdn_state_bytes_bf16(gs_) : gdn_state_bytes(gs_);
         gdn_st_bytes_per_layer_ = gdn_st_b;
         gdn_arena_bytes_ = static_cast<size_t>(S_) * static_cast<size_t>(n_g) * (al(gdn_st_b) + al(gdn_hist_bytes(gs_)));
-        size_t per_gdn = al(gdn_st_b) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_, max_ver_n_));
+        size_t per_gdn = al(gdn_st_b) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + gdn_ver_b;
         device_ = opt.device;
         const size_t attn_st_b = use_radix_ ? attn_state_bytes_paged_meta(as_, max_ctx_) : attn_state_bytes(as_, max_ctx_);
-        size_t per_attn = al(attn_st_b) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_, max_ver_n_));
+        size_t per_attn = al(attn_st_b) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + attn_ver_b;
         // slots 1.. need no verify buffers (MTP runs in slot 0 only)
-        const size_t per_gdn_nv = per_gdn - al(gdn_verify_bytes(gs_, max_ver_n_)), per_attn_nv = per_attn - al(attn_verify_bytes(as_, max_ver_n_));
+        const size_t per_gdn_nv = per_gdn - gdn_ver_b, per_attn_nv = per_attn - attn_ver_b;
         KW_ = (S_ > 1 && !use_batched_) ? std::min(8, S_) : 0;   // worker streams of the batched recurrences (0 when STRATA_HALO_Q4 single-stream batched path is active)
         const size_t wscr = static_cast<size_t>(KW_) * (al(gdn_scratch_bytes(gs_, 1)) + al(attn_scratch_bytes(as_, 1, max_ctx_)) + al(attn_decode_dev_bytes()));
-        total = (alias_mix ? mix_union : (proj + gsc + asc)) + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * n_g + per_attn * n_a +
+        total = (alias_mix ? mix_union : (proj + gsc + asc)) + al(attn_decode_dev_bytes()) + win_dev_b + per_gdn * n_g + per_attn * n_a +
                 static_cast<size_t>(S_ - 1) * (per_gdn_nv * n_g + per_attn_nv * n_a) + wscr;
         if (global_pool().active()) {
             arena_ = global_pool().alloc(ArenaKind::GdnSlots, total, 256, "q4_mixers_arena", err);
@@ -162,7 +166,9 @@ public:
             if (!attn_scratch_assign(as_, maxn_, max_ctx_, take(asc), asc_)) { err = "attn scratch"; return false; }
         }
         if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), dec_)) { err = "attn decode buffers"; return false; }
-        if (!attn_win_dev_assign(as_, take(attn_win_dev_bytes(as_)), win_)) { err = "attn window buffers"; return false; }
+        if (max_ver_n_ > 0) {
+            if (!attn_win_dev_assign(as_, take(attn_win_dev_bytes(as_)), win_)) { err = "attn window buffers"; return false; }
+        }
         wst_.assign(KW_, nullptr); wev_.assign(KW_, nullptr); wg_.assign(KW_, {}); wa_.assign(KW_, {}); wd_.assign(KW_, {});
         if (KW_ > 0) MX_CK(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming), err);
         for (int k = 0; k < KW_; ++k) {
@@ -186,7 +192,9 @@ public:
                 const GdnLayer& L = m.layers[il].gdn;
                 gdn_ssm_a_from_alog(L.A_log, ssm_a, gs_.hv, 0);
                 g.w = GdnWeights{L.conv, ssm_a, L.dt_bias, L.norm};
-                if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_, max_ver_n_)), g.vb, max_ver_n_)) { err = "gdn verify"; return false; }
+                if (max_ver_n_ > 0) {
+                    if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_, max_ver_n_)), g.vb, max_ver_n_)) { err = "gdn verify"; return false; }
+                }
             } else {
                 A& a = attn_[il];
                 if (radix_arena_.active()) {
@@ -202,7 +210,9 @@ public:
                 attn_gamma_1pw(L.ix_q_ln, gam + 2 * as_.hd, as_.ixd, 0);
                 attn_gamma_1pw(L.ix_k_ln, gam + 2 * as_.hd + as_.ixd, as_.ixd, 0);
                 a.w = AttnWeights{gam, gam + as_.hd, gam + 2 * as_.hd, gam + 2 * as_.hd + as_.ixd};
-                if (!attn_verify_assign(as_, take(attn_verify_bytes(as_, max_ver_n_)), a.vb, max_ver_n_)) { err = "attn verify"; return false; }
+                if (max_ver_n_ > 0) {
+                    if (!attn_verify_assign(as_, take(attn_verify_bytes(as_, max_ver_n_)), a.vb, max_ver_n_)) { err = "attn verify"; return false; }
+                }
             }
         }
         for (int k = 1; k < S_; ++k) {   // the batch slots 1..S-1: the same layers again, no verify buffers
@@ -248,38 +258,40 @@ public:
                     MX_CK(cudaDeviceSynchronize(), err);
                 }
                 // the window kernels (n = 2..4, 8, 12, 16), eagerly once: verify + commit of one GDN and one attention layer
-                int gfirst = -1;
-                for (int il = 0; il < nl && gfirst < 0; ++il) if (!c.is_full[il]) gfirst = il;
-                const int32_t one = 1;
-                cudaMemcpy(gsc_.keep, &one, 4, cudaMemcpyHostToDevice);
-                cudaMemset(pj_qkv_, 0, (size_t) max_ver_n_ * c.conv_dim() * 4);
-                cudaMemset(pj_z_, 0, (size_t) max_ver_n_ * c.val_dim() * 4);
-                cudaMemset(pj_a_, 0, (size_t) max_ver_n_ * gs_.hv * 4);
-                cudaMemset(pj_b_, 0, (size_t) max_ver_n_ * gs_.hv * 4);
-                cudaMemset(pj_q_, 0, (size_t) max_ver_n_ * 2 * c.q_dim() * 4);
-                cudaMemset(pj_k_, 0, (size_t) max_ver_n_ * c.kv_dim() * 4);
-                cudaMemset(pj_v_, 0, (size_t) max_ver_n_ * c.kv_dim() * 4);
-                cudaMemset(pj_ix_, 0, (size_t) max_ver_n_ * as_.ix_width() * 4);
-                std::vector<int> warm_ns = {2, 3, 4};
-                for (int n : warm_ns) {
-                    if (!win_ok_ || (n > 4 && !win_wide_ok_)) break;
-                    std::string e2;
-                    attn_win_set_pos(as_, win_, 8, n, own_);
-                    bool ok = attn_window_dev(as_, attn_[first].w, attn_[first].st, asc_, win_, attn_[first].vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, e2);
-                    if (ok && gfirst >= 0) {
-                        G& g = gdn_[gfirst];
-                        ok = gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, own_, e2) &&
-                             gdn_commit_dev(gs_, g.w, g.st, gsc_, g.vb, n, gsc_.keep, own_, e2);
-                    }
-                    if (ok) ok = attn_window_commit_dev(as_, attn_[first].w, attn_[first].st, win_, attn_[first].vb, n, gsc_.keep, own_, e2);
-                    cudaDeviceSynchronize();
-                    if (!ok || cudaGetLastError() != cudaSuccess) {
-                        if (n > 4) {
-                            std::fprintf(stderr, "q4lite: graph-capturable verify windows above 4 tokens unavailable (n=%d: %s); 2..4 stay\n", n, e2.c_str());
-                            win_wide_ok_ = false;
-                        } else {
-                            std::fprintf(stderr, "q4lite: graph-capturable verify windows unavailable (%s)\n", e2.c_str());
-                            win_ok_ = false;
+                if (max_ver_n_ > 0) {
+                    int gfirst = -1;
+                    for (int il = 0; il < nl && gfirst < 0; ++il) if (!c.is_full[il]) gfirst = il;
+                    const int32_t one = 1;
+                    cudaMemcpy(gsc_.keep, &one, 4, cudaMemcpyHostToDevice);
+                    std::vector<int> warm_ns = {2, 3, 4};
+                    for (int n : warm_ns) {
+                        if (!win_ok_ || (n > 4 && !win_wide_ok_)) break;
+                        std::string e2;
+                        cudaMemsetAsync(pj_q_, 0, (size_t) n * 2 * c.q_dim() * 4, own_);
+                        cudaMemsetAsync(pj_k_, 0, (size_t) n * c.kv_dim() * 4, own_);
+                        cudaMemsetAsync(pj_v_, 0, (size_t) n * c.kv_dim() * 4, own_);
+                        cudaMemsetAsync(pj_ix_, 0, (size_t) n * as_.ix_width() * 4, own_);
+                        attn_win_set_pos(as_, win_, 8, n, own_);
+                        bool ok = attn_window_dev(as_, attn_[first].w, attn_[first].st, asc_, win_, attn_[first].vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, e2);
+                        if (ok && gfirst >= 0) {
+                            cudaMemsetAsync(pj_qkv_, 0, (size_t) n * c.conv_dim() * 4, own_);
+                            cudaMemsetAsync(pj_z_, 0, (size_t) n * c.val_dim() * 4, own_);
+                            cudaMemsetAsync(pj_a_, 0, (size_t) n * gs_.hv * 4, own_);
+                            cudaMemsetAsync(pj_b_, 0, (size_t) n * gs_.hv * 4, own_);
+                            G& g = gdn_[gfirst];
+                            ok = gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, own_, e2) &&
+                                 gdn_commit_dev(gs_, g.w, g.st, gsc_, g.vb, n, gsc_.keep, own_, e2);
+                        }
+                        if (ok) ok = attn_window_commit_dev(as_, attn_[first].w, attn_[first].st, win_, attn_[first].vb, n, gsc_.keep, own_, e2);
+                        cudaDeviceSynchronize();
+                        if (!ok || cudaGetLastError() != cudaSuccess) {
+                            if (n > 4) {
+                                std::fprintf(stderr, "q4lite: graph-capturable verify windows above 4 tokens unavailable (n=%d: %s); 2..4 stay\n", n, e2.c_str());
+                                win_wide_ok_ = false;
+                            } else {
+                                std::fprintf(stderr, "q4lite: graph-capturable verify windows unavailable (%s)\n", e2.c_str());
+                                win_ok_ = false;
+                            }
                         }
                     }
                 }
@@ -553,12 +565,12 @@ public:
                 L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
             }
         }
-        if (verify_mode_ && N <= kGdnVerifyMax) {
+        if (verify_mode_ && max_ver_n_ > 0 && N <= kGdnVerifyMax) {
             if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             g.pending = true;
             pending_n_[il] = N;
         } else {
-            if (verify_mode_) { err = "gdn: a verify window holds at most 16 tokens"; return false; }
+            if (verify_mode_) { err = max_ver_n_ == 0 ? "gdn: verify buffers disabled" : "gdn: a verify window holds at most 16 tokens"; return false; }
             const uint16_t* y16 = nullptr;
             if (!verify_mode_ && reuse_n && gpu::g_pf_i8_dense > 0 &&
                 (W.out.code == 4 || W.out.code == 5 || W.out.code == 6 || W.out.code == 8) &&
@@ -604,8 +616,8 @@ public:
             gemv_dense_pre_q8(W.v, xr, q8x, N, pj_v_, c.kv_dim(), s);
         if (!(reuse_n && gpu::dense_gemm_reuse(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, xr, N, pj_ix_, as_.ix_width(), s)))
             gemv_dense_pre_q8(W.ix_qk, xr, q8x, N, pj_ix_, as_.ix_width(), s);
-        const bool vm = verify_mode_ && N <= kAttnVerifyMax;
-        if (verify_mode_ && !vm) { err = "attn: a verify window holds at most 16 tokens"; return false; }
+        const bool vm = verify_mode_ && max_ver_n_ > 0 && N <= kAttnVerifyMax;
+        if (verify_mode_ && !vm) { err = max_ver_n_ == 0 ? "attn: verify buffers disabled" : "attn: a verify window holds at most 16 tokens"; return false; }
         if (!attn_run(as_, a.w, a.st, asc_, pj_q_, pj_k_, pj_v_, pj_ix_, N, pos0, pj_o_, s, err, opt_, vm ? &a.vb : nullptr)) return false;
         if (vm) { a.pending = true; pending_n_[il] = N; } else pos_[il] = pos0 + N;
         if (!(reuse_n && gpu::dense_gemm_fwht(W.o.p, W.o.code, W.o.rows, W.o.cols, W.o.qp, W.o.ep, pj_o_, N, y, D_, s))) {

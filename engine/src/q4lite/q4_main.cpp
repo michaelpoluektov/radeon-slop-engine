@@ -413,7 +413,31 @@ int main(int argc, char** argv) {
     }
     if (o.pool_mib > 0 && o.ple_io == "auto") o.ple_io = "direct";
     if (!o.lookup_max_t_set && halo_q4_is_gfx1103(o.device)) o.lookup_max_t = 8;
+    uint64_t load_trunk_est = f.section_bytes(1);
+    if (lo.embed_on_disk) {
+        if (const TensorInfo* et = f.man().find("model.language_model.embed_tokens.weight")) {
+            load_trunk_est = load_trunk_est > et->bytes ? (load_trunk_est - et->bytes) : 0;
+        }
+    }
+    const uint64_t load_exp_est = f.section_bytes(4);
+    uint64_t load_mtp_est = 0;
+    if (!o.mtp.empty()) {
+        std::error_code mfec;
+        const uint64_t mfsz = static_cast<uint64_t>(std::filesystem::file_size(o.mtp, mfec));
+        if (!mfec) load_mtp_est = mfsz;
+    }
+    const uint64_t load_total = load_trunk_est + load_exp_est + load_mtp_est;
+    auto emit_load_progress = [&](const char* stage, uint64_t done_bytes) {
+        if (!o.serve) return;
+        const uint64_t clamped = std::min(done_bytes, load_total);
+        serve_detail::proto("LOAD_PROGRESS %s %llu %llu", stage, static_cast<unsigned long long>(clamped), static_cast<unsigned long long>(load_total));
+    };
+    emit_load_progress("init", 0);
+    if (o.serve) {
+        lo.on_progress = [&](uint64_t tb) { emit_load_progress("trunk", std::min(tb, load_trunk_est)); };
+    }
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+    emit_load_progress("trunk", load_trunk_est);
     if (halo == 2 && halo_q4_env_sub("STRATA_HALO_Q4_PLE_SEED", false) && !model.load_ple_hot_seed(f, err)) {
         std::fprintf(stderr, "PLE hot seed: %s (continuing without GPU hot seed)\n", err.c_str());
         err.clear();
@@ -440,6 +464,7 @@ int main(int argc, char** argv) {
     eo.slots = slots_asked;
     if (slots_asked > 1 && eo.logits_rows < slots_asked) eo.logits_rows = std::max(16, slots_asked);
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
+    eo.enable_verify = !o.mtp.empty() || !o.bench_win.empty() || o.lookup > 0 || o.num_digit0 >= 0;
     {
         // Reserve deferred Section 4 experts + reserve_mb so StrixRadixPagedArena never starves resident experts on large custom checkpoints.
         uint64_t exp_res = f.section_bytes(4);
@@ -449,6 +474,7 @@ int main(int argc, char** argv) {
         }
         eo.kv_reserve_bytes = exp_res + o.vram_reserve_mb * (1ull << 20);
     }
+    emit_load_progress("engine", load_trunk_est);
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
     if (vision_on && !eng.enable_mm(err)) { std::fprintf(stderr, "[vision] pictures are off: %s\n", err.c_str()); vision_on = false; }   // before the first forward: the decode graphs capture the M-RoPE table's address
@@ -462,13 +488,20 @@ int main(int argc, char** argv) {
         plan.vram_budget = global_pool().active() ? ~0ull : (freeb > reserve ? freeb - reserve : 0);
         if (o.vram_budget_gb >= 0.0) plan.vram_budget = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
         plan.vram_frac = o.expert_frac;
+        if (o.serve) {
+            plan.on_progress = [&](uint64_t eb) { emit_load_progress("experts", load_trunk_est + std::min(eb, load_exp_est)); };
+        }
         std::string how = "expert id order";
         if (o.expert_order != "id" && !expert_hot_order(f, plan.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
         if (!model.load_experts(f, plan, err)) { std::fprintf(stderr, "load experts: %s\n", err.c_str()); return 1; }
+        emit_load_progress("experts", load_trunk_est + load_exp_est);
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         const bool allow_host_pack = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
-        if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && (allow_host_pack || model.experts_host == 0) && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+        if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && (allow_host_pack || model.experts_host == 0)) {
+            emit_load_progress("pack", load_trunk_est + load_exp_est);
+            if (!model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+        }
         const char* emb_where = model.embed_disk.active() ? ", embed_tokens on disk (O_DIRECT + 4096-row LRU)" : (model.h_embed ? ", embed_tokens on the host" : "");
         std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, emb_where);
         if (global_pool().active()) std::fprintf(stderr, "%s\n", eng.format_mem_stats().c_str());
@@ -504,6 +537,7 @@ int main(int argc, char** argv) {
     Q4Mtp mtp;
     const bool use_mtp = !o.mtp.empty();
     if (use_mtp) {
+        emit_load_progress("mtp", load_trunk_est + load_exp_est);
         Q4File mf;
         if (!mf.open(o.mtp, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return 1; }
         if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
@@ -524,6 +558,7 @@ int main(int argc, char** argv) {
             std::string serr;
             if (!mtp.load_screen(f, serr)) std::fprintf(stderr, "MTP screen: %s (using sub-row file-form head)\n", serr.c_str());
         }
+        emit_load_progress("mtp", load_total);
         std::printf("%s\n", mtp.report().c_str());
         if (global_pool().active()) std::fprintf(stderr, "%s\n", eng.format_mem_stats().c_str());
     }
@@ -639,6 +674,7 @@ int main(int argc, char** argv) {
             bytes = st.device_bytes + st.host_bytes;
         };
         if (global_pool().active()) global_pool().seal();
+        emit_load_progress("ready", load_total);
         // After an "ERR ..." line the serve loop returns 1, but the reader thread of LineInput is still blocked in getline(std::cin) on the Control's open pipe and holds the stdin lock; the libc exit() that
         // follows a return from main takes that lock and never returns (glibc: the process sits in futex_wait for ever, GPU idle, no exit code).  Leave at once instead; the OS frees the card.
         const int serve_rc = sc.slots > 1 ? q4_serve_batch(eng, sc) : q4_serve(eng, sc);   // --parallel N: continuous batching (q4_serve_batch.hpp)

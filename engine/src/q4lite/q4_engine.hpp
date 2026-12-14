@@ -40,6 +40,7 @@ struct EngineOptions {
     bool use_paged_kv = true;    // bounded 64-token paged KV arena (StrixRadixPagedArena) on gfx1103+
     uint64_t kv_budget_bytes = 0; // optional hard cap on paged KV pool bytes (0 = derived from slots * max_ctx and free memory)
     uint64_t kv_reserve_bytes = 0; // non-KV bytes (e.g. deferred Section 4 experts + reserve) to keep free in StaticPool when sizing paged KV
+    bool enable_verify = true;   // allocate speculative verify buffers (GDN/Attn verify scratch); false saves ~39 MiB when spec is off
 };
 
 class Mixers;   // q4_mixers.hpp

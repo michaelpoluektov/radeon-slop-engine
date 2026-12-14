@@ -289,6 +289,7 @@ struct LoaderImpl {
         }
         if (m.embed.code != 8) { err = "embed_tokens is not S8_K"; return false; }
         if (!hc(lm + "hyper_connection_mixer", m.mixer, false)) return false;
+        if (!dry && opt.on_progress) opt.on_progress(m.trunk_bytes);
         m.layers.assign(c.n_layers, Layer{});
         for (int il = 0; il < c.n_layers; ++il) {
             Layer& L = m.layers[il];
@@ -334,6 +335,7 @@ struct LoaderImpl {
                     !f32(pp + ".norm_query.weight", c.hcD(), pl.norm_query) || !f32(pp + ".norm_conv.weight", c.hcD(), pl.norm_conv))
                     return false;
             }
+            if (!dry && opt.on_progress && (((il + 1) & 3) == 0 || il + 1 == c.n_layers)) opt.on_progress(m.trunk_bytes);
         }
         return true;
     }

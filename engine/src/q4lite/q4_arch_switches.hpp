@@ -119,9 +119,16 @@ inline bool hc_bf16_on(int dev) {
 #endif
 }
 
-// PR 2.4: Lifetime-aliased scratch slab (PLE / GDN / QSA disjoint lifetimes - lossless in both exact & fast)
+// PR 2.4: Lifetime-aliased scratch slab (PLE / GDN / QSA disjoint lifetimes - lossless in both exact & fast).
+// Default ON (set STRATA_Q4_SCRATCH_ALIAS=0 to disable).
 inline bool scratch_alias_on() {
-    static const bool req = sub_on("STRATA_Q4_SCRATCH_ALIAS", "STRATA_Q4_SCRATCH_ALIAS_EXACT");
+    static const bool req = []() {
+        const int ex = env_tri("STRATA_Q4_SCRATCH_ALIAS_EXACT");
+        if (ex == 1) return true;
+        const int e = env_tri("STRATA_Q4_SCRATCH_ALIAS");
+        if (e >= 0) return e == 1;
+        return true;
+    }();
     return req;
 }
 

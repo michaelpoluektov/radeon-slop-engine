@@ -198,7 +198,7 @@ struct Q4Engine::Impl {
     float *h = nullptr, *hn = nullptr, *u = nullptr, *x = nullptr, *y = nullptr, *t = nullptr, *raw = nullptr;
     float *xr = nullptr, *rlog = nullptr, *rw = nullptr, *sh_a = nullptr, *sh_y = nullptr, *sg = nullptr, *gu = nullptr, *act = nullptr, *ye = nullptr;
     int* ridx = nullptr;
-    float *ple_emb = nullptr, *ple_key = nullptr, *ple_kn = nullptr, *ple_qn = nullptr, *ple_val = nullptr, *ple_gv = nullptr, *ple_gvn = nullptr, *ple_hist = nullptr, *ple_tmp = nullptr;
+    float *ple_emb = nullptr, *ple_key = nullptr, *ple_kn = nullptr, *ple_qn = nullptr, *ple_val = nullptr, *ple_gv = nullptr, *ple_gvn = nullptr, *ple_gvn_pf = nullptr, *ple_hist = nullptr, *ple_tmp = nullptr;
     // Phase 2 PR 2.4: Lifetime-aliased PLE/MoE scratch union slab (STRATA_Q4_SCRATCH_ALIAS) + BF16 HC residual (STRATA_Q4_HC_BF16)
     uint8_t* scratch_union = nullptr;
     bool scratch_aliased = false;
@@ -374,9 +374,17 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
               dalloc(&I.rot, M * HD, "rot", err) && dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err);
     if (!ok) return false;
     if (use_alias) {
-        // Phase 2 PR 2.4: PLE temporary buffers written/consumed strictly inside f_ple(il==1) (ple_embr..ple_gv)
-        // and MoE temporary buffers (gu/act/ye) have strictly disjoint lifetimes!
-        // Note: ple_emb is uploaded before layer 0 and ple_gvn is read at speculative commit, so both stay dedicated.
+        // Lifetime-aliased PLE/MoE scratch union slab (disjoint lifetimes):
+        //   MoE view:  gu [0, sz_gu) | act [sz_gu, sz_gu+sz_act) | ye [sz_gu+sz_act, moe_tot)
+        //   PLE view (intra-f_ple dead-range reuse):
+        //     ple_embr   [0, sz_pe)                            (dead after ple_val)
+        //     ple_kn     [sz_pe, sz_pe + sz_hd)                (dead after ple_gv)
+        //     ple_key    [sz_pe + sz_hd, sz_pe + 2*sz_hd)      (dead after ple_kn; reused by ple_val + ple_qn!)
+        //     ple_val    [sz_pe + sz_hd, sz_pe + sz_hd + sz_d) (dead after ple_gv)
+        //     ple_qn     [sz_pe + sz_hd + sz_d, sz_pe + 2*sz_hd + sz_d) (dead after ple_gv)
+        //     ple_gv     [sz_pe + 2*sz_hd + sz_d, sz_pe + 3*sz_hd + sz_d)
+        //     ple_gvn_pf [0, sz_hd)                            (written after ple_kn/val/qn dead; disjoint from ple_gv!)
+        //   Dedicated ple_gvn (<= 16 rows = 0.5 MiB) stays outside union for speculative verify commit.
         auto al256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
         const size_t pe = static_cast<size_t>(c.ple_dim);
         const size_t sz_gu  = al256(M * c.top_k * 2 * c.I_moe * sizeof(float));
@@ -386,7 +394,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         const size_t sz_pe = al256(M * pe * sizeof(float));
         const size_t sz_hd = al256(M * HD * sizeof(float));
         const size_t sz_d  = al256(M * D * sizeof(float));
-        const size_t ple_tot = sz_pe + 4 * sz_hd + sz_d;
+        const size_t ple_tot = std::max(sz_pe + 2 * sz_hd, sz_pe + 3 * sz_hd + sz_d);
         const size_t union_bytes = std::max(moe_tot, ple_tot);
         if (!dalloc(&I.scratch_union, union_bytes, "scratch_union", err)) return false;
         uint8_t* pm = I.scratch_union;
@@ -394,12 +402,13 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         I.act = reinterpret_cast<float*>(pm); pm += sz_act;
         I.ye  = reinterpret_cast<float*>(pm);
         uint8_t* pp = I.scratch_union;
-        I.ple_embr = reinterpret_cast<float*>(pp); pp += sz_pe;
-        I.ple_key  = reinterpret_cast<float*>(pp); pp += sz_hd;
-        I.ple_kn   = reinterpret_cast<float*>(pp); pp += sz_hd;
-        I.ple_qn   = reinterpret_cast<float*>(pp); pp += sz_hd;
-        I.ple_val  = reinterpret_cast<float*>(pp); pp += sz_d;
-        I.ple_gv   = reinterpret_cast<float*>(pp);
+        I.ple_embr   = reinterpret_cast<float*>(pp);
+        I.ple_kn     = reinterpret_cast<float*>(pp + sz_pe);
+        I.ple_key    = reinterpret_cast<float*>(pp + sz_pe + sz_hd);
+        I.ple_val    = reinterpret_cast<float*>(pp + sz_pe + sz_hd);
+        I.ple_qn     = reinterpret_cast<float*>(pp + sz_pe + sz_hd + sz_d);
+        I.ple_gv     = reinterpret_cast<float*>(pp + sz_pe + 2 * sz_hd + sz_d);
+        I.ple_gvn_pf = reinterpret_cast<float*>(pp);
     } else {
         ok = dalloc(&I.gu, M * c.top_k * 2 * c.I_moe, "gu", err) && dalloc(&I.act, M * c.top_k * c.I_moe, "act", err) && dalloc(&I.ye, M * c.top_k * D, "ye", err);
         if (!ok) return false;
@@ -464,8 +473,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (has_ple) {
         const size_t pe = static_cast<size_t>(c.ple_dim);
         if (I.scratch_aliased) {
-            // ple_embr..ple_gv already aliased into I.scratch_union; keep ple_emb/ple_gvn/ple_hist/ple_tmp/ple_snap dedicated!
-            ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_gvn, M * HD, "ple_gvn", err) &&
+            // ple_embr..ple_gv & ple_gvn_pf (N>16) are aliased into I.scratch_union; dedicated ple_gvn only needs <=16 rows for verify commit!
+            const size_t gvn_rows = std::min<size_t>(M, 16);
+            ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_gvn, gvn_rows * HD, "ple_gvn", err) &&
                  dalloc(&I.ple_hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist", err) && dalloc(&I.ple_tmp, HD * (c.ple_conv_k - 1) * c.ngram, "ple_tmp", err) &&
                  dalloc(&I.ple_snap, HD * (c.ple_conv_k - 1) * c.ngram, "ple_snap", err);
         } else {
@@ -520,7 +530,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     const size_t max_moe_x = std::max<size_t>(M * D, M * static_cast<size_t>(c.top_k) * static_cast<size_t>(c.I_moe));
     if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp, max_moe_x)) { err = "grouped_alloc failed"; return false; }
     const size_t max_dense_x = std::max<size_t>(M * HD, std::max<size_t>(M * static_cast<size_t>(c.val_dim()), M * static_cast<size_t>(c.q_dim())));
-    if (!gpu::dense_reserve(max_dense_x, 0, I.s2 ? 2 : 1)) { err = "dense_reserve failed"; return false; }
+    const bool one_stream_init = (I.halo != 0 && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true)) || (std::getenv("STRATA_Q4_ONE_STREAM") != nullptr);
+    if (!gpu::dense_reserve(max_dense_x, 0, one_stream_init ? 1 : (I.s2 ? 2 : 1))) { err = "dense_reserve failed"; return false; }
 #else
     if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed"; return false; }
 #endif
@@ -639,7 +650,7 @@ void Q4Engine::destroy() {
     if (I.rctr) { dfree_scratch(I.rctr, fp_pool); I.rctr = nullptr; }
     if (I.scratch_aliased) {
         I.gu = I.act = I.ye = nullptr;
-        I.ple_embr = I.ple_key = I.ple_kn = I.ple_qn = I.ple_val = I.ple_gv = nullptr;
+        I.ple_embr = I.ple_key = I.ple_kn = I.ple_qn = I.ple_val = I.ple_gv = I.ple_gvn_pf = nullptr;
         if (I.scratch_union) { dfree_scratch(I.scratch_union, fp_pool); I.scratch_union = nullptr; }
         I.scratch_aliased = false;
     }
@@ -1112,21 +1123,22 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gemv_dense(Ly.ple.value, I.ple_embr, N, I.ple_val, D, st);
         gpu::hc_norm(I.h, Ly.ple.norm_query, N, c.hc, D, c.eps, I.ple_qn, st);
         gpu::ple_gate(I.ple_kn, I.ple_qn, I.ple_val, N, c.hc, D, I.ple_gv, st);
-        gpu::hc_norm(I.ple_gv, Ly.ple.norm_conv, N, c.hc, D, c.eps, I.ple_gvn, st);
+        float* const ple_gvn_cur = (I.scratch_aliased && N > 16) ? I.ple_gvn_pf : I.ple_gvn;
+        gpu::hc_norm(I.ple_gv, Ly.ple.norm_conv, N, c.hc, D, c.eps, ple_gvn_cur, st);
         if (I.seg) {   // the conv history is per sequence: one call per segment on its slot's history
             for (size_t j = 0; j < I.sg_slot.size(); ++j) {
                 const int k = I.sg_slot[j];
                 const size_t r0 = static_cast<size_t>(I.sg_row0[j]) * HD;
-                gpu::ple_conv_add(I.h + r0, I.ple_gv + r0, I.ple_gvn + r0, Ly.ple.conv, k == I.cur ? I.ple_hist : I.slots[k].hist, I.ple_tmp, I.sg_n[j], HD, c.ple_conv_k, c.ngram, st);
+                gpu::ple_conv_add(I.h + r0, I.ple_gv + r0, ple_gvn_cur + r0, Ly.ple.conv, k == I.cur ? I.ple_hist : I.slots[k].hist, I.ple_tmp, I.sg_n[j], HD, c.ple_conv_k, c.ngram, st);
             }
         } else if (I.batch) {   // the conv history is per sequence: one call per row on its slot's history
             for (int i = 0; i < N; ++i) {
                 const int k = I.bslot[i];
-                gpu::ple_conv_add(I.h + static_cast<size_t>(i) * HD, I.ple_gv + static_cast<size_t>(i) * HD, I.ple_gvn + static_cast<size_t>(i) * HD, Ly.ple.conv,
+                gpu::ple_conv_add(I.h + static_cast<size_t>(i) * HD, I.ple_gv + static_cast<size_t>(i) * HD, ple_gvn_cur + static_cast<size_t>(i) * HD, Ly.ple.conv,
                                   k == I.cur ? I.ple_hist : I.slots[k].hist, I.ple_tmp, 1, HD, c.ple_conv_k, c.ngram, st);
             }
-        } else if (I.win_mode) gpu::ple_conv_only(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, N, HD, c.ple_conv_k, c.ngram, st);   // a verify window leaves the history to ple_hist_commit
-        else gpu::ple_conv_add(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, N, HD, c.ple_conv_k, c.ngram, st);
+        } else if (I.win_mode) gpu::ple_conv_only(I.h, I.ple_gv, ple_gvn_cur, Ly.ple.conv, I.ple_hist, N, HD, c.ple_conv_k, c.ngram, st);   // a verify window leaves the history to ple_hist_commit
+        else gpu::ple_conv_add(I.h, I.ple_gv, ple_gvn_cur, Ly.ple.conv, I.ple_hist, I.ple_tmp, N, HD, c.ple_conv_k, c.ngram, st);
     };
 
     // STRATA_Q4_D_PLE (default on, =0 off) (decode graph, one token): the PLE rows are only ISSUED here (the SSD reads run on the reader's thread) and collected just before the segment that holds the PLE layer, so the
@@ -1903,7 +1915,7 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
             if (!cu_ok(cudaMemcpyAsync(I.ple_hist, I.ple_snap, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple restore", err)) return false;
             for (const Layer& Ly : m_->layers)
                 if (Ly.ple.present) {
-                    gpu::ple_conv_add(I.hn, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, n_keep, c.hcD(), c.ple_conv_k, c.ngram, I.s);   // h = scratch (hn): only the history matters
+                    gpu::ple_conv_add(I.hn, I.ple_gvn, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, n_keep, c.hcD(), c.ple_conv_k, c.ngram, I.s);   // h = scratch (hn), gv dummy: only ple_hist matters
                     break;
                 }
             if (!cu_ok(cudaStreamSynchronize(I.s), "spec_commit", err)) return false;
