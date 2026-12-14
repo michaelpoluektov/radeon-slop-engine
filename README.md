@@ -1,4 +1,8 @@
-# qwen4-780m
+# radeon-slop-engine
+
+This is a slop inference engine targeting `Qwen4-35B-A3B` on the laptop that I happen to own (ThinkPad P14s AMD Gen 5). The only thing authored and reviewed by a human in this project is this here line of text. Everything following it is wholly LLM generated.
+
+## Overview
 
 HIP (`gfx1103`) inference engine for Qwen4-35B-A3B (`Compact-v3`, Strata v1.2 format), derived from `strata-q4-lite`. Supports 1–2 streams, speculative decoding (MTP + suffix lookup), bounded unified-memory allocation (`StaticPool`), NVMe offload of PLE / `embed_tokens` / idle Vision weights, and line-oriented stdin/stdout IPC (`--serve`) with KV/GDN state persistence.
 
@@ -89,7 +93,7 @@ To consume from a NixOS flake (`nixos-config/flake.nix`):
 
 ```nix
 inputs.qwen4-780m = {
-  url = "github:<owner>/qwen4-780m";
+  url = "github:michaelpoluektov/radeon-slop-engine";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 ```
