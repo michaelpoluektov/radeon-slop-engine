@@ -121,6 +121,12 @@ bool grouped_tc_gu(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, in
 bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, int mode,
                    unsigned code_mask, cudaStream_t s);
 
+// Wave 3 (HIP gfx1103): Zero-split 4-bucket ({128, 64, 32, 16}) routed MoE + fused Gate+Up SwiGLU -> BF16 + fused FWHT-128 split_i8 -> W_dn -> BF16 ye_bf16.
+bool grouped_tc_moe_v3_bf16(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs,
+                            const int* d_idx, int N, int top_k, int D, int I, const float* d_xr, uint16_t* d_act_bf16, uint16_t* d_ye_bf16,
+                            unsigned gu_mask, unsigned dn_mask, cudaStream_t s,
+                            const int* gu_code_cnt = nullptr, const int* dn_code_cnt = nullptr, bool reuse_dense_xr = false);
+
 // ---- test hooks
 namespace debug {
 // out[u] = the kernels' u / 255 (u = 0..255), to be compared with the true division

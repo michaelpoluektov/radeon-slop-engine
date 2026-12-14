@@ -359,8 +359,8 @@ bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState&
     const int qk_heads = 2 * kHK;
     gates(s, w, a, b, sc.gate, sc.beta, N, stream);
     _Float16* h16 = reinterpret_cast<_Float16*>(sc.h);
-    halo_gdn::k_halo_gdn_conv_l2_h16<<<dim3(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>(kC / S)), S, 0, stream>>>(
-        st.hist, qkv, w.conv, h16, N, kC, qk_heads, kEps);
+    const dim3 cgrid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>(kC / S));
+    halo_gdn::k_halo_gdn_conv_l2_h16<<<cgrid, S, 0, stream>>>(st.hist, qkv, w.conv, h16, N, kC, qk_heads, kEps);
     conv_hist_kernel<<<(kC + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, kC);
     unsigned char* base = reinterpret_cast<unsigned char*>(sc.oc);
     _Float16* tp = reinterpret_cast<_Float16*>(base);

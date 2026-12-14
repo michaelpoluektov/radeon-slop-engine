@@ -25,6 +25,8 @@ bool dense_gemm_reuse(const uint8_t* W, int code, int rows, int K, const int8_t*
 bool dense_gemm_fwht(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s);
 // STRATA_HALO_Q4 (fast form): fused FP16->FWHT-128->INT8 activation split + dense_gemm (consumes GDN y16 directly)
 bool dense_gemm_fwht_h16(const uint8_t* W, int code, int rows, int K, const uint16_t* y16, int N, float* out, int out_stride, cudaStream_t s);
+// STRATA_HALO_Q4 (fast form): expose stream s's pre-allocated 1-slice INT8 activation workspace so hc_pre can write quantized xr directly
+bool dense_ws_prepare_i8(size_t elems, cudaStream_t s, int8_t*& x1_out, float*& xs_out);
 // out[i] = silu(g[i]) * u[i] (the shared expert's SwiGLU after two dense_gemm calls)
 void swiglu_mul(const float* g, const float* u, float* out, size_t n, cudaStream_t s);
 // Phase 2 PR 2.4: Fused [12352, 2048] GDN input GEMM (qkv + z + a + b in 1 launch, STRATA_Q4_GDN_FUSE_IN=1)
