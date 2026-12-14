@@ -63,6 +63,7 @@ struct Opts {
     int mtp_vocab = 65536;
     int lookup_cons = 0;                // --lookup-cons N: consensus lookup (needs --lookup), a single occurrence needs an N-token match
     float mtp_conf = 0.0f;              // --mtp-conf TAU: windows keep the MTP drafts while the product of the head's top-1 probabilities is >= TAU
+    bool mtp_conf_set = false;
     int mtp_tail = 0;                   // --mtp-tail T: drafter refresh of the last T kept rows only
     int lookup = 0, lookup_max_t = 16, num_digit0 = -1;   // --lookup N (suffix lookup min match, 0 = off), --lookup-max-t T, --num-draft DIGIT0 (numeric progression drafter)
     bool lookup_set = false;
@@ -73,6 +74,7 @@ struct Opts {
     long long vision_reserve_mib = -1;  // --vision-reserve-mib N: VRAM kept free of experts for the picture reader
     bool features = false;              // --features: one line of what this build can do
     int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;
+    bool spec_set = false;
     bool chunk_set = false;
     bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false, qsa_lsa = false;
     bool serve = false;
@@ -162,12 +164,12 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--bench-window") o.bench_win = next();
         else if (a == "--reps") o.reps = std::atoi(next());
         else if (a == "--mtp") o.mtp = next();
-        else if (a == "--spec") o.spec = std::atoi(next());
+        else if (a == "--spec") { o.spec = std::atoi(next()); o.spec_set = true; }
         else if (a == "--spec-eager") o.spec_eager = true;
         else if (a == "--spec-host") o.spec_host = true;   // the host-accept (sampling) cycle even for temperature 0: the test of the sampling path
         else if (a == "--mtp-vocab") o.mtp_vocab = std::atoi(next());
         else if (a == "--mtp-tail") o.mtp_tail = std::atoi(next());
-        else if (a == "--mtp-conf") o.mtp_conf = static_cast<float>(std::atof(next()));
+        else if (a == "--mtp-conf") { o.mtp_conf = static_cast<float>(std::atof(next())); o.mtp_conf_set = true; }
         else if (a == "--lookup-cons") o.lookup_cons = std::atoi(next());
         else if (a == "--lookup") { o.lookup = std::atoi(next()); o.lookup_set = true; }
         else if (a == "--lookup-max-t") { o.lookup_max_t = std::atoi(next()); o.lookup_max_t_set = true; }
@@ -412,7 +414,11 @@ int main(int argc, char** argv) {
         lo.embed_on_host = true;
     }
     if (o.pool_mib > 0 && o.ple_io == "auto") o.ple_io = "direct";
-    if (!o.lookup_max_t_set && halo_q4_is_gfx1103(o.device)) o.lookup_max_t = 8;
+    if (halo_q4_is_gfx1103(o.device)) {
+        if (!o.lookup_max_t_set) o.lookup_max_t = 8;
+        if (!o.spec_set) o.spec = 3;
+        if (!o.mtp_conf_set) o.mtp_conf = 0.50f;
+    }
     uint64_t load_trunk_est = f.section_bytes(1);
     if (lo.embed_on_disk) {
         if (const TensorInfo* et = f.man().find("model.language_model.embed_tokens.weight")) {

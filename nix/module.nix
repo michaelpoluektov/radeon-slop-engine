@@ -48,12 +48,20 @@ let
     ++ lib.optionals (cfg.spec > 0) [
       "--spec"
       (toString cfg.spec)
+      "--mtp-conf"
+      (toString cfg.mtpConf)
     ]
   )
-  ++ lib.optionals (cfg.lookup > 0) [
-    "--lookup"
-    (toString cfg.lookup)
-  ]
+  ++ lib.optionals (cfg.lookup > 0) (
+    [
+      "--lookup"
+      (toString cfg.lookup)
+    ]
+    ++ lib.optionals (cfg.lookupMaxT > 0) [
+      "--lookup-max-t"
+      (toString cfg.lookupMaxT)
+    ]
+  )
   ++ lib.optionals (cfg.visionPath != null) [
     "--vision"
     cfg.visionPath
@@ -178,14 +186,26 @@ in
 
     spec = lib.mkOption {
       type = lib.types.ints.between 0 8;
-      default = 2;
+      default = 3;
       description = "MTP speculative draft depth (`--spec`), applied when `mtpPath` is set and `spec > 0`.";
+    };
+
+    mtpConf = lib.mkOption {
+      type = lib.types.numbers.between 0 1;
+      default = 0.5;
+      description = "MTP cumulative confidence gate threshold (`--mtp-conf`); 0 disables gating.";
     };
 
     lookup = lib.mkOption {
       type = lib.types.ints.unsigned;
       default = 4;
       description = "Suffix-lookup minimum match length (`--lookup`); 0 disables suffix drafting.";
+    };
+
+    lookupMaxT = lib.mkOption {
+      type = lib.types.ints.between 0 16;
+      default = 8;
+      description = "Maximum verify window for suffix-lookup hits (`--lookup-max-t`).";
     };
 
     extraArgs = lib.mkOption {

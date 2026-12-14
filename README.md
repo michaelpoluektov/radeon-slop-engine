@@ -60,7 +60,7 @@ Measured on a quiet `Performance`-profile `40 W` PPT envelope with `Qwen4-35B-A3
 | Full prefill `1K` / `4K` / `16K` | **821 / 826 / 721 tok/s** | ~2,770 tok/s raw WMMA | TTFT: `1.25 s` / `4.96 s` / `22.74 s` (`short_code` `72` tok: **`326 tok/s`**, `0.22 s` TTFT; `40.2 W` PPT, `2326 MHz` SCLK) |
 | Cold load to `READY` | **8.6–9.4 s** | ~4.4 s NVMe read | 4T `O_DIRECT` into `WeightsNonCoherent` + monotonic `LOAD_PROGRESS` IPC |
 
-**Recommended speculative CLI flags (`B=1`):** `--mtp Qwen4-35B-A3B-MTP.strata --spec 3 --mtp-conf 0.50 --lookup 4 --lookup-max-t 8` (or `--lookup-max-t 6` for minimal tail latency; with `N >= 5` BF16 WMMA MoE + barrier-free KFD AQL dispatch cutting `N=8` verify latency by `-15.5%` to `90.4 ms`, `M=8` now matches `M=6` on general prose at `~37 tok/s` while gaining `+26%` on `T=1.0` code editing; see [docs/BENCHMARK.md](docs/BENCHMARK.md) for the full empirical study).
+**Default speculative CLI flags (`B=1`, built-in `gfx1103` & Nix defaults):** `--mtp Qwen4-35B-A3B-MTP.strata --spec 3 --mtp-conf 0.50 --lookup 4 --lookup-max-t 8` (pass `--mtp-conf 0` or `--lookup-max-t 6` to override; with `N >= 5` BF16 WMMA MoE + barrier-free KFD AQL dispatch cutting `N=8` verify latency by `-15.5%` to `90.4 ms`, `M=8` now matches `M=6` on general prose at `~37 tok/s` while gaining `+26%` on `T=1.0` code editing; see [docs/BENCHMARK.md](docs/BENCHMARK.md) for the full empirical study).
 
 ### Accuracy
 
