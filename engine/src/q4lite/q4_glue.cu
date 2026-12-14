@@ -271,12 +271,48 @@ k_moe_merge_bf16_v4(const uint16_t* __restrict__ ye_b, const float* __restrict__
     }
     *reinterpret_cast<float4*>(y_out + static_cast<size_t>(tk) * D + d4) = make_float4(a0, a1, a2, a3);
 }
+__global__ void __launch_bounds__(256)
+k_moe_merge_inject_bf16_v4(const uint16_t* __restrict__ ye_b, const float* __restrict__ rw, const float* __restrict__ sh_y,
+                           const float* __restrict__ sg, const float* __restrict__ raw, int top_k, int D, int hc, float* __restrict__ h) {
+    const int tk = static_cast<int>(blockIdx.y);
+    const int d4 = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) * 4;
+    if (d4 >= D) return;
+    const float g = 1.0f / (1.0f + __expf(-sg[tk]));
+    const float4 sy = *reinterpret_cast<const float4*>(sh_y + static_cast<size_t>(tk) * D + d4);
+    float a0 = g * sy.x, a1 = g * sy.y, a2 = g * sy.z, a3 = g * sy.w;
+    const int base_p = tk * top_k;
+    for (int k = 0; k < top_k; ++k) {
+        const float w = rw[base_p + k];
+        const uint2 r = *reinterpret_cast<const uint2*>(ye_b + static_cast<size_t>(base_p + k) * D + d4);
+        a0 = fmaf(w, __uint_as_float((r.x & 0xFFFFu) << 16), a0);
+        a1 = fmaf(w, __uint_as_float(r.x & 0xFFFF0000u), a1);
+        a2 = fmaf(w, __uint_as_float((r.y & 0xFFFFu) << 16), a2);
+        a3 = fmaf(w, __uint_as_float(r.y & 0xFFFF0000u), a3);
+    }
+    const float* rawt = raw + static_cast<size_t>(tk) * hc;
+    float* ht = h + static_cast<size_t>(tk) * hc * D + d4;
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    for (int c = 0; c < hc; ++c) {
+        const float wgt = 2.0f * (1.0f / (1.0f + __expf(-rawt[c] * inv_hc)));
+        float4 hv = *reinterpret_cast<float4*>(ht + static_cast<size_t>(c) * D);
+        hv.x = fmaf(a0, wgt, hv.x);
+        hv.y = fmaf(a1, wgt, hv.y);
+        hv.z = fmaf(a2, wgt, hv.z);
+        hv.w = fmaf(a3, wgt, hv.w);
+        *reinterpret_cast<float4*>(ht + static_cast<size_t>(c) * D) = hv;
+    }
+}
 }  // namespace
 
 void moe_merge_bf16(const uint16_t* ye_bf16, const float* w, const float* sh, const float* sg, int N, int top_k, int D, float* y, cudaStream_t s) {
     if (N <= 0 || D <= 0) return;
     const unsigned gx = static_cast<unsigned>(((D >> 2) + 255) / 256);
     k_moe_merge_bf16_v4<<<dim3(gx, static_cast<unsigned>(N)), 256, 0, s>>>(ye_bf16, w, sh, sg, top_k, D, y);
+}
+void moe_merge_inject_bf16(const uint16_t* ye_bf16, const float* w, const float* sh, const float* sg, const float* raw, int N, int top_k, int D, int hc, float* h, cudaStream_t s) {
+    if (N <= 0 || D <= 0) return;
+    const unsigned gx = static_cast<unsigned>(((D >> 2) + 255) / 256);
+    k_moe_merge_inject_bf16_v4<<<dim3(gx, static_cast<unsigned>(N)), 256, 0, s>>>(ye_bf16, w, sh, sg, raw, top_k, D, hc, h);
 }
 
 // moe_merge + hc_inject for one token: h[c*D + d] += y[d] * 2 * sigmoid(raw[c] / hc) with y = sum_k w_k ye_k + sigmoid(sg) * sh (the same float operations as the two kernels)

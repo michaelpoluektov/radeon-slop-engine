@@ -309,6 +309,7 @@ void tc8_v3_launch_code(const GroupWork& w, const uint8_t* sec4, const ExpertDes
                         const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, int I,
                         int sub_stride, int cnt_c, const int8_t* x1, const float* xs, uint16_t* out_b, cudaStream_t s) {
     if (cnt_c <= 0) return;
+    const int max_hits = P / std::max(1, top_k);   // each token routes to an expert at most once -> my_cnt <= N
     const unsigned gx = static_cast<unsigned>(FUSED_GU ? (I / 32) : ((rows + 63) / 64));
     const int base_slot = (C - 1) * 4;
     const unsigned m128 = static_cast<unsigned>(std::min(sub_stride, std::max(1, P / 65)));
@@ -317,18 +318,24 @@ void tc8_v3_launch_code(const GroupWork& w, const uint8_t* sec4, const ExpertDes
     const unsigned m16  = static_cast<unsigned>(std::min(sub_stride, std::min(cnt_c, P)));
     const uint32_t* tab = e8p_dev();
 
-    k_moe_v3_64x128<C, DN, FUSED_GU><<<dim3(gx, m128), 256, 0, s>>>(
-        sec4, desc, layer_base, slab_ptrs, w.perm,
-        w.code_tile_e + (base_slot + 0) * sub_stride, w.code_tile_j + (base_slot + 0) * sub_stride, w.code_ntiles, base_slot + 0,
-        top_k, rows, K, I, x1, xs, out_b, tab);
-    k_moe_v3_64x64<C, DN, FUSED_GU><<<dim3(gx, m64), 256, 0, s>>>(
-        sec4, desc, layer_base, slab_ptrs, w.perm,
-        w.code_tile_e + (base_slot + 1) * sub_stride, w.code_tile_j + (base_slot + 1) * sub_stride, w.code_ntiles, base_slot + 1,
-        top_k, rows, K, I, x1, xs, out_b, tab);
-    k_moe_v3_64xsmall<C, DN, FUSED_GU, 2><<<dim3(gx, m32), 128, 0, s>>>(
-        sec4, desc, layer_base, slab_ptrs, w.perm,
-        w.code_tile_e + (base_slot + 2) * sub_stride, w.code_tile_j + (base_slot + 2) * sub_stride, w.code_ntiles, base_slot + 2,
-        top_k, rows, K, I, x1, xs, out_b, tab);
+    if (max_hits > 64) {
+        k_moe_v3_64x128<C, DN, FUSED_GU><<<dim3(gx, m128), 256, 0, s>>>(
+            sec4, desc, layer_base, slab_ptrs, w.perm,
+            w.code_tile_e + (base_slot + 0) * sub_stride, w.code_tile_j + (base_slot + 0) * sub_stride, w.code_ntiles, base_slot + 0,
+            top_k, rows, K, I, x1, xs, out_b, tab);
+    }
+    if (max_hits > 32) {
+        k_moe_v3_64x64<C, DN, FUSED_GU><<<dim3(gx, m64), 256, 0, s>>>(
+            sec4, desc, layer_base, slab_ptrs, w.perm,
+            w.code_tile_e + (base_slot + 1) * sub_stride, w.code_tile_j + (base_slot + 1) * sub_stride, w.code_ntiles, base_slot + 1,
+            top_k, rows, K, I, x1, xs, out_b, tab);
+    }
+    if (max_hits > 16) {
+        k_moe_v3_64xsmall<C, DN, FUSED_GU, 2><<<dim3(gx, m32), 128, 0, s>>>(
+            sec4, desc, layer_base, slab_ptrs, w.perm,
+            w.code_tile_e + (base_slot + 2) * sub_stride, w.code_tile_j + (base_slot + 2) * sub_stride, w.code_ntiles, base_slot + 2,
+            top_k, rows, K, I, x1, xs, out_b, tab);
+    }
     k_moe_v3_64xsmall<C, DN, FUSED_GU, 1><<<dim3(gx, m16), 128, 0, s>>>(
         sec4, desc, layer_base, slab_ptrs, w.perm,
         w.code_tile_e + (base_slot + 3) * sub_stride, w.code_tile_j + (base_slot + 3) * sub_stride, w.code_ntiles, base_slot + 3,

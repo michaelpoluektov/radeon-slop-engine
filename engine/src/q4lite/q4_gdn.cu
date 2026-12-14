@@ -330,7 +330,7 @@ bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState&
 #if defined(STRATA_USE_HIP)
     const bool h16_on = Q4RuntimeConfig::get().halo_gdn_h16;
     const bool tc_scan = Q4RuntimeConfig::get().pf_gdn_tc;
-    if (!h16_on || !tc_scan || !halo_q4_fast() || N < 64 || (N & 63) != 0 || N > sc.max_n) return false;
+    if (!h16_on || !tc_scan || !halo_q4_fast() || N < 9 || N > sc.max_n) return false;
     if (s.hk != 16 || s.hv != 32 || s.S != 128 || s.conv_k != 4) return false;
     if (!shape_ok(s, err)) return false;
     constexpr int kHK = 16, kHV = 32, kC = 8192;
@@ -343,7 +343,7 @@ bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState&
     unsigned char* base = reinterpret_cast<unsigned char*>(sc.oc);
     _Float16* tp = reinterpret_cast<_Float16*>(base);
     uint16_t* y16 = reinterpret_cast<uint16_t*>(base + static_cast<size_t>(N) * (kHV * S) * 2);
-    const int64_t nch = N / halo_gdn::kGwCk;
+    const int64_t nch = (N + halo_gdn::kGwCk - 1) / halo_gdn::kGwCk;
     halo_gdn::k_halo_gdn_wmma_prep_h16<kHK, kHV, kC><<<dim3(kHK, static_cast<unsigned>(nch)), 32 * (kHV / kHK), 0, stream>>>(
         h16, sc.gate, sc.beta, tp, N);
     if (st.S_bf16) {

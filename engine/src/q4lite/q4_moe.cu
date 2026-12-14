@@ -1414,7 +1414,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     const int halo_m = halo_q4_mode(dev);
     if (rows <= 8) {
         // Exact wire-direct FP32 small-row S8_K GEMM (e.g. hc_pre inject 4x8192): enabled on gfx1103 too (zero untracked allocs, zero 16x WMMA padding!).
-        if (W && split_mode == 0 && halo_m >= 1 && code == 8 && N >= 16) {
+        if (W && split_mode == 0 && halo_m >= 1 && code == 8 && N >= 9) {
             const unsigned blocks = static_cast<unsigned>((N + 3) / 4);
             const float* xf = static_cast<const float*>(x_in);
             switch (rows) {
@@ -1467,15 +1467,57 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     }
 
     static const int use_dir = Q4RuntimeConfig::env_int("STRATA_Q4_PF_I8_DIR", 1);
-    if ((use_dir && N >= 16) || (!W && qp && ep)) {
+    if ((use_dir && N >= 9) || (!W && qp && ep)) {
         const int nsb_d = K >> 8;
-        const int nq = N >= 64 ? 4 : N >= 32 ? 2 : 1;
+        const int nq = N >= 33 ? 4 : N >= 17 ? 2 : 1;
         const bool use_128 = rcfg.pf_i8_128;
-        const bool is_64x128 = (W && i8 == 1 && nq == 4 && use_128 && N >= 128 && rows >= 256);
-        const int blocks = is_64x128 ? (((rows + 63) / 64) * ((N + 127) / 128))
-                                     : (((rows + 127) / 128) * ((N + nq * 16 - 1) / (nq * 16)));
-        // On 12-CU (6-WGP) gfx1103, 36 blocks already fills 3 blocks/CU (12-24 waves/CU); avoid wasteful split-K + k_sum_z DRAM round-trips!
-        const int z_target = halo_q4_is_gfx1103(dev) ? (is_64x128 ? 24 : 36) : (halo_m == 2 ? 80 : 192);
+        const bool can_64x128 = (W && rcfg.dir_wire && i8 == 1 && use_128 && N >= 65 && rows >= 256);
+        if (W && rcfg.dir_wire) {
+            auto run_wire_slice = [&](int n_off, int n_len, int nq_s, bool is_64x128_s) {
+                const int blocks_s = is_64x128_s ? (((rows + 63) / 64) * ((n_len + 127) / 128))
+                                                  : (((rows + 127) / 128) * ((n_len + nq_s * 16 - 1) / (nq_s * 16)));
+                // On 12-CU (6-WGP) gfx1103, 36 blocks already fills 3 blocks/CU (12-24 waves/CU); avoid wasteful split-K + k_sum_z DRAM round-trips!
+                const int z_target_s = halo_q4_is_gfx1103(dev) ? (is_64x128_s ? 24 : 36) : (halo_m == 2 ? 80 : 192);
+                int z_s = 1;
+                while (blocks_s * z_s < z_target_s && z_s < 8 && nsb_d % (z_s * 2) == 0 && nsb_d / (z_s * 2) >= 2) z_s *= 2;
+                float* out_s = out + static_cast<size_t>(n_off) * out_stride;
+                float* dst_s = out_s;
+                int stride_s = out_stride;
+                size_t zstride_s = 0;
+                if (z_s > 1) {
+                    size_t need = static_cast<size_t>(z_s) * n_len * rows;
+                    if (need > ws->part_cap) {
+                        std::lock_guard<std::mutex> lk(g_dw_mu);
+                        if (!dense_ws_alloc_locked(*ws, ws->x_cap, need, i8 >= 2)) {
+                            while (z_s > 1 && static_cast<size_t>(z_s) * n_len * rows > ws->part_cap) z_s >>= 1;
+                        }
+                    }
+                    if (z_s > 1) {
+                        dst_s = ws->part;
+                        stride_s = rows;
+                        zstride_s = static_cast<size_t>(n_len) * rows;
+                    }
+                }
+                const int8_t* x1_s = ws->x1 + static_cast<size_t>(n_off) * K;
+                const int8_t* x2_s = ws->x2 ? (ws->x2 + static_cast<size_t>(n_off) * K) : nullptr;
+                const float* xs_s = ws->xs + static_cast<size_t>(n_off) * (K >> 6);
+                if (i8 >= 2) dir_wire_code<2>(code, nq_s, W, rows, K, n_len, x1_s, x2_s, xs_s, dst_s, stride_s, zstride_s, z_s, s, is_64x128_s);
+                else dir_wire_code<1>(code, nq_s, W, rows, K, n_len, x1_s, x2_s, xs_s, dst_s, stride_s, zstride_s, z_s, s, is_64x128_s);
+                if (z_s > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(n_len) * rows + 255) / 256), 256, 0, s>>>(ws->part, z_s, zstride_s, n_len, rows, out_s, out_stride);
+            };
+            const int n_rem = N & 127;
+            if (can_64x128 && N > 128 && n_rem > 0 && n_rem <= 64) {
+                const int n_main = N - n_rem;
+                const int nq_rem = (n_rem >= 33) ? 4 : (n_rem >= 17) ? 2 : 1;
+                run_wire_slice(0, n_main, 4, true);
+                run_wire_slice(n_main, n_rem, nq_rem, false);
+            } else {
+                run_wire_slice(0, N, nq, can_64x128);
+            }
+            return true;
+        }
+        const int blocks = ((rows + 127) / 128) * ((N + nq * 16 - 1) / (nq * 16));
+        const int z_target = halo_q4_is_gfx1103(dev) ? 36 : (halo_m == 2 ? 80 : 192);
         int z = 1;
         while (blocks * z < z_target && z < 8 && nsb_d % (z * 2) == 0 && nsb_d / (z * 2) >= 2) z *= 2;
         float* dst_d = out;
@@ -1486,7 +1528,6 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
             if (need > ws->part_cap) {
                 std::lock_guard<std::mutex> lk(g_dw_mu);
                 if (!dense_ws_alloc_locked(*ws, ws->x_cap, need, i8 >= 2)) {
-                    // Pool sealed: clamp z down until it fits pre-allocated part buffer (zero untracked allocs!).
                     while (z > 1 && static_cast<size_t>(z) * N * rows > ws->part_cap) z >>= 1;
                 }
             }
@@ -1495,12 +1536,6 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
                 stride_d = rows;
                 zstride_d = static_cast<size_t>(N) * rows;
             }
-        }
-        if (W && rcfg.dir_wire) {
-            if (i8 >= 2) dir_wire_code<2>(code, nq, W, rows, K, N, ws->x1, ws->x2, ws->xs, dst_d, stride_d, zstride_d, z, s);
-            else dir_wire_code<1>(code, nq, W, rows, K, N, ws->x1, ws->x2, ws->xs, dst_d, stride_d, zstride_d, z, s);
-            if (z > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, z, zstride_d, N, rows, out, out_stride);
-            return true;
         }
         const int8_t* q = qp;
         const float* e = ep;

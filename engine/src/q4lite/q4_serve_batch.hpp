@@ -626,6 +626,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                         s.st = St::Idle;
                         adm.erase(std::find(adm.begin(), adm.end(), k));
                         proto("PREFILLED %d %d %.1f %.1f", k, s.fed, s.prompt_ms, s.T0 / std::max(1e-9, s.prompt_ms / 1000.0));
+                        if (E.opt.profile) std::fprintf(stderr, "PROFILE slot=%d N=%d pos=%d:\n%s", k, s.T0, s.fed, E.profile_report(true).c_str());
                     } else if (s.stop_req || in.slot_stopped(k)) {
                         s.st = St::Idle;
                         adm.erase(std::find(adm.begin(), adm.end(), k));
@@ -659,6 +660,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             const bool last = s.done + n >= s.T0;
             if (!last) E.hint_next(s.q.ids.data() + s.done + n, std::min(pass, s.T0 - s.done - n));
             if (s.st == St::HPrefill && s.h_mm_req) chunk_rows(E, s.h_mp, s.done, n, hcrow);
+            if (s.st == St::HPrefill && s.done == 0 && E.opt.profile) E.profile_report(true);
             s.lg.clear();
             if (!E.forward(s.q.ids.data() + s.done, n, last ? 1 : 0, last ? &s.lg : nullptr, err)) {
                 if (s.st == St::HPrefill && is_oom_kv_err(err)) {
@@ -686,6 +688,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                     s.h_mm_req = false;
                     adm.erase(std::find(adm.begin(), adm.end(), k));
                     proto("PREFILLED %d %d %.1f %.1f", k, s.fed, s.prompt_ms, s.T0 / std::max(1e-9, s.prompt_ms / 1000.0));
+                    if (E.opt.profile) std::fprintf(stderr, "PROFILE slot=%d N=%d pos=%d:\n%s", k, s.T0, s.fed, E.profile_report(true).c_str());
                 } else if (s.stop_req || in.slot_stopped(k)) {
                     in.stop.store(false);
                     s.st = St::Idle;

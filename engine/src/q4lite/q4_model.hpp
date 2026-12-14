@@ -85,7 +85,7 @@ inline bool d_s8f_on() { static const bool on = [] { const char* e = std::getenv
 // STRATA_Q4_D_WIN=1: windows of 5..16 tokens (a speculative verify of K up to 15 drafts) run on the same GEMV as 1..4 (the per-token arithmetic is identical for every N) instead of Ling's generic gemv_sk
 inline bool g_win_gemv = false;   // set by the engine while it builds / runs a verify window (STRATA_Q4_D_WIN=0 keeps Ling's generic GEMV for windows of 5..16)
 inline int g_win_dev = -1;        // active CUDA device during verify window (used by Blackwell m16n8k32 verify dispatch)
-inline int d_gemv_nmax() { static const int on = [] { const char* e = std::getenv("STRATA_Q4_D_WIN"); return e && e[0] == '0' ? 0 : (e && e[0] == '1' ? 2 : 1); }(); return (on == 2 || (on == 1 && g_win_gemv)) ? 16 : 4; }
+inline int d_gemv_nmax() { static const int on = [] { const char* e = std::getenv("STRATA_Q4_D_WIN"); return e && e[0] == '0' ? 0 : (e && e[0] == '1' ? 2 : 1); }(); return on == 0 ? 4 : (on == 2 ? 16 : 8); }
 // STRATA_HALO_Q4 fast form: barrier-free WPR=1 Q8_1 + v_dot4 dense S8_K / S4_K..S6_K decode & verify GEMVs (default false; set by Q4Engine::init only under halo == 2).
 inline bool g_halo_dense_q8 = false;
 inline bool g_halo_s6_q8 = false;

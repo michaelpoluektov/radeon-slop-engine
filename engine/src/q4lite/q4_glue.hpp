@@ -28,6 +28,7 @@ void route_topk(const float* logits, int N, int E, int top_k, bool norm_topk, in
 // y[t][d] = sum_k w[t][k] * ye[t*top_k + k][d] + sigmoid(sg[t]) * sh[t][d]     (routed experts + gated shared expert; y is written, not accumulated)
 void moe_merge(const float* ye, const float* w, const float* sh, const float* sg, int N, int top_k, int D, float* y, cudaStream_t s);
 void moe_merge_bf16(const uint16_t* ye_bf16, const float* w, const float* sh, const float* sg, int N, int top_k, int D, float* y, cudaStream_t s);
+void moe_merge_inject_bf16(const uint16_t* ye_bf16, const float* w, const float* sh, const float* sg, const float* raw, int N, int top_k, int D, int hc, float* h, cudaStream_t s);
 
 // greedy token of every row of logits [N, V] -> out[N]: a multi-block scan with a ticket merge (Ling's single-block argmax_rows needs ~230 us over 248K logits).  Same result:
 // the lowest index among the equal maxima.  slot: first scratch slot (row r uses slot + r, < 4096): calls that can be in flight together use different slots.

@@ -371,7 +371,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         gpu::g_pf_i8_moe = slices(rcfg.pf_i8_moe >= 0 ? rcfg.pf_i8_moe : all);
         gpu::g_pf_i8_dense = slices(rcfg.pf_i8_dense >= 0 ? rcfg.pf_i8_dense : all);
 #if defined(STRATA_USE_HIP)
-        if (gpu::g_pf_i8_dense > 0 && gpu::g_dense_tc_min_n == 0 && rcfg.pf_i8_trunk) gpu::g_dense_tc_min_n = 16;
+        if (gpu::g_pf_i8_dense > 0 && gpu::g_dense_tc_min_n == 0 && rcfg.pf_i8_trunk) gpu::g_dense_tc_min_n = 9;
 #endif
     }
     const Q4Cfg& c = model.cfg;
@@ -569,7 +569,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed"; return false; }
 #endif
     if (const char* gm = std::getenv("STRATA_Q4_D_GRP")) opt.moe_tc_min_n = std::atoi(gm);   // routed experts of windows with at least this many tokens: the grouped kernels (each selected expert read once for all its tokens); default 16
-    if (opt.moe_tc_min_tokens < 0) opt.moe_tc_min_tokens = env_int("STRATA_Q4_MOE_TC_MIN_N", 64);
+    if (opt.moe_tc_min_tokens < 0) opt.moe_tc_min_tokens = env_int("STRATA_Q4_MOE_TC_MIN_N", 9);
     if (opt.moe_tc_mode < 0) opt.moe_tc_mode = env_int("STRATA_Q4_MOE_TC_MODE", 0);
     I.moe.tc_min_n = opt.moe_tc_min_tokens;
     I.moe.tc_mode = opt.moe_tc_mode;
@@ -907,14 +907,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool halo_hc_pf = rcfg.halo_hc_pf;
         static const bool halo_hc_q8 = halo_q4_env_sub("STRATA_HALO_Q4_HC_Q8", true);
         bool xr_fused = false;
-        if (I.halo == 2 && !no_fuse && halo_hc_pf && N >= 128 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+        if (I.halo == 2 && !no_fuse && halo_hc_pf && N >= 9 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || hw.inject.code == 8) &&
             gpu::hc_read_prefill_halo(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw, I.x, st, want_xr ? I.xr : nullptr)) {
             xr_fused = want_xr;
             // STRATA_HALO_Q4 fast form (HIP gfx11/gfx12): fused prefill HC read (with fused fwht128 -> xr when want_xr)
         } else if (I.halo && !no_fuse && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok_halo(c.hc, D, c.hc_rank, HD, N) &&
-            (N <= 4 || I.win_mode || (I.batch && !I.seg))) {
+            (N <= 64 || I.win_mode || (I.batch && !I.seg))) {
             // STRATA_HALO_Q4 (no packed copies): 1..64 rows over file-form S8_K using weight-reusing k_hc_up_mix_mfn<4, NT>; fast form uses Q8_1 + v_dot4 down/inject
             if (I.halo == 2 && halo_hc_q8)
                 gpu::hc_read_fused_fn_q8(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
@@ -943,14 +943,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #ifdef Q4_HC_HAS_FUSED_INJECT_READ
         const bool halo_hc_pf = rcfg.halo_hc_pf;
         static const bool halo_hc_q8 = halo_q4_env_sub("STRATA_HALO_Q4_HC_Q8", true);
-        if (I.halo == 2 && !no_fuse && halo_hc_pf && N >= 128 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+        if (I.halo == 2 && !no_fuse && halo_hc_pf && N >= 9 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || hw.inject.code == 8) &&
             gpu::hc_inject_read_prefill_halo(I.h, I.y, I.raw, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw, I.x, st, want_xr ? I.xr : nullptr)) {
             return;
         }
         if (I.halo && !no_fuse && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok_halo(c.hc, D, c.hc_rank, HD, N) &&
-            (N <= 4 || I.win_mode || (I.batch && !I.seg))) {
+            (N <= 64 || I.win_mode || (I.batch && !I.seg))) {
             if (I.halo == 2 && halo_hc_q8)
                 gpu::hc_inject_read_fused_fn_q8(I.h, I.y, I.raw, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
             else
@@ -973,7 +973,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool two = !opt.profile && I.s2 && !hip_in_graph && !rcfg.one_stream && !halo_one_stream;
         cudaStream_t s2 = two ? I.s2 : st;
         if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
-        const bool sh_min = (gpu::g_pf_i8_dense > 0 && N >= 32);
+        const bool sh_min = (gpu::g_pf_i8_dense > 0 && N >= 9);
         const bool sh_gate_ok = N > 1 && sh_min &&
                                 (xr_i8_ready && !two
                                      ? gpu::dense_gemm_reuse(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, nullptr, N, I.sh_a, c.I_shared, s2)
@@ -999,9 +999,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool halo_moe_v3 = rcfg.halo_moe_v3;
         int eff_grp_min = (I.win_mode && N <= 16) ? 0 : opt.moe_tc_min_n;
         static const int halo_win_grp = halo_q4_env_sub_int("STRATA_HALO_Q4_WIN_GRP", 2);
-        if (I.halo && (I.win_mode || (I.batch && !I.seg && N <= 16)) && halo_win_grp > 0) eff_grp_min = halo_win_grp;
-        const bool try_moe_v3 = halo_moe_v3 && I.halo == 2 && !no_fuse && !opt.capture && !fuse_inject && N >= 128 &&
-                                eff_grp_min > 0 && I.moe.tc && N >= I.moe.tc_min_n && I.moe.gw.perm && tc_codes_ok(*m_, I.moe);
+        if (I.halo && N <= 16 && halo_win_grp > 0) eff_grp_min = halo_win_grp;
+        const bool try_moe_v3 = halo_moe_v3 && I.halo == 2 && !no_fuse && !opt.capture && N >= 5 &&
+                                eff_grp_min > 0 && I.moe.tc && I.moe.gw.perm && tc_codes_ok(*m_, I.moe);
         const bool defer_sh_dn = sh_tc && !two && try_moe_v3;
         if (!defer_sh_dn) {
             if (!(sh_tc && gpu::dense_gemm_fwht(e.sh_down.p, e.sh_down.code, e.sh_down.rows, e.sh_down.cols, e.sh_down.qp, e.sh_down.ep, I.sh_a, N, I.sh_y, D, s2))) {
@@ -1011,7 +1011,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
         const bool fused_router = !no_fuse &&
                                   ((gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || (I.win_mode && N <= 16))) ||
-                                   (I.halo == 2 && I.batch && !I.seg && gpu::router_fused_ok_halo(c.n_exp, D, c.top_k, N)));
+                                   (I.halo == 2 && !I.seg && (N < 32 || I.batch) && gpu::router_fused_ok_halo(c.n_exp, D, c.top_k, N)));
         const bool prefill_fused_router = !fused_router && !no_fuse && I.halo == 2 && e.gate_bf16 != nullptr &&
                                           gpu::router_prefill_bf16_wmma_ok(c.n_exp, D, c.top_k, N);
         if (!fused_router && !prefill_fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
@@ -1061,7 +1061,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (opt.profile) sec("moe_routed");
         if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
         if (used_moe_v3_bf16) {
-            gpu::moe_merge_bf16(reinterpret_cast<const uint16_t*>(I.ye), I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
+            if (fuse_inject) gpu::moe_merge_inject_bf16(reinterpret_cast<const uint16_t*>(I.ye), I.rw, I.sh_y, I.sg, I.raw, N, c.top_k, D, c.hc, I.h, st);
+            else gpu::moe_merge_bf16(reinterpret_cast<const uint16_t*>(I.ye), I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
         } else if (fuse_inject) gpu::moe_merge_inject_n(I.ye, I.rw, I.sh_y, I.sg, I.raw, N, c.top_k, D, c.hc, I.h, st);   // fused moe_merge + hc_inject
         else gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
     };
@@ -1739,7 +1740,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     const bool halo_hc_pf_en = rcfg.halo_hc_pf;
     const bool halo_hc_bf16_en = rcfg.halo_hc_bf16;
     bool use_halo_hc_bf16 = I.halo == 2 && !no_fuse && halo_hc_pf_en && halo_hc_bf16_en &&
-                            N >= 128 && !opt.capture && !I.win_mode && !I.batch && !I.seg &&
+                            N >= 9 && !opt.capture && !I.win_mode && !I.batch && !I.seg &&
                             D == 2048 && c.hc == 4 && c.hc_rank == 256 && I.hn != nullptr &&
                             I.rot != nullptr && I.u != nullptr && I.trot != nullptr;
     if (use_halo_hc_bf16) {
@@ -1788,7 +1789,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (use_halo_hc_bf16) {
             int8_t* xr_i8 = nullptr;
             float* xr_xs = nullptr;
-            const bool can_i8 = !I.seg && !I.batch && !opt.capture && N >= 128 &&
+            const bool can_i8 = !I.seg && !I.batch && !opt.capture && N >= 9 &&
                                 gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
                                 (Ly.is_full ? (Ly.attn.q.p != nullptr && Ly.attn.q.code == 8)
                                             : (Ly.gdn.qkv.p != nullptr && Ly.gdn.qkv.code == 8)) &&
@@ -1821,9 +1822,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             const bool halo_1s_chk = rcfg.halo_graph;
             int8_t* xr_i8 = nullptr;
             float* xr_xs = nullptr;
-            const bool can_mlp_i8 = halo_moe_v3_chk && halo_1s_chk && !I.seg && !I.batch && !opt.capture && N >= 128 &&
+            const bool can_mlp_i8 = halo_moe_v3_chk && halo_1s_chk && !I.seg && !I.batch && !opt.capture && N >= 9 &&
                                     Ly.moe.sh_gate.p && Ly.moe.sh_up.p && Ly.moe.sh_gate.code == 8 && Ly.moe.sh_up.code == 8 &&
-                                    opt.moe_tc_min_n > 0 && I.moe.tc && N >= I.moe.tc_min_n && I.moe.gw.perm && tc_codes_ok(*m_, I.moe) &&
+                                    opt.moe_tc_min_n > 0 && I.moe.tc && I.moe.gw.perm && tc_codes_ok(*m_, I.moe) &&
+                                    ((18 * I.moe.gw.code_stride) / 32 >= std::max(c.n_exp, (N * c.top_k) / 65 + 1)) &&
                                     gpu::dense_ws_prepare_i8(static_cast<size_t>(N) * static_cast<size_t>(D), s, xr_i8, xr_xs);
             gpu::hc_inject_read_prefill_halo_bf16(halo_h_bf16, I.y, I.raw,
                                                   Ly.hc_mlp.norm, Ly.hc_mlp.down.p, Ly.hc_mlp.up.p, Ly.hc_mlp.inject.p,
@@ -1832,7 +1834,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             mlp_xr_ready = !can_mlp_i8;
             mlp_xr_i8 = can_mlp_i8;
         } else if (!opt.capture) {
-            const bool fuse_mlp_xr = (I.halo == 2 && !no_fuse && halo_hc_pf_en && N >= 128 &&
+            const bool fuse_mlp_xr = (I.halo == 2 && !no_fuse && halo_hc_pf_en && N >= 9 &&
                                       Ly.hc_mlp.down.p && Ly.hc_mlp.up.p && Ly.hc_mlp.down.code == 8 && Ly.hc_mlp.up.code == 8 &&
                                       (!Ly.hc_mlp.inject.p || Ly.hc_mlp.inject.code == 8) && D == 2048 && c.hc == 4 && c.hc_rank == 256);
             f_inject_hc_read(Ly.hc_mlp, fuse_mlp_xr, s);

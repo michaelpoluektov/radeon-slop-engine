@@ -365,7 +365,7 @@ public:
         if (B < 1 || B > maxn_) { err = "gdn_batch: B out of range"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
-        const bool reuse_b = use_halo_ && B >= 16 && gpu::g_dense_tc_min_n > 0 && B >= gpu::g_dense_tc_min_n;
+        const bool reuse_b = use_halo_ && B >= 9 && gpu::g_dense_tc_min_n > 0 && B >= gpu::g_dense_tc_min_n;
         const DevMat* const gmats[2] = {&W.qkv, &W.z};
         const auto* q8x = reuse_b ? nullptr : prep_xr_q8(xr, B, s, gmats, 2);
         gemv_dense_pre_q8(W.qkv, xr, q8x, B, pj_qkv_, c.conv_dim(), s);
@@ -396,7 +396,7 @@ public:
                 pos_[sl] = pos_of[r] + 1;
                 return true;
             })) return false;
-        if (!(use_halo_ && B >= 16 && gpu::g_dense_tc_min_n > 0 && B >= gpu::g_dense_tc_min_n &&
+        if (!(use_halo_ && B >= 9 && gpu::g_dense_tc_min_n > 0 && B >= gpu::g_dense_tc_min_n &&
               gpu::dense_gemm_fwht(W.out.p, W.out.code, W.out.rows, W.out.cols, W.out.qp, W.out.ep, pj_y_, B, y, D_, s))) {
             L::fwht128(pj_y_, pj_r_, B, c.val_dim(), s);
             gemv_dense(W.out, pj_r_, B, y, D_, s);
@@ -414,7 +414,7 @@ public:
         }
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
-        const bool reuse_b = use_halo_ && B >= 16 && gpu::g_dense_tc_min_n > 0 && B >= gpu::g_dense_tc_min_n;
+        const bool reuse_b = use_halo_ && B >= 9 && gpu::g_dense_tc_min_n > 0 && B >= gpu::g_dense_tc_min_n;
         const DevMat* const amats[4] = {&W.q, &W.k, &W.v, &W.ix_qk};
         const auto* q8x = reuse_b ? nullptr : prep_xr_q8(xr, B, s, amats, 4);
         gemv_dense_pre_q8(W.q, xr, q8x, B, pj_q_, 2 * c.q_dim(), s);
@@ -470,7 +470,7 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn_seg: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
-        const bool reuse_s = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
+        const bool reuse_s = use_halo_ && N >= 9 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
         const DevMat* const gmats[2] = {&W.qkv, &W.z};
         const auto* q8x = reuse_s ? nullptr : prep_xr_q8(xr, N, s, gmats, 2);
         gemv_dense_pre_q8(W.qkv, xr, q8x, N, pj_qkv_, c.conv_dim(), s);
@@ -505,7 +505,7 @@ public:
         }
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
-        const bool reuse_s = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
+        const bool reuse_s = use_halo_ && N >= 9 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
         const DevMat* const amats[4] = {&W.q, &W.k, &W.v, &W.ix_qk};
         const auto* q8x = reuse_s ? nullptr : prep_xr_q8(xr, N, s, amats, 4);
         gemv_dense_pre_q8(W.q, xr, q8x, N, pj_q_, 2 * c.q_dim(), s);
@@ -546,7 +546,7 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il % nl_].gdn;
         const Q4Cfg& c = m_->cfg;
-        const bool reuse_n = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
+        const bool reuse_n = use_halo_ && N >= 9 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
         bool gdn_in_fused = false;
         if (!verify_mode_ && N >= 32 && arch::gdn_fuse_in_on(device_)) {
             gdn_in_fused = gpu::dense_gemm_gdn_in_fused(
@@ -608,7 +608,7 @@ public:
         }
         const AttnLayer& W = m_->layers[il % nl_].attn;
         const Q4Cfg& c = m_->cfg;
-        const bool reuse_n = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
+        const bool reuse_n = use_halo_ && N >= 9 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
         const DevMat* const amats[4] = {&W.q, &W.k, &W.v, &W.ix_qk};
         const auto* q8x = (reuse_n || !xr) ? nullptr : prep_xr_q8(xr, N, s, amats, 4);
         if (!(reuse_n && !xr && gpu::dense_gemm_reuse(W.q.p, W.q.code, W.q.rows, W.q.cols, W.q.qp, W.q.ep, nullptr, N, pj_q_, 2 * c.q_dim(), s)))

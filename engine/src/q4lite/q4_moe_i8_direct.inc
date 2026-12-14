@@ -956,7 +956,7 @@ __global__ void __launch_bounds__(256) k_i8_deceff(const uint8_t* __restrict__ W
 }
 
 template <int C, int NQ, int NS>
-void dir_wire_run(const uint8_t* W, int rows, int K, int N, const int8_t* x1, const int8_t* x2, const float* xs, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
+void dir_wire_run(const uint8_t* W, int rows, int K, int N, const int8_t* x1, const int8_t* x2, const float* xs, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s, bool allow_64x128 = true) {
     static const int swiz_kb = []() {
         const char* e = std::getenv("STRATA_Q4_DIR_SWIZZLE");
         if (!e || !e[0]) return 1024;   // ~1 MiB W panel inside gfx1103 2 MiB L2
@@ -967,7 +967,7 @@ void dir_wire_run(const uint8_t* W, int rows, int K, int N, const int8_t* x1, co
         return (e && e[0] == '0') ? 0 : 1;
     }();
     if constexpr (NQ == 4 && NS == 1) {
-        if (use_128 && N >= 128 && rows >= 256) {
+        if (allow_64x128 && use_128 && N >= 65 && rows >= 256) {
             const int gx = (rows + 63) / 64;
             const int gy = (N + 127) / 128;
             int panel_x = 0;
@@ -992,12 +992,12 @@ void dir_wire_run(const uint8_t* W, int rows, int K, int N, const int8_t* x1, co
 }
 
 template <int NS>
-void dir_wire_code(int code, int nq, const uint8_t* W, int rows, int K, int N, const int8_t* x1, const int8_t* x2, const float* xs, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
+void dir_wire_code(int code, int nq, const uint8_t* W, int rows, int K, int N, const int8_t* x1, const int8_t* x2, const float* xs, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s, bool allow_64x128 = true) {
     auto go = [&](auto cc) {
         constexpr int C = decltype(cc)::value;
-        if (nq == 4) dir_wire_run<C, 4, NS>(W, rows, K, N, x1, x2, xs, out, out_stride, zstride, nz, s);
-        else if (nq == 2) dir_wire_run<C, 2, NS>(W, rows, K, N, x1, x2, xs, out, out_stride, zstride, nz, s);
-        else dir_wire_run<C, 1, NS>(W, rows, K, N, x1, x2, xs, out, out_stride, zstride, nz, s);
+        if (nq == 4) dir_wire_run<C, 4, NS>(W, rows, K, N, x1, x2, xs, out, out_stride, zstride, nz, s, allow_64x128);
+        else if (nq == 2) dir_wire_run<C, 2, NS>(W, rows, K, N, x1, x2, xs, out, out_stride, zstride, nz, s, false);
+        else dir_wire_run<C, 1, NS>(W, rows, K, N, x1, x2, xs, out, out_stride, zstride, nz, s, false);
     };
     switch (code) {
     case 3: go(std::integral_constant<int, 3>()); break;

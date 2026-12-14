@@ -2341,7 +2341,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
                                (st.kv_fmt == kKvFp16 && pools.k_pool && pools.v_pool) ||
                                (st.kv_fmt == kKvQ4 && pools.k_q4 && pools.v_q4) ||
                                (st.kv_fmt == kKvK8V4 && pools.k_q && pools.k_scale && pools.v_q4));
-        const bool use_fa_wmma = (vb == nullptr) && opt.prompt_tc && !exact_mode && N >= 16 &&
+        const bool use_fa_wmma = (vb == nullptr) && opt.prompt_tc && !exact_mode && N > kAttnVerifyMax &&
                                  s.hd == 256 && s.nh == s.nkv * 8 && q.page_size == 4 &&
                                  fa_kv_ok && pf_fa_wmma_enabled();
         const int dense_limit = s.ix_budget + s.ixb - 1;   // n_kv <= width for pos <= 2050 (pos + 1 <= 2051)
@@ -2358,7 +2358,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             const int64_t active = (int64_t) ((pos0 + t0 + nb) / s.ixb) + 1;
             const float* qi0 = sc.qi + (size_t) t0 * qw;
             bool tp_done = false;
-            if (st.ix_i8 && st.ix_env && sc.tp_buf && N >= 16) {   // STRATA_HALO_Q4 fast form: the two-pass int8 scorer selects by itself
+            if (st.ix_i8 && st.ix_env && sc.tp_buf && N >= 2) {   // STRATA_HALO_Q4 fast form: the two-pass int8 scorer selects by itself
                 halo_qsa::TwoPassScratch tp;
                 halo_qsa::two_pass_scratch_assign(sc.sel_batch, st.max_ctx, sc.tp_buf, tp);
                 tp_done = halo_qsa::halo_qsa_two_pass_select(
@@ -2381,7 +2381,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             if (!tp_done) {
                 bool scored = false;
 #if defined(__HIPCC__)
-                if (opt.score_tc && !exact_mode && nb >= 16 && active >= 1 && s.ixh == 4 && s.ixd == 128 && s.ixb == 4 &&
+                if (opt.score_tc && !exact_mode && nb >= 4 && active >= 1 && s.ixh == 4 && s.ixd == 128 && s.ixb == 4 &&
                     pf_score_wmma_enabled()) {
                     const dim3 sgrid(static_cast<unsigned>((active + 31) / 32), static_cast<unsigned>((nb + 15) / 16));
                     k_q4_qsa_block_scores_wmma<<<sgrid, 128, 0, stream>>>(
@@ -2401,7 +2401,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         bool done = false;
         bool gate_done = false;
 #if defined(__HIPCC__)
-        if (vb != nullptr && N >= 2 && N <= kAttnVerifyMax) {
+        if (N >= 2 && N <= kAttnVerifyMax) {
             if (launch_verify_union_attn(s, st, sc, pools, sc.steps, q_proj, out, N, q, exact_mode, stream)) {
                 done = true;
                 gate_done = true;

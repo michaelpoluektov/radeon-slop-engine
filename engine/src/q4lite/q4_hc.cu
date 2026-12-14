@@ -1935,7 +1935,7 @@ bool run_hc_prefill_halo_impl(void* h_ptr, const float* y_prev, const float* raw
                               float* u_scratch, float* t, float* trot_scratch, float* raw, float* x, float* xr_out, cudaStream_t s,
                               int8_t* xr_i8_out = nullptr, float* xr_xs_out = nullptr) {
     (void)t;
-    if (hc != 4 || D != 2048 || rank != 256 || N < 128 || !w_down || !w_up || !rot_scratch || !u_scratch || !trot_scratch) return false;
+    if (hc != 4 || D != 2048 || rank != 256 || N < 9 || !w_down || !w_up || !rot_scratch || !u_scratch || !trot_scratch) return false;
     auto al256 = [](size_t v) { return (v + 255) & ~size_t(255); };
     uint8_t* rb = reinterpret_cast<uint8_t*>(rot_scratch);
     const size_t n = static_cast<size_t>(N);
