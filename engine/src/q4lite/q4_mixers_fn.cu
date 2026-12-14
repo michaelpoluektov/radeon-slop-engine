@@ -404,7 +404,7 @@ public:
         namespace L = strata::ling32::gpu;
         (void) x;
         if (B < 1 || B > maxn_) { err = "attn_batch: B out of range"; return false; }
-        if (radix_arena_.active()) {
+        if (radix_arena_.active() && !attn_layers_.empty() && il == attn_layers_.front()) {
             for (int r = 0; r < B; ++r) {
                 if (!radix_arena_.ensure_slot_writable_range(slots_of[r], pos_of[r], 1, s, err)) return false;
             }
@@ -495,7 +495,7 @@ public:
         namespace L = strata::ling32::gpu;
         (void) x;
         if (N < 1 || N > maxn_) { err = "attn_seg: N out of range"; return false; }
-        if (radix_arena_.active()) {
+        if (radix_arena_.active() && !attn_layers_.empty() && il == attn_layers_.front()) {
             for (int j = 0; j < nseg; ++j) {
                 if (!radix_arena_.ensure_slot_writable_range(slots_of[j], pos_of[j], nn[j], s, err)) return false;
             }
@@ -600,7 +600,7 @@ public:
         if (a.pending) { a.pending = false; pos_[il] += pending_n_[il]; }   // previous window accepted in full
         if (pos0 != pos_[il]) { err = "attn: position " + std::to_string(pos0) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[il]) + " (after graph decode steps call set_decode_pos for each token)"; return false; }
         if (N < 1 || N > maxn_) { err = "attn: N out of range"; return false; }
-        if (radix_arena_.active()) {
+        if (radix_arena_.active() && !attn_layers_.empty() && (il % nl_) == attn_layers_.front()) {
             if (!radix_arena_.ensure_slot_writable_range(slot_, pos0, N, s, err)) return false;
         }
         const AttnLayer& W = m_->layers[il % nl_].attn;

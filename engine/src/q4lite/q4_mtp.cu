@@ -100,8 +100,16 @@ __global__ void add_bcast_kernel(const float* __restrict__ h2, const float* __re
     const size_t at = static_cast<size_t>(t) * hc * D + i;
     R[at] = h2[at] + e2[static_cast<size_t>(t) * D + (i % D)];
 }
-__global__ void clamp_ids_kernel(const int* __restrict__ ids, int limit, int n, int* __restrict__ out) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = ids[i] < limit ? ids[i] : 0;
+__global__ void map_emb_ids_kernel(const int* __restrict__ ids, const int32_t* __restrict__ lut, int V, int limit, int n, int* __restrict__ out) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int id = ids[i];
+        if (lut) {
+            const int32_t m = (id >= 0 && id < V) ? lut[id] : -1;
+            out[i] = (m >= 0 && m < limit) ? static_cast<int>(m) : 0;
+        } else {
+            out[i] = (id >= 0 && id < limit) ? id : 0;
+        }
+    }
 }
 __global__ void gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int* __restrict__ out) {
     if (threadIdx.x == 0) *out = ids[*idx];
@@ -729,10 +737,14 @@ struct Q4Mtp::Impl {
     bool screen_from_pool = false;
     bool rtail_from_pool = false;
     int head_rows = 0;              // 0: the full vocabulary
-    // embed_tokens on the host (12 GB cards): the drafter keeps its own device copy of the first emb_rows rows (S8_K); other ids embed as id 0 (only the draft quality suffers)
+    // embed_tokens on the host or disk: the drafter keeps its own device copy of emb_rows S8_K rows; when d_emb_lut != nullptr
+    // the rows are frequency-sorted matching screen_ids[0..emb_rows-1] and d_emb_lut[tok] maps full-vocab token IDs (incl. >= 32768) -> row index.
     uint8_t* emb_dev = nullptr;
     int emb_rows = 0;
     int* d_embids = nullptr;
+    int32_t* d_emb_lut = nullptr;
+    bool emb_lut_from_pool = false;
+    gpu::SpecGpuSamplerWs spec_gpu_ws;
     DevMat screen;                  // the owner's 64K screen head (S4_K [65536, 2048], Section 2 of the target file) + its token ids
     int* d_screen_ids = nullptr;
     void* screen_buf = nullptr;
@@ -1066,7 +1078,8 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     for (size_t n : fl) total += al(n * 4);
     const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx)), ast_b = al(attn_state_bytes(I.as, I.max_ctx));
     const size_t win_b = al(attn_win_dev_bytes(I.as)), vb_b = al(attn_verify_bytes(I.as));
-    total += asc_b + ast_b + win_b + vb_b + al(HD * 4) + al(128 * 4);
+    const size_t sg_b = al(gpu::SpecGpuSamplerWs::slab_bytes());
+    total += asc_b + ast_b + win_b + vb_b + al(HD * 4) + al(128 * 4) + sg_b;
     if (!mtp_init_alloc(&I.arena, total, ArenaKind::Scratch, "MTP scratch + KV")) return false;
     I.arena_bytes = total;
     uint8_t* p = static_cast<uint8_t*>(I.arena);
@@ -1084,6 +1097,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         I.d_dr = ip; I.d_pn = ip + 8; I.d_pos = ip + 16; I.d_report = ip + 24; I.d_aux = ip + 64; I.d_conf = reinterpret_cast<float*>(ip + 72); I.d_dr2 = ip + 88;
         I.d_pos_off = ip + 96; I.d_mtp_p0 = ip + 104;
     }
+    if (!I.spec_gpu_ws.bind_slab(take(sg_b), sg_b)) { err = "MTP spec GPU sampler ws"; return false; }
     const bool want_actq8 = (I.halo == 2 && halo_q4_env_sub("STRATA_HALO_Q4_ACTQ8", true)) ||
                             (!I.halo && I.fast_mtp && mtp_env_bool("STRATA_Q4_MTP_ACTQ8", true));
     if (want_actq8) {
@@ -1186,8 +1200,15 @@ void Q4Mtp::destroy() {
         I.screen_buf = nullptr;
     }
     if (I.emb_dev) { mtp_free(I.emb_dev, ArenaKind::DeviceMutable); I.emb_dev = nullptr; }
+    if (I.d_emb_lut) {
+        if (I.emb_lut_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::DeviceMutable, I.d_emb_lut); }
+        else cudaFree(I.d_emb_lut);
+        I.d_emb_lut = nullptr;
+        I.emb_lut_from_pool = false;
+    }
     if (I.d_embids) { mtp_free(I.d_embids, ArenaKind::Scratch); I.d_embids = nullptr; }
     I.emb_rows = 0;
+    I.spec_gpu_ws.release();
     if (I.d_screen_ids) {
         if (I.screen_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::DeviceMutable, I.d_screen_ids); }
         else cudaFree(I.d_screen_ids);
@@ -1222,6 +1243,7 @@ void Q4Mtp::set_pos_offset(int off) {
 }
 int Q4Mtp::pos_offset() const { return p_->pos_off; }
 int Q4Mtp::stream_width() const { return p_->c.hcD(); }
+gpu::SpecGpuSamplerWs* Q4Mtp::spec_gpu_ws() const { return (p_ && p_->spec_gpu_ws.blk_val) ? &p_->spec_gpu_ws : nullptr; }
 
 void Q4Mtp::reset() {
     Impl& I = *p_;
@@ -1277,7 +1299,7 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     const int D = c.D, HD = c.hcD();
     // e2 = fc_embedding @ rmsnorm(embed[t])   (the embedding rows are stored in the FWHT-128 domain: rotate back)
     if (emb_dev) {
-        clamp_ids_kernel<<<1, 256, 0, s>>>(ids_dev, emb_rows, n, d_embids);
+        map_emb_ids_kernel<<<1, 256, 0, s>>>(ids_dev, d_emb_lut, c.V, emb_rows, n, d_embids);
         L::embed_s8k(emb_dev, D, d_embids, n, E, s);
     } else {
         L::embed_s8k(tgt->embed.p, D, ids_dev, n, E, s);
@@ -1413,6 +1435,7 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
     if (head_q4_buf) { free_q4(head_q4_buf); head_q4_buf = nullptr; }
     if (head_q4_sc) { free_q4(head_q4_sc); head_q4_sc = nullptr; }
     head_q4 = MtpMat{};
+    if (use_screen) return;
     if (!fast_mtp || !tgt || !tgt->head.p || tgt->head.code != 8 || (tgt->head.cols & 255) != 0) return;
     if (halo) {
         if (!halo_q4_env_sub("STRATA_HALO_Q4_MTP_HEAD_Q4", true)) return;
@@ -1474,13 +1497,69 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
     if (static_cast<uint64_t>(full_rows) * row_bytes != th->bytes) { err = "screen head: byte count does not match [rows, D] S4_K"; return false; }
     int rows = full_rows;
     if (I.halo) {
-        // STRATA_HALO_Q4: slice top-K rows (default 16384 = 17.6 MiB inside 32 MB MALL; 0 or 65536 = full 64K)
+        // STRATA_HALO_Q4: slice top-K rows (default 16384 = 16.75 MiB inside 32 MB MALL; 0 or 65536 = full 64K)
         const int cap_rows = halo_q4_env_sub_int("STRATA_HALO_Q4_SCREEN_ROWS", 16384);
         if (cap_rows > 0 && cap_rows < rows) rows = cap_rows;
     }
-    std::vector<uint8_t> raw;
-    if (!f.read_tensor(*ti, 2, raw, err)) return false;
+    std::vector<uint8_t> raw_ids, raw_head;
+    if (!f.read_tensor(*ti, 2, raw_ids, err)) return false;
+    if (!f.read_tensor(*th, 2, raw_head, err)) return false;
     const size_t id_bytes = static_cast<size_t>(rows) * 4;
+    const size_t head_bytes = static_cast<size_t>(rows) * row_bytes;
+    if (raw_ids.size() < id_bytes || raw_head.size() < head_bytes) { err = "screen head: truncated tensor"; return false; }
+
+    // If embed_tokens lives on disk or host (not full GPU), rebuild I.emb_dev with the frequency-sorted top-`rows` tokens
+    // + a full-vocab device LUT so token IDs >= 32768 get real embeddings instead of clamping to token 0 (and shrink emb_dev 65.5 -> 32.75 MiB).
+    const bool rebuild_emb = (I.tgt != nullptr) && !I.tgt->embed.p && (I.tgt->embed_disk.active() || I.tgt->h_embed != nullptr);
+    const size_t emb_rb = rebuild_emb ? static_cast<size_t>(I.c.D / 256) * sk_bytes(I.tgt->embed.code ? I.tgt->embed.code : 8) : 0;
+    std::vector<int32_t> h_lut;
+    std::vector<uint8_t> h_emb;
+    if (rebuild_emb) {
+        const int V = I.c.V;
+        h_lut.assign(static_cast<size_t>(V), -1);
+        const int32_t* sids = reinterpret_cast<const int32_t*>(raw_ids.data());
+        int min_tok = V, max_tok = -1;
+        for (int i = 0; i < rows; ++i) {
+            const int tok = sids[i];
+            if (tok >= 0 && tok < V) {
+                if (h_lut[tok] < 0) h_lut[tok] = i;
+                if (tok < min_tok) min_tok = tok;
+                if (tok > max_tok) max_tok = tok;
+            }
+        }
+        h_emb.assign(static_cast<size_t>(rows) * emb_rb, 0);
+        if (min_tok <= max_tok) {
+            if (I.tgt->embed_disk.active()) {
+                constexpr int kChunk = 4096;
+                std::vector<uint8_t> tmp(static_cast<size_t>(kChunk) * emb_rb);
+                for (int r0 = min_tok; r0 <= max_tok; r0 += kChunk) {
+                    const int cnt = std::min(kChunk, max_tok + 1 - r0);
+                    bool any = false;
+                    for (int j = 0; j < cnt; ++j) {
+                        if (h_lut[r0 + j] >= 0) { any = true; break; }
+                    }
+                    if (!any) continue;
+                    if (!I.tgt->embed_disk.read_contiguous(r0, cnt, tmp.data(), err)) return false;
+                    for (int i = 0; i < rows; ++i) {
+                        const int tok = sids[i];
+                        if (tok >= r0 && tok < r0 + cnt) {
+                            std::memcpy(h_emb.data() + static_cast<size_t>(i) * emb_rb,
+                                        tmp.data() + static_cast<size_t>(tok - r0) * emb_rb, emb_rb);
+                        }
+                    }
+                }
+            } else {
+                for (int i = 0; i < rows; ++i) {
+                    const int tok = sids[i];
+                    if (tok >= 0 && tok < V) {
+                        std::memcpy(h_emb.data() + static_cast<size_t>(i) * emb_rb,
+                                    I.tgt->h_embed + static_cast<size_t>(tok) * emb_rb, emb_rb);
+                    }
+                }
+            }
+        }
+    }
+
     const bool use_pool = I.from_pool && global_pool().active();
     auto salloc = [&](void** ptr, size_t bytes, ArenaKind kind, const char* tag) -> bool {
         if (use_pool) {
@@ -1491,23 +1570,54 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
         }
         return cu_ok(cudaMalloc(ptr, bytes), tag, err);
     };
+    auto sfree = [&](void* ptr, ArenaKind kind, bool from_pool_flag) {
+        if (!ptr) return;
+        if (from_pool_flag) { if (global_pool().active()) global_pool().free_slice(kind, ptr); }
+        else cudaFree(ptr);
+    };
+    // Free superseded naive head_q4 / previous screen / naive emb_dev BEFORE allocating the smaller screen + freq-sorted emb_dev (zero peak RAM spike).
+    if (I.head_q4_buf) { sfree(I.head_q4_buf, ArenaKind::DeviceMutable, I.from_pool); I.head_q4_buf = nullptr; }
+    if (I.head_q4_sc) { sfree(I.head_q4_sc, ArenaKind::DeviceMutable, I.from_pool); I.head_q4_sc = nullptr; }
+    I.head_q4 = MtpMat{};
+    if (I.screen_buf) { sfree(I.screen_buf, ArenaKind::DeviceMutable, I.screen_from_pool); I.screen_buf = nullptr; }
+    if (I.d_screen_ids) { sfree(I.d_screen_ids, ArenaKind::DeviceMutable, I.screen_from_pool); I.d_screen_ids = nullptr; }
+    if (I.d_screen_idx) { sfree(I.d_screen_idx, ArenaKind::Scratch, I.screen_from_pool); I.d_screen_idx = nullptr; }
+    if (rebuild_emb) {
+        if (I.emb_dev) { sfree(I.emb_dev, ArenaKind::DeviceMutable, I.from_pool); I.emb_dev = nullptr; }
+        if (I.d_emb_lut) { sfree(I.d_emb_lut, ArenaKind::DeviceMutable, I.emb_lut_from_pool); I.d_emb_lut = nullptr; I.emb_lut_from_pool = false; }
+        I.emb_rows = 0;
+    }
+
     I.screen_from_pool = use_pool;
     if (!salloc(reinterpret_cast<void**>(&I.d_screen_ids), id_bytes, ArenaKind::DeviceMutable, "screen ids") ||
-        !cu_ok(cudaMemcpy(I.d_screen_ids, raw.data(), id_bytes, cudaMemcpyHostToDevice), "screen ids H2D", err) ||
+        !cu_ok(cudaMemcpy(I.d_screen_ids, raw_ids.data(), id_bytes, cudaMemcpyHostToDevice), "screen ids H2D", err) ||
         !salloc(reinterpret_cast<void**>(&I.d_screen_idx), 8, ArenaKind::Scratch, "screen idx"))
         return false;
-    if (!f.read_tensor(*th, 2, raw, err)) return false;
-    const size_t head_bytes = static_cast<size_t>(rows) * row_bytes;
     if (!salloc(&I.screen_buf, head_bytes, ArenaKind::DeviceMutable, "screen head") ||
-        !cu_ok(cudaMemcpy(I.screen_buf, raw.data(), head_bytes, cudaMemcpyHostToDevice), "screen head H2D", err))
+        !cu_ok(cudaMemcpy(I.screen_buf, raw_head.data(), head_bytes, cudaMemcpyHostToDevice), "screen head H2D", err))
         return false;
+    if (rebuild_emb) {
+        I.emb_lut_from_pool = use_pool;
+        if (!salloc(reinterpret_cast<void**>(&I.emb_dev), h_emb.size(), ArenaKind::DeviceMutable, "MTP freq-sorted emb") ||
+            !cu_ok(cudaMemcpy(I.emb_dev, h_emb.data(), h_emb.size(), cudaMemcpyHostToDevice), "MTP freq-sorted emb H2D", err) ||
+            !salloc(reinterpret_cast<void**>(&I.d_emb_lut), h_lut.size() * sizeof(int32_t), ArenaKind::DeviceMutable, "MTP emb LUT") ||
+            !cu_ok(cudaMemcpy(I.d_emb_lut, h_lut.data(), h_lut.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "MTP emb LUT H2D", err))
+            return false;
+        I.emb_rows = rows;
+    }
     I.screen.p = static_cast<const uint8_t*>(I.screen_buf);
     I.screen.code = 4;
     I.screen.rows = rows;
     I.screen.cols = I.c.D;
     I.screen_rows = rows;
     I.use_screen = true;
-    if (I.halo) std::printf("MTP screen head: %d / %d rows S4_K (%.2f MiB)\n", rows, full_rows, head_bytes / 1048576.0);
+    if (I.halo) {
+        if (rebuild_emb)
+            std::printf("MTP screen head: %d / %d rows S4_K (%.2f MiB), freq-sorted emb %d rows (%.2f MiB)\n",
+                        rows, full_rows, head_bytes / 1048576.0, rows, h_emb.size() / 1048576.0);
+        else
+            std::printf("MTP screen head: %d / %d rows S4_K (%.2f MiB)\n", rows, full_rows, head_bytes / 1048576.0);
+    }
     return true;
 }
 
@@ -1883,14 +1993,20 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     mtp_.set_need_conf(lk_.mtp_tau > 0.0f);
     const bool halo_pld_on = !host_src && halo_pld_ != nullptr;
     const int maxN = host_src ? std::max(K + 1, lk_.max_t) : ((halo_pld_ != nullptr) ? std::max(K + 1, 16) : K + 1);
-    static const bool gpu_sample_on = strata::core::q4_arch_flag("STRATA_Q4_SPEC_GPU");
-    const bool use_gpu_sample = use_graph && sampled && !force_host && gpu_sample_on && !global_pool().sealed() && maxN <= gpu::SpecGpuSamplerWs::kMaxN;
+    static const bool gpu_sample_on = strata::core::q4_arch_env_set("STRATA_Q4_SPEC_GPU")
+                                          ? strata::core::q4_arch_env_on("STRATA_Q4_SPEC_GPU")
+                                          : true;
+    gpu::SpecGpuSamplerWs* pooled_ws = mtp_.spec_gpu_ws();
+    const bool use_gpu_sample = use_graph && sampled && !force_host && gpu_sample_on &&
+                                maxN <= gpu::SpecGpuSamplerWs::kMaxN &&
+                                (pooled_ws != nullptr || !global_pool().sealed());
     int win[16], rep[40];
     std::vector<float> win_lg, copy;
     std::vector<int> scratch, hist;
     std::vector<gpu::SpecPenEntry> pen_host;
-    gpu::SpecGpuSamplerWs gpu_ws;
-    struct WsGuard { gpu::SpecGpuSamplerWs& w; ~WsGuard() { w.release(); } } ws_guard{gpu_ws};
+    gpu::SpecGpuSamplerWs local_gpu_ws;
+    struct WsGuard { gpu::SpecGpuSamplerWs& w; ~WsGuard() { w.release(); } } ws_guard{local_gpu_ws};
+    gpu::SpecGpuSamplerWs& gpu_ws = pooled_ws ? *pooled_ws : local_gpu_ws;
     if (sampled && !use_gpu_sample) win_lg.resize(static_cast<size_t>(maxN) * V);
     Dist dist;
     if (host_src) hd_->rebuild(seq);
@@ -1969,55 +2085,60 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     const int lim_a = std::min<int>(std::min<int>(keep - 1, mtp_used), 8);
                     for (int j = 0; j < lim_a; ++j) st->accepted[j]++;
                 }
-            } else if (use_gpu_sample) {
-                double u_rand[32] = {};
-                std::uniform_real_distribution<double> udist(0.0, 1.0);
-                for (int j = 0; j < nd; ++j) u_rand[j] = udist(rng);
-                for (int j = 0; j <= nd; ++j) u_rand[gpu::SpecGpuSamplerWs::kMaxN + j] = udist(rng);
-                if (!eng_.spec_launch(win, N, err, true)) return false;
-                if (!gpu::spec_sample_window_gpu(gpu_ws, eng_.logits_dev(), V, N, win,
-                                                 sp.temperature, sp.top_k, sp.top_p, sp.min_p,
-                                                 sp.has_penalty(), sp.pen_repeat, sp.pen_freq, sp.pen_present, sp.pen_last_n, sp.pen_from,
-                                                 seq, scratch, pen_host, u_rand, eng_.keep_dev(), eng_.argmax_dev(), eng_.stream())) {
-                    err = "spec_sample_window_gpu failed";
-                    return false;
-                }
-                if (!eng_.spec_commit_dev(err)) return false;
-                if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
-                keep = rep[0];
-                if (keep < 1 || keep > N) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
-                next_tok = rep[keep];
-                if (st && src == kSrcMtp) {
-                    const int lim_t = std::min<int>(std::min<int>(keep - 1, mtp_used - 1), 7);
-                    for (int j = 0; j <= lim_t; ++j) st->tried[j]++;
-                    const int lim_a = std::min<int>(std::min<int>(keep - 1, mtp_used), 8);
-                    for (int j = 0; j < lim_a; ++j) st->accepted[j]++;
-                }
             } else {
-                if (!eng_.spec_launch(win, N, err, true)) return false;
-                if (!eng_.spec_logits(win_lg.data(), N, err)) return false;
-                // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection draws from p_j without d; all kept: a bonus from the last row
-                hist = seq;   // penalties see the tokens up to the row's input
-                for (int j = 0; j < nd; ++j) {
-                    make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
-                    const int d = win[1 + j];
-                    if (st && src == kSrcMtp) st->tried[j]++;
-                    const double u = std::uniform_real_distribution<double>(0, 1)(rng);
-                    if (u < dist.prob_of(d)) {
-                        if (st && src == kSrcMtp) st->accepted[j]++;
-                        ++keep;
-                        hist.push_back(d);
-                        continue;
+                auto host_sample_after_launch = [&]() -> bool {
+                    if (win_lg.size() < static_cast<size_t>(N) * V) win_lg.resize(static_cast<size_t>(N) * V);
+                    if (!eng_.spec_logits(win_lg.data(), N, err)) return false;
+                    // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection draws from p_j without d; all kept: a bonus from the last row
+                    hist = seq;   // penalties see the tokens up to the row's input
+                    for (int j = 0; j < nd; ++j) {
+                        make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
+                        const int d = win[1 + j];
+                        if (st && src == kSrcMtp) st->tried[j]++;
+                        const double u = std::uniform_real_distribution<double>(0, 1)(rng);
+                        if (u < dist.prob_of(d)) {
+                            if (st && src == kSrcMtp) st->accepted[j]++;
+                            ++keep;
+                            hist.push_back(d);
+                            continue;
+                        }
+                        next_tok = dist.draw(rng, d);
+                        break;
                     }
-                    next_tok = dist.draw(rng, d);
-                    break;
+                    if (next_tok < 0) {
+                        make_dist(win_lg.data() + static_cast<size_t>(nd) * V, V, sp, hist, copy, scratch, dist);
+                        next_tok = dist.draw(rng);
+                    }
+                    if (!eng_.spec_commit_keep(keep, next_tok, err)) return false;
+                    if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
+                    return true;
+                };
+                if (!eng_.spec_launch(win, N, err, true)) return false;
+                bool gpu_done = false;
+                if (use_gpu_sample) {
+                    double u_rand[32] = {};
+                    std::uniform_real_distribution<double> udist(0.0, 1.0);
+                    for (int j = 0; j < nd; ++j) u_rand[j] = udist(rng);
+                    for (int j = 0; j <= nd; ++j) u_rand[gpu::SpecGpuSamplerWs::kMaxN + j] = udist(rng);
+                    if (gpu::spec_sample_window_gpu(gpu_ws, eng_.logits_dev(), V, N, win,
+                                                    sp.temperature, sp.top_k, sp.top_p, sp.min_p,
+                                                    sp.has_penalty(), sp.pen_repeat, sp.pen_freq, sp.pen_present, sp.pen_last_n, sp.pen_from,
+                                                    seq, scratch, pen_host, u_rand, eng_.keep_dev(), eng_.argmax_dev(), eng_.stream())) {
+                        if (!eng_.spec_commit_dev(err)) return false;
+                        if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
+                        keep = rep[0];
+                        if (keep < 1 || keep > N) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
+                        next_tok = rep[keep];
+                        if (st && src == kSrcMtp) {
+                            const int lim_t = std::min<int>(std::min<int>(keep - 1, mtp_used - 1), 7);
+                            for (int j = 0; j <= lim_t; ++j) st->tried[j]++;
+                            const int lim_a = std::min<int>(std::min<int>(keep - 1, mtp_used), 8);
+                            for (int j = 0; j < lim_a; ++j) st->accepted[j]++;
+                        }
+                        gpu_done = true;
+                    }
                 }
-                if (next_tok < 0) {
-                    make_dist(win_lg.data() + static_cast<size_t>(nd) * V, V, sp, hist, copy, scratch, dist);
-                    next_tok = dist.draw(rng);
-                }
-                if (!eng_.spec_commit_keep(keep, next_tok, err)) return false;
-                if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
+                if (!gpu_done && !host_sample_after_launch()) return false;
             }
             eng_.spec_finish(keep);
             mtp_pos_ = eng_.pos();

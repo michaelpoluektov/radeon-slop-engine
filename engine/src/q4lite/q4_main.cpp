@@ -543,7 +543,6 @@ int main(int argc, char** argv) {
         if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
         if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
         mtp.profile = eo.profile;
-        mtp.set_head_rows(o.mtp_vocab);
         if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
         else if (halo && o.mtp_tail == 0 && halo_q4_env_sub("STRATA_HALO_Q4_MTP_TAIL", true) && !mtp.set_tail(4, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
         const bool has_screen = f.man().find2("top64k_screen_ids_i32") != nullptr && f.man().find2("dfly_screen_head_s4k") != nullptr;
@@ -552,12 +551,16 @@ int main(int argc, char** argv) {
                                      ? strata::core::q4_arch_env_on("STRATA_Q4_SCREEN_AUTO")
                                      : false;
         const bool want_screen = (o.mtp_screen == 1) || (o.mtp_screen < 0 && has_screen && auto_screen && !no_screen_env);
+        bool screen_loaded = false;
         if (want_screen) {
             if (!mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
-        } else if (o.mtp_screen != 0 && halo && halo_q4_env_sub("STRATA_HALO_Q4_SCREEN", false)) {
+            screen_loaded = true;
+        } else if (o.mtp_screen != 0 && !no_screen_env && has_screen && halo && halo_q4_env_sub("STRATA_HALO_Q4_SCREEN", false)) {
             std::string serr;
-            if (!mtp.load_screen(f, serr)) std::fprintf(stderr, "MTP screen: %s (using sub-row file-form head)\n", serr.c_str());
+            if (mtp.load_screen(f, serr)) screen_loaded = true;
+            else std::fprintf(stderr, "MTP screen: %s (using sub-row file-form head)\n", serr.c_str());
         }
+        if (!screen_loaded) mtp.set_head_rows(o.mtp_vocab);
         emit_load_progress("mtp", load_total);
         std::printf("%s\n", mtp.report().c_str());
         if (global_pool().active()) std::fprintf(stderr, "%s\n", eng.format_mem_stats().c_str());

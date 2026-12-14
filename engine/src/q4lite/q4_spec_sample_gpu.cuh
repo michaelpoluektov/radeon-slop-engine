@@ -26,12 +26,41 @@ struct SpecGpuSamplerWs {
     int32_t* d_win = nullptr;       // [32]: win[0..15], drop_toks[0..15]
     double* d_u = nullptr;          // [32]: u_acc[0..15], u_draw[0..15]
     size_t pen_cap = 0;
+    bool owned = true;
 
     static constexpr int kNb = 64;
     static constexpr int kMaxK = 64;
     static constexpr int kMaxN = 16;
+    static constexpr size_t kDefaultPenCap = 4096;
+
+    static size_t align256(size_t x) { return (x + 255u) & ~size_t(255u); }
+
+    static size_t slab_bytes(size_t cap = kDefaultPenCap) {
+        const size_t n_cand = static_cast<size_t>(kMaxN) * kNb * kMaxK;
+        return align256(n_cand * sizeof(float)) +
+               align256(n_cand * sizeof(int32_t)) +
+               align256(2 * kMaxN * sizeof(int32_t)) +
+               align256(2 * kMaxN * sizeof(double)) +
+               align256(cap * sizeof(SpecPenEntry));
+    }
+
+    bool bind_slab(void* slab, size_t bytes, size_t cap = kDefaultPenCap) {
+        if (!slab || bytes < slab_bytes(cap)) return false;
+        release();
+        uint8_t* p = static_cast<uint8_t*>(slab);
+        const size_t n_cand = static_cast<size_t>(kMaxN) * kNb * kMaxK;
+        blk_val = reinterpret_cast<float*>(p); p += align256(n_cand * sizeof(float));
+        blk_idx = reinterpret_cast<int32_t*>(p); p += align256(n_cand * sizeof(int32_t));
+        d_win   = reinterpret_cast<int32_t*>(p); p += align256(2 * kMaxN * sizeof(int32_t));
+        d_u     = reinterpret_cast<double*>(p);  p += align256(2 * kMaxN * sizeof(double));
+        d_pen   = reinterpret_cast<SpecPenEntry*>(p);
+        pen_cap = cap;
+        owned   = false;
+        return true;
+    }
 
     bool ensure(size_t want_pen) {
+        if (!owned) return blk_val != nullptr && want_pen <= pen_cap;
         if (!blk_val) {
             const size_t n_cand = static_cast<size_t>(kMaxN) * kNb * kMaxK;
             if (cudaMalloc(reinterpret_cast<void**>(&blk_val), n_cand * sizeof(float)) != cudaSuccess ||
@@ -52,12 +81,20 @@ struct SpecGpuSamplerWs {
     }
 
     void release() {
-        if (blk_val) { cudaFree(blk_val); blk_val = nullptr; }
-        if (blk_idx) { cudaFree(blk_idx); blk_idx = nullptr; }
-        if (d_pen) { cudaFree(d_pen); d_pen = nullptr; }
-        if (d_win) { cudaFree(d_win); d_win = nullptr; }
-        if (d_u) { cudaFree(d_u); d_u = nullptr; }
+        if (owned) {
+            if (blk_val) cudaFree(blk_val);
+            if (blk_idx) cudaFree(blk_idx);
+            if (d_pen) cudaFree(d_pen);
+            if (d_win) cudaFree(d_win);
+            if (d_u) cudaFree(d_u);
+        }
+        blk_val = nullptr;
+        blk_idx = nullptr;
+        d_pen = nullptr;
+        d_win = nullptr;
+        d_u = nullptr;
         pen_cap = 0;
+        owned = true;
     }
 };
 

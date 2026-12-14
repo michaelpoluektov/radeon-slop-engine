@@ -3104,7 +3104,11 @@ struct HaloBatchPosChunk {
 };
 
 __global__ void __launch_bounds__(256) k_halo_batch_pos_steps(HaloBatchPosChunk bp, int n, int r0, int budget, int ixb,
-                                                              int nh, int32_t* __restrict__ steps, int32_t* __restrict__ pos_q) {
+                                                              int nh, int nkv, int ixh,
+                                                              int32_t* __restrict__ steps,
+                                                              int32_t* __restrict__ pos_q,
+                                                              int32_t* __restrict__ pos_k,
+                                                              int32_t* __restrict__ pos_i) {
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid < n) {
         const int p = bp.pos[tid];
@@ -3115,9 +3119,21 @@ __global__ void __launch_bounds__(256) k_halo_batch_pos_steps(HaloBatchPosChunk 
         r[K::kStepNBid] = n_kv / ixb;
         r[K::kStepWidth] = min(n_kv, budget + n_kv % ixb);
     }
-    const int total = n * nh;
-    for (int i = tid; i < total; i += blockDim.x * gridDim.x) {
+    const int total_q = n * nh;
+    for (int i = tid; i < total_q; i += blockDim.x * gridDim.x) {
         pos_q[(size_t) r0 * nh + i] = bp.pos[i / nh];
+    }
+    if (pos_k) {
+        const int total_k = n * nkv;
+        for (int i = tid; i < total_k; i += blockDim.x * gridDim.x) {
+            pos_k[(size_t) r0 * nkv + i] = bp.pos[i / nkv];
+        }
+    }
+    if (pos_i) {
+        const int total_i = n * ixh;
+        for (int i = tid; i < total_i; i += blockDim.x * gridDim.x) {
+            pos_i[(size_t) r0 * ixh + i] = bp.pos[i / ixh];
+        }
     }
 }
 
@@ -3331,20 +3347,27 @@ bool attn_decode_batch_slots(const AttnShape& s, const AttnWeights& w, const Att
         if (act > max_active) max_active = act;
     }
     try {
-        // 1. Build steps [B][4] and pos_q [B*nh] on GPU without host sync
+        const bool packed_pos = static_cast<size_t>(B) * static_cast<size_t>(s.nh + s.nkv + s.ixh) <=
+                                static_cast<size_t>(sc.max_n) * static_cast<size_t>(s.nh);
+        int32_t* const pos_q = sc.pos;
+        int32_t* const pos_k = packed_pos ? (sc.pos + static_cast<size_t>(B) * s.nh) : sc.pos;
+        int32_t* const pos_i = packed_pos ? (sc.pos + static_cast<size_t>(B) * (s.nh + s.nkv)) : sc.pos;
+        // 1. Build steps [B][4] and pos_q / pos_k / pos_i on GPU without host sync (1 launch when packed_pos fits in sc.pos)
         for (int r0 = 0; r0 < B; r0 += 64) {
             const int nb = std::min(64, B - r0);
             HaloBatchPosChunk bp{};
             for (int i = 0; i < nb; ++i) bp.pos[i] = pos_of[r0 + i];
-            k_halo_batch_pos_steps<<<1, 256, 0, stream>>>(bp, nb, r0, s.ix_budget, s.ixb, s.nh, sc.steps, sc.pos);
+            k_halo_batch_pos_steps<<<1, 256, 0, stream>>>(
+                bp, nb, r0, s.ix_budget, s.ixb, s.nh, s.nkv, s.ixh, sc.steps,
+                pos_q, packed_pos ? pos_k : nullptr, packed_pos ? pos_i : nullptr);
         }
         // 2. Q / K / index_qk norm + RoPE (1 launch each across all B slots)
-        norm_rope_rows(q_proj, 2 * s.hd, w.q_g, sc.q, B * s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
-        k_halo_batch_pos_expand<<<(B * s.nkv + 255) / 256, 256, 0, stream>>>(sc.steps, B, s.nkv, sc.pos);
-        norm_rope_rows(k_proj, s.hd, w.k_g, sc.k, B * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
+        norm_rope_rows(q_proj, 2 * s.hd, w.q_g, sc.q, B * s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), pos_q, stream);
+        if (!packed_pos) k_halo_batch_pos_expand<<<(B * s.nkv + 255) / 256, 256, 0, stream>>>(sc.steps, B, s.nkv, pos_k);
+        norm_rope_rows(k_proj, s.hd, w.k_g, sc.k, B * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), pos_k, stream);
         split_idx_kernel<<<(unsigned) (((size_t) B * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, sc.raw, B, qw, s.ixd);
-        k_halo_batch_pos_expand<<<(B * s.ixh + 255) / 256, 256, 0, stream>>>(sc.steps, B, s.ixh, sc.pos);
-        norm_rope_rows(sc.qi, s.ixd, w.ixq_g, sc.qi, B * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
+        if (!packed_pos) k_halo_batch_pos_expand<<<(B * s.ixh + 255) / 256, 256, 0, stream>>>(sc.steps, B, s.ixh, pos_i);
+        norm_rope_rows(sc.qi, s.ixd, w.ixq_g, sc.qi, B * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), pos_i, stream);
 
         // 3. Batched KV append across B slots
         if (kv_fmt == kKvFp16) {

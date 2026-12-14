@@ -27,6 +27,7 @@
 namespace strata::spec { class SuffixDrafter; }
 
 namespace strata::q4lite {
+namespace gpu { struct SpecGpuSamplerWs; }
 
 struct SpecStats {
     int K = 0;
@@ -78,6 +79,7 @@ public:
     void set_pos_offset(int off);       // logical -> MTP KV offset for bounded prompt-tail catch-up (keeps MTP KV cells contiguous at 0..)
     int pos_offset() const;
     int stream_width() const;           // hc * D (floats per residual-stream row)
+    gpu::SpecGpuSamplerWs* spec_gpu_ws() const;   // pre-allocated StaticPool::Scratch workspace for on-GPU sampled rejection (null before init)
 
     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
     std::string report() const;

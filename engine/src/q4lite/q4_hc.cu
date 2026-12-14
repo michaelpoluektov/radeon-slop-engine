@@ -1284,7 +1284,7 @@ __global__ void __launch_bounds__(256) k_hc_norm_rot_q8_t(float* __restrict__ h,
     }
 }
 
-// Barrier-free WPR=1 split2f Q8 GEMV for N=1..6 (4 rows/block -> 65 blocks, ZERO LDS, ZERO __syncthreads(), L1-friendly xq sharing across 4 lockstep warps!).
+// Barrier-free WPR=1 split2f Q8 GEMV for N=1..8 (4 rows/block -> 65 blocks, ZERO LDS, ZERO __syncthreads(), L1-friendly xq sharing across 4 lockstep warps!).
 template <int NT>
 __global__ void __launch_bounds__(128) k_s8_split2f_q8_wpr1(const uint8_t* __restrict__ wa, int rows_a, const uint8_t* __restrict__ wb, int rows_b, int K,
                                                             const strata::ling32::gpu::Q8Blk* __restrict__ xq, float* __restrict__ out_a, float* __restrict__ out_b) {
@@ -1303,13 +1303,33 @@ __global__ void __launch_bounds__(128) k_s8_split2f_q8_wpr1(const uint8_t* __res
         uint32_t ww[2];
         float eff;
         ld_s8f(wr + static_cast<size_t>(sb) * 262, g, idx0, ww, eff);
+        if constexpr (NT == 8) {
 #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
-            const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
-            int isum = hc_dp4a(static_cast<int>(ww[0]), x01.x, 0);
-            isum = hc_dp4a(static_cast<int>(ww[1]), x01.y, isum);
-            acc[t] = fmaf(eff * xb.d, static_cast<float>(isum), acc[t]);
+            for (int tb = 0; tb < 8; tb += 4) {
+                int2 x01[4];
+                float xd[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(tb + k) * ngr + sb * 4 + g];
+                    x01[k] = *reinterpret_cast<const int2*>(xb.qs + l8);
+                    xd[k] = xb.d;
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    int isum = hc_dp4a(static_cast<int>(ww[0]), x01[k].x, 0);
+                    isum = hc_dp4a(static_cast<int>(ww[1]), x01[k].y, isum);
+                    acc[tb + k] = fmaf(eff * xd[k], static_cast<float>(isum), acc[tb + k]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
+                const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
+                int isum = hc_dp4a(static_cast<int>(ww[0]), x01.x, 0);
+                isum = hc_dp4a(static_cast<int>(ww[1]), x01.y, isum);
+                acc[t] = fmaf(eff * xb.d, static_cast<float>(isum), acc[t]);
+            }
         }
     }
     float my_v = 0.0f;
@@ -1388,7 +1408,7 @@ template <int NT>
 void run_split2f_q8_n(const uint8_t* w_down, int rank, const uint8_t* w_inj, int hc, int K, const strata::ling32::gpu::Q8Blk* xq, float* t, float* raw, cudaStream_t s) {
     const int rows_b = w_inj ? hc : 0;
     const unsigned grid = static_cast<unsigned>((rank + rows_b + 3) / 4);
-    if constexpr (NT <= 6) {
+    if constexpr (NT <= 8) {
         k_s8_split2f_q8_wpr1<NT><<<grid, 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, rows_b, K, xq, t, raw);
     } else {
         k_s8_split2f_q8_wpr2_rb2<NT><<<dim3(grid, 1u), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, rows_b, K, NT, xq, t, raw);
@@ -2056,17 +2076,40 @@ __global__ void __launch_bounds__(128) k_s8f_q8_halo(const uint8_t* __restrict__
                 const int rr = min(row0 + r, rows - 1);
                 ld_s8f(W + (static_cast<size_t>(rr) * nsb + sb) * 262, g, idx0, ww[r], eff[r]);
             }
+            if constexpr (NT == 8) {
 #pragma unroll
-            for (int t = 0; t < NT; ++t) {
-                if (NT > 8 && t >= nv) break;
-                const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
-                const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
-                const float xd = xb.d;
+                for (int tb = 0; tb < 8; tb += 4) {
+                    int2 x01[4];
+                    float xd[4];
 #pragma unroll
-                for (int r = 0; r < RB; ++r) {
-                    int isum = hc_dp4a(static_cast<int>(ww[r][0]), x01.x, 0);
-                    isum = hc_dp4a(static_cast<int>(ww[r][1]), x01.y, isum);
-                    acc[r][t] = fmaf(eff[r] * xd, static_cast<float>(isum), acc[r][t]);
+                    for (int k = 0; k < 4; ++k) {
+                        const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(tb + k) * ngr + sb * 4 + g];
+                        x01[k] = *reinterpret_cast<const int2*>(xb.qs + l8);
+                        xd[k] = xb.d;
+                    }
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+#pragma unroll
+                        for (int r = 0; r < RB; ++r) {
+                            int isum = hc_dp4a(static_cast<int>(ww[r][0]), x01[k].x, 0);
+                            isum = hc_dp4a(static_cast<int>(ww[r][1]), x01[k].y, isum);
+                            acc[r][tb + k] = fmaf(eff[r] * xd[k], static_cast<float>(isum), acc[r][tb + k]);
+                        }
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    if (NT > 8 && t >= nv) break;
+                    const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
+                    const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
+                    const float xd = xb.d;
+#pragma unroll
+                    for (int r = 0; r < RB; ++r) {
+                        int isum = hc_dp4a(static_cast<int>(ww[r][0]), x01.x, 0);
+                        isum = hc_dp4a(static_cast<int>(ww[r][1]), x01.y, isum);
+                        acc[r][t] = fmaf(eff[r] * xd, static_cast<float>(isum), acc[r][t]);
+                    }
                 }
             }
         }
@@ -2239,14 +2282,35 @@ __global__ void __launch_bounds__(128) k_skf_q8_halo(const uint8_t* __restrict__
             uint32_t ww[2];
             float eff;
             ld_skf<CODE>(wr + static_cast<size_t>(sb) * kSbBytes, g, idx0, ww, eff);
+            if constexpr (NT == 8) {
 #pragma unroll
-            for (int t = 0; t < NT; ++t) {
-                if (NT > 8 && t >= nv) break;
-                const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
-                const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
-                int isum = hc_dp4a(static_cast<int>(ww[0]), x01.x, 0);
-                isum = hc_dp4a(static_cast<int>(ww[1]), x01.y, isum);
-                acc[t] = fmaf(eff, fmaf(xb.d, static_cast<float>(isum), -kHalfDiv8 * xb.s), acc[t]);
+                for (int tb = 0; tb < 8; tb += 4) {
+                    int2 x01[4];
+                    float xd[4], xs[4];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(tb + k) * ngr + sb * 4 + g];
+                        x01[k] = *reinterpret_cast<const int2*>(xb.qs + l8);
+                        xd[k] = xb.d;
+                        xs[k] = xb.s;
+                    }
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        int isum = hc_dp4a(static_cast<int>(ww[0]), x01[k].x, 0);
+                        isum = hc_dp4a(static_cast<int>(ww[1]), x01[k].y, isum);
+                        acc[tb + k] = fmaf(eff, fmaf(xd[k], static_cast<float>(isum), -kHalfDiv8 * xs[k]), acc[tb + k]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    if (NT > 8 && t >= nv) break;
+                    const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
+                    const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
+                    int isum = hc_dp4a(static_cast<int>(ww[0]), x01.x, 0);
+                    isum = hc_dp4a(static_cast<int>(ww[1]), x01.y, isum);
+                    acc[t] = fmaf(eff, fmaf(xb.d, static_cast<float>(isum), -kHalfDiv8 * xb.s), acc[t]);
+                }
             }
         }
     }
@@ -2327,18 +2391,41 @@ __global__ void __launch_bounds__(128) k_gemv2_swiglu_s8_q8(const uint8_t* __res
         float effg, effu;
         ld_s8f(wg_r + static_cast<size_t>(sb) * 262, g, idx0, wwg, effg);
         ld_s8f(wu_r + static_cast<size_t>(sb) * 262, g, idx0, wwu, effu);
+        if constexpr (NT == 8) {
 #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            if (NT > 8 && t >= nv) break;
-            const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
-            const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
-            const float xd = xb.d;
-            int ig = hc_dp4a(static_cast<int>(wwg[0]), x01.x, 0);
-            ig = hc_dp4a(static_cast<int>(wwg[1]), x01.y, ig);
-            int iu = hc_dp4a(static_cast<int>(wwu[0]), x01.x, 0);
-            iu = hc_dp4a(static_cast<int>(wwu[1]), x01.y, iu);
-            ag[t] = fmaf(effg * xd, static_cast<float>(ig), ag[t]);
-            au[t] = fmaf(effu * xd, static_cast<float>(iu), au[t]);
+            for (int tb = 0; tb < 8; tb += 4) {
+                int2 x01[4];
+                float xd[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(tb + k) * ngr + sb * 4 + g];
+                    x01[k] = *reinterpret_cast<const int2*>(xb.qs + l8);
+                    xd[k] = xb.d;
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    int ig = hc_dp4a(static_cast<int>(wwg[0]), x01[k].x, 0);
+                    ig = hc_dp4a(static_cast<int>(wwg[1]), x01[k].y, ig);
+                    int iu = hc_dp4a(static_cast<int>(wwu[0]), x01[k].x, 0);
+                    iu = hc_dp4a(static_cast<int>(wwu[1]), x01[k].y, iu);
+                    ag[tb + k] = fmaf(effg * xd[k], static_cast<float>(ig), ag[tb + k]);
+                    au[tb + k] = fmaf(effu * xd[k], static_cast<float>(iu), au[tb + k]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 8 && t >= nv) break;
+                const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
+                const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
+                const float xd = xb.d;
+                int ig = hc_dp4a(static_cast<int>(wwg[0]), x01.x, 0);
+                ig = hc_dp4a(static_cast<int>(wwg[1]), x01.y, ig);
+                int iu = hc_dp4a(static_cast<int>(wwu[0]), x01.x, 0);
+                iu = hc_dp4a(static_cast<int>(wwu[1]), x01.y, iu);
+                ag[t] = fmaf(effg * xd, static_cast<float>(ig), ag[t]);
+                au[t] = fmaf(effu * xd, static_cast<float>(iu), au[t]);
+            }
         }
     }
 #pragma unroll

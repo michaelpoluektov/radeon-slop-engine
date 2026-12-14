@@ -736,7 +736,14 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (rows.empty()) continue;
         const int B = static_cast<int>(rows.size());
         am.assign(B, -1);
-        if (!E.forward_batch(rows.data(), ids.data(), B, need_lg ? &lgall : nullptr, err, am.data())) { proto("ERR forward: %s", err.c_str()); return 1; }
+        bool fwd_ok = false;
+        if (B == 1) {
+            if (!E.select_slot(rows[0])) { proto("ERR forward: select_slot(%d) failed", rows[0]); return 1; }
+            fwd_ok = E.forward(ids.data(), 1, 1, need_lg ? &lgall : nullptr, err, am.data());
+        } else {
+            fwd_ok = E.forward_batch(rows.data(), ids.data(), B, need_lg ? &lgall : nullptr, err, am.data());
+        }
+        if (!fwd_ok) { proto("ERR forward: %s", err.c_str()); return 1; }
         if (rows.front() == 0 && spec) spec->reset();
         for (int r = 0; r < B; ++r) {
             const int k = rows[r];
