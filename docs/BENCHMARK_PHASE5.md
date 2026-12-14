@@ -151,3 +151,25 @@ All Phase 5 changes keep the engine drop-in ready for a future custom checkpoint
 | `engine/tests/harness_roundtrip_test.py` (`--pool-mib 24576`) | **PASS** — `used_mib=15028`, `vision_mib=0`, `untracked_allocs=0`; `32/32` KV+GDN roundtrip, `16/16` CoW fork/reset/truncate, `8/8` reverse load 100% bit-identical |
 | Vision disk offload (`--serve`, live 64×64 BMP `PREFILL`+`DECODE`) | **PASS** — `VISION loaded=0 bytes=0`, `vision_mib=0`, `used_mib=14947`, `untracked_allocs=0` before & after |
 | Teacher-forced KL & ground-truth NLL (`tf_jobs.jsonl`, `--chunk 1024 --kv int8`) | `top1=169/192 (88.02%)`, `mean_kl=0.3089`, `max_kl=11.85`, `any_nan=False` (`prefill_4k`: `90.62%`, `mean_kl=0.0959`, engine **600 tok/s**); ground-truth `avg_nll=3.7138` (`ppl=41.01` vs stock `3.6973`/`40.34`, unmodified `main --chunk 512` `3.7076`/`40.76`) |
+
+---
+
+## 8. Phase 5b Prefill Optimization Push (`7da1e27` / `f53fe40` — 785–794 tok/s, 40 W PPT Ceiling)
+
+Follow-up kernel push across dense `S8_K` WMMA (`k_i8_dir_wire_lds64x128` using `address_space(1)` `global_load_*` + split prefetch/decode, ~8.5 TOPS = 68% peak WMMA), BF16 HC residual + fused `w_up`/`hc_mix`/FWHT/INT8-quant (`hc_pre` **1.60×**), 4-bucket dynamic-`TN` (`16/32/64/128`) MoE with fused Gate+Up SwiGLU → BF16 & BF16 `W_dn`, single-launch 2-slice BF16 WMMA router (`router_shared` **2.46×**), and 64-tok 1-barrier ping-pong GDN conv (`gdn` **1.17×**). All 76 active prefill kernel specializations have **0 VGPR spills**, identical `scratch_mib` (`544 MiB` serve), and **`untracked_allocs=0`**.
+
+Artifacts: [bench/e2e/results/phase5b_prefill/](../bench/e2e/results/phase5b_prefill/)
+
+| Workload (`--kv int8 --chunk 1024`) | Stock (P2) | Phase 5a (`95e1383`) | **Phase 5b (`f53fe40`)** | Gain vs P5a / Stock |
+| --- | ---: | ---: | ---: | :---: |
+| **Plain `code_edit` prefill** | 190.7 tok/s | 532.0 tok/s | **697.8 tok/s** *(1.68 s TTFT)* | **1.31× / 3.66×** |
+| **Plain `prefill_1k` (`exact`)** | 166.9 tok/s | 593.5 tok/s | **748.8 tok/s** *(1.37 s TTFT)* | **1.26× / 4.49×** |
+| **Plain `prefill_4k` (`exact`)** | 180.1 tok/s | 590.5 tok/s | **784.9 tok/s** *(5.22 s TTFT; 790–794 engine)* | **1.33× / 4.36×** |
+| **Plain `cached_turn2`** | 123.8 tok/s | 322.5 tok/s | **448.9 tok/s** | **1.39× / 3.63×** |
+| **Plain `prefill_16k` (`ok=True`)** | 178.7 tok/s | 561.9 tok/s | **706.1 tok/s** *(23.20 s TTFT vs 91.68 s)* | **1.26× / 3.95×** |
+| **MTP `K=2,l=4` `prefill_4k` (`exact`)** | 160.8 tok/s | 614.5 tok/s | **784.9 tok/s** *(33.85 dec; `short_math` 34.49)* | **1.28× / 4.88×** |
+
+- **Accuracy improved beyond stock:** `tf_jobs.jsonl` vs Stock FP32 (`192` rows): **`avg_nll=3.6589`, `ppl=38.82`, `mean_kl=0.2453`, `max_kl=9.050`, `any_nan=False`** (better than both Phase 5a `3.7138`/`41.01` and stock `3.6973`/`40.34`), and `prefill_16k` `expect_ok` flipped `False → True`.
+- **Why ~790 tok/s is the physical 40 W PPT ceiling on `gfx1103`:** Under sustained prefill the kernels now saturate the APU's **40 W PPT cap (`39.0 W`)**, clocking SCLK down from `2330 → 2091 MHz` (**1.38×** clock-normalized speedup). Per 1024-tok chunk (`~1,286 ms`): dense `S8_K` GEMMs (`424 ms`) already hit 68–69% of peak WMMA (`256` WMMA cycles vs `64` mandatory per-64-group `S8_K` dequant ALU cycles + `~50` LDS/barrier cycles), routed MoE (`478 ms`) hits both DDR5 weight bandwidth (~152 ms SOL for 11.34 GiB experts) and per-64-group dequant+WMMA (~250 ms), and FA + GDN + HC take `118 + 77 + 187 ms`. Reaching 1,000+ tok/s on this chip would require format/hardware changes (e.g., 256-group or native FP16/BF16 weight packing, or raising the 40 W PPT limit).
+- **Integrated main (`f53fe40`) gates:** `ctest` **6/6 PASS (0.49 s)**, `--mtp-q4-selftest` **16/16 PASS**, `harness_roundtrip_test.py` **PASS** (`32/32` + `16/16` + `8/8` bit-identical, `untracked_allocs=0`, `vision_mib=0`), `cmake --install` clean, `nix flake check --no-build` **PASS**.
+
