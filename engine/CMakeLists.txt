@@ -52,22 +52,39 @@ if(Q4_HIP_COMPILE_JOBS GREATER 0)
   set_property(GLOBAL APPEND PROPERTY JOB_POOLS "hip_compile=${Q4_HIP_COMPILE_JOBS}")
 endif()
 
-# Help CMake locate amd_comgr when ROCM_PATH doesn't symlink it directly
-if(NOT DEFINED amd_comgr_DIR)
-  file(GLOB _comgr_candidates "/nix/store/*-rocm-comgr-*/lib/cmake/amd_comgr")
-  if(_comgr_candidates)
-    list(GET _comgr_candidates 0 _comgr_first)
-    set(amd_comgr_DIR "${_comgr_first}" CACHE PATH "amd_comgr CMake dir")
-  endif()
-endif()
-if(NOT DEFINED GPU_TARGETS)
-  set(GPU_TARGETS "${Q4_HIP_ARCH}" CACHE STRING "AMD GPU targets for hip-config")
-endif()
-find_package(hip CONFIG REQUIRED)
-find_package(Threads REQUIRED)
+option(Q4_USE_KFD "Use zero-ROCm direct /dev/kfd + HSA AQL runtime (libq4_kfd.a) instead of libamdhip64" OFF)
 
+if(Q4_USE_KFD)
+  # Strip libamdhip64 & ROCm lib directories implicitly injected by CMake's HIP language detector.
+  list(FILTER CMAKE_HIP_IMPLICIT_LINK_LIBRARIES EXCLUDE REGEX "amdhip64")
+  list(FILTER CMAKE_HIP_IMPLICIT_LINK_DIRECTORIES EXCLUDE REGEX "rocm|clr|hip")
+  set(CMAKE_HIP_RUNTIME_LIBRARY NONE)
+endif()
+
+find_package(Threads REQUIRED)
 find_library(ZSTD_LIBRARY NAMES zstd libzstd REQUIRED)
 find_path(ZSTD_INCLUDE_DIR zstd.h REQUIRED)
+
+if(NOT Q4_USE_KFD)
+  # Help CMake locate amd_comgr when ROCM_PATH doesn't symlink it directly
+  if(NOT DEFINED amd_comgr_DIR)
+    file(GLOB _comgr_candidates "/nix/store/*-rocm-comgr-*/lib/cmake/amd_comgr")
+    if(_comgr_candidates)
+      list(GET _comgr_candidates 0 _comgr_first)
+      set(amd_comgr_DIR "${_comgr_first}" CACHE PATH "amd_comgr CMake dir")
+    endif()
+  endif()
+  if(NOT DEFINED GPU_TARGETS)
+    set(GPU_TARGETS "${Q4_HIP_ARCH}" CACHE STRING "AMD GPU targets for hip-config")
+  endif()
+  find_package(hip CONFIG REQUIRED)
+else()
+  find_path(Q4_HIP_INCLUDE_DIR hip/hip_runtime_api.h
+    HINTS "$ENV{HIP_PATH}/include" "$ENV{ROCM_PATH}/include"
+    REQUIRED
+  )
+  message(STATUS "Direct /dev/kfd + HSA AQL runtime enabled (Q4_USE_KFD=ON, headers=${Q4_HIP_INCLUDE_DIR})")
+endif()
 
 add_compile_definitions(
   STRATA_USE_HIP=1
@@ -89,7 +106,27 @@ target_compile_options(q4_hip_rt INTERFACE
   "$<$<COMPILE_LANGUAGE:CXX>:-include;${Q4_FORCE_HIP}>"
   "$<$<COMPILE_LANGUAGE:HIP>:-include;${Q4_FORCE_HIP};-w>"
 )
-target_link_libraries(q4_hip_rt INTERFACE hip::host)
+if(Q4_USE_KFD)
+  set_source_files_properties(src/kfd/kfd_blit.cu PROPERTIES LANGUAGE HIP)
+  add_library(q4_kfd STATIC
+    src/kfd/kfd_device.cpp
+    src/kfd/kfd_elf.cpp
+    src/kfd/kfd_queue.cpp
+    src/kfd/kfd_graph.cpp
+    src/kfd/kfd_hip_api.cpp
+    src/kfd/kfd_blit.cu
+  )
+  if(Q4_HIP_COMPILE_JOBS GREATER 0)
+    set_target_properties(q4_kfd PROPERTIES JOB_POOL_COMPILE hip_compile)
+  endif()
+  target_compile_definitions(q4_kfd PUBLIC __HIP_PLATFORM_AMD__=1)
+  target_include_directories(q4_kfd PUBLIC "${Q4_HIP_INCLUDE_DIR}" PRIVATE "${ZSTD_INCLUDE_DIR}")
+  target_compile_options(q4_kfd PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:-w>")
+  target_link_libraries(q4_kfd PUBLIC "${ZSTD_LIBRARY}" Threads::Threads)
+  target_link_libraries(q4_hip_rt INTERFACE q4_kfd)
+else()
+  target_link_libraries(q4_hip_rt INTERFACE hip::host)
+endif()
 
 # --- CPU core: container reader, S_K codecs, GGUF/PLE direct IO, suffix drafter, vision CPU ---
 set_source_files_properties(src/artifact/gguf_reader.cpp PROPERTIES COMPILE_DEFINITIONS STRATA_GGUF_MAIN_DISABLED)
@@ -179,6 +216,9 @@ target_link_libraries(q4_gpu PUBLIC q4_core q4_pool q4_hip_rt)
 add_executable(qwen4-engine src/q4lite/q4_main.cpp)
 target_compile_definitions(qwen4-engine PRIVATE Q4LITE_VERSION="${PROJECT_VERSION}")
 target_link_libraries(qwen4-engine PRIVATE q4_gpu)
+if(Q4_USE_KFD)
+  set_target_properties(qwen4-engine PROPERTIES LINKER_LANGUAGE CXX)
+endif()
 
 include(GNUInstallDirs)
 install(TARGETS qwen4-engine
@@ -197,6 +237,9 @@ if(BUILD_TESTING)
 
   add_executable(q4_mem_pool_test tests/q4lite/q4_mem_pool_test.cpp)
   target_link_libraries(q4_mem_pool_test PRIVATE q4_pool)
+  if(Q4_USE_KFD)
+    set_target_properties(q4_mem_pool_test PROPERTIES LINKER_LANGUAGE CXX)
+  endif()
   add_test(NAME q4_mem_pool_test COMMAND q4_mem_pool_test)
   set_tests_properties(q4_mem_pool_test PROPERTIES LABELS "gpu")
 endif()
