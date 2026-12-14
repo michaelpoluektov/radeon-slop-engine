@@ -107,6 +107,7 @@ hipError_t hipLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void**
     q4kfd::Stream* s = rt.resolve_stream(stream);
     if (!s) return q4kfd::set_error(hipErrorInvalidValue);
 
+    const bool in_conc = rt.concurrent_enabled && (s->concurrent_depth > 0);
     if (s->capture_graph) {
         q4kfd::GraphNode nd;
         nd.kind = q4kfd::GraphNode::Kernel;
@@ -114,6 +115,8 @@ hipError_t hipLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void**
         nd.grid = gridDim;
         nd.block = blockDim;
         nd.shmem = sharedMemBytes;
+        nd.no_barrier = in_conc && !s->concurrent_first;
+        if (in_conc) s->concurrent_first = false;
         nd.kernarg_bytes.resize(ki->kernarg_size);
         if (ki->kernarg_size > 0) {
             q4kfd::Runtime::pack_kernargs(*ki, gridDim, blockDim, args, sharedMemBytes, nd.kernarg_bytes.data());
@@ -141,10 +144,18 @@ hipError_t hipLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void**
     const auto pkt = q4kfd::Runtime::make_dispatch_pkt(*ki, gridDim, blockDim, sharedMemBytes,
                                                        reinterpret_cast<uint64_t>(ka));
     const uint16_t dims = (gridDim.z > 1 || blockDim.z > 1) ? 3u : ((gridDim.y > 1 || blockDim.y > 1) ? 2u : 1u);
-    const uint16_t acq = s->need_sys_acquire ? q4kfd::HSA_FENCE_SYSTEM : q4kfd::HSA_FENCE_AGENT;
-    s->need_sys_acquire = false;
-    const uint16_t hdr = q4kfd::make_aql_header(q4kfd::HSA_PKT_KERNEL_DISPATCH, true, acq, q4kfd::HSA_FENCE_AGENT);
-    rt.submit_raw_packet(s, &pkt, hdr, dims, true);
+    const bool no_barrier = in_conc && !s->concurrent_first;
+    if (in_conc) s->concurrent_first = false;
+    const uint16_t acq = no_barrier ? q4kfd::HSA_FENCE_NONE
+                                    : (s->need_sys_acquire ? q4kfd::HSA_FENCE_SYSTEM : q4kfd::HSA_FENCE_AGENT);
+    if (!no_barrier) s->need_sys_acquire = false;
+    const uint16_t hdr = q4kfd::make_aql_header(q4kfd::HSA_PKT_KERNEL_DISPATCH, !no_barrier, acq, q4kfd::HSA_FENCE_AGENT);
+    if (in_conc) {
+        s->concurrent_last_idx = rt.submit_raw_packet(s, &pkt, hdr, dims, false);
+        s->concurrent_dirty_db = true;
+    } else {
+        rt.submit_raw_packet(s, &pkt, hdr, dims, true);
+    }
     return hipSuccess;
 }
 

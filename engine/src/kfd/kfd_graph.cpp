@@ -157,9 +157,11 @@ hipError_t Runtime::instantiate_graph(Graph* g, GraphExec** out_exec) {
                                                          reinterpret_cast<uint64_t>(dst));
             const uint16_t dims = (nd.grid.z > 1 || nd.block.z > 1) ? 3u : ((nd.grid.y > 1 || nd.block.y > 1) ? 2u : 1u);
             pkt.setup = dims;
-            // First packet of each AQL batch acquires at SYSTEM scope (sees host writes); subsequent packets keep 2 MiB GL2 warm at AGENT scope.
-            pkt.header = make_aql_header(HSA_PKT_KERNEL_DISPATCH, true,
-                                         is_batch_first ? HSA_FENCE_SYSTEM : HSA_FENCE_AGENT,
+            // First packet of each AQL batch acquires at SYSTEM scope (sees host writes); subsequent packets keep 2 MiB GL2 warm at AGENT scope
+            // (or BARRIER=0 / ACQ=NONE inside a concurrent dispatch group).
+            const bool no_bar = (!is_batch_first) && nd.no_barrier;
+            pkt.header = make_aql_header(HSA_PKT_KERNEL_DISPATCH, !no_bar,
+                                         is_batch_first ? HSA_FENCE_SYSTEM : (no_bar ? HSA_FENCE_NONE : HSA_FENCE_AGENT),
                                          HSA_FENCE_AGENT);
             ge->pkts.push_back(pkt);
             ge->pkt_kernarg_offsets.push_back(static_cast<uint32_t>(ka_off));
@@ -200,19 +202,27 @@ hipError_t Runtime::launch_graph(GraphExec* ge, Stream* s) {
         if (seg.kind == AqlReplaySegment::AqlBatch) {
             size_t done = 0;
             bool first_emitted = true;
+            bool promote_barrier = false;
             while (done < seg.pkt_count) {
                 const size_t chunk = std::min(seg.pkt_count - done, max_chunk);
                 uint64_t last_idx = 0;
                 size_t emitted = 0;
                 for (size_t i = 0; i < chunk; ++i) {
                     const size_t pidx = seg.pkt_offset + done + i;
-                    if (pidx < ge->pkt_enabled.size() && !ge->pkt_enabled[pidx]) continue;
                     const HsaKernelDispatchPkt& pkt = ge->pkts[pidx];
+                    if (pidx < ge->pkt_enabled.size() && !ge->pkt_enabled[pidx]) {
+                        if (pkt.header & (1u << 8)) promote_barrier = true;
+                        continue;
+                    }
                     uint16_t hdr = pkt.header;
                     if (first_emitted) {
                         hdr = make_aql_header(HSA_PKT_KERNEL_DISPATCH, true, HSA_FENCE_SYSTEM, HSA_FENCE_AGENT);
                         s->need_sys_acquire = false;
                         first_emitted = false;
+                        promote_barrier = false;
+                    } else if (promote_barrier) {
+                        hdr = make_aql_header(HSA_PKT_KERNEL_DISPATCH, true, HSA_FENCE_AGENT, HSA_FENCE_AGENT);
+                        promote_barrier = false;
                     }
                     last_idx = submit_raw_packet(s, &pkt, hdr, pkt.setup, false);
                     ++emitted;
@@ -529,6 +539,34 @@ hipError_t q4_kfd_graph_set_kernel_enabled(hipGraphExec_t exec, size_t pkt_idx, 
     std::lock_guard<std::mutex> lk(rt.mu);
     ge->pkt_enabled[pkt_idx] = enabled ? 1u : 0u;
     return hipSuccess;
+}
+
+void q4_kfd_stream_begin_concurrent(hipStream_t stream) {
+    auto& rt = q4kfd::Runtime::get();
+    std::lock_guard<std::mutex> lk(rt.mu);
+    q4kfd::Stream* s = rt.resolve_stream(stream);
+    if (!s) return;
+    if (s->concurrent_depth == 0) {
+        s->concurrent_first = true;
+        s->concurrent_dirty_db = false;
+    }
+    ++s->concurrent_depth;
+}
+
+void q4_kfd_stream_end_concurrent(hipStream_t stream) {
+    auto& rt = q4kfd::Runtime::get();
+    std::lock_guard<std::mutex> lk(rt.mu);
+    q4kfd::Stream* s = rt.resolve_stream(stream);
+    if (!s || s->concurrent_depth <= 0) return;
+    --s->concurrent_depth;
+    if (s->concurrent_depth == 0) {
+        if (s->concurrent_dirty_db && s->doorbell) {
+            std::atomic_thread_fence(std::memory_order_release);
+            *s->doorbell = s->concurrent_last_idx;
+            s->concurrent_dirty_db = false;
+        }
+        s->concurrent_first = true;
+    }
 }
 
 }  // extern "C"

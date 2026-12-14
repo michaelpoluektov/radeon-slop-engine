@@ -347,6 +347,9 @@ void tc8_v3_launch_codes(const GroupWork& w, const uint8_t* sec4, const ExpertDe
                          const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, int I,
                          int sub_stride, unsigned mask, const int* code_cnt,
                          const int8_t* x1, const float* xs, uint16_t* out_b, cudaStream_t s) {
+    // All codec/bucket dispatches in one phase read read-only inputs and write strictly disjoint perm rows:
+    // overlap them on the KFD AQL queue (BARRIER=0) to eliminate inter-codec/bucket GPU pipeline drains.
+    q4kfd::ConcurrentScope conc(s);
     auto go = [&](auto cc) {
         constexpr int C = decltype(cc)::value;
         const int cnt_c = code_cnt ? code_cnt[C] : w.n_exp;
@@ -378,17 +381,18 @@ bool tc8_v3_moe_bf16(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
     if (static_cast<size_t>(P) * static_cast<size_t>(I) > w.x_cap || static_cast<size_t>(N) * static_cast<size_t>(D) > w.x_cap)
         return false;
 
-    // 1) Route pairs by expert -> w.perm, w.exp_start, w.exp_cnt
-    k_route_rdna23<<<1, 256, 0, s>>>(d_idx, P, w.n_exp, nullptr, 0, nullptr, w.perm, w.tile_e, w.tile_j,
-                                     w.exp_start, w.exp_cnt, w.ntiles, nullptr, nullptr, 0, nullptr, nullptr, 64);
-
-    // 2) Quantize d_xr [N, D] -> w.xh, w.xs (1-slice INT8), or reuse dense_gemm's pre-quantized I.xr!
+    // 1+2) Route pairs by expert -> w.perm/exp_start/exp_cnt concurrently with d_xr INT8 quant (disjoint outputs).
     const int8_t* gu_x1 = pre_x1;
     const float* gu_xs = pre_xs;
-    if (!gu_x1 || !gu_xs) {
-        if (!tc8_split(w, d_xr, static_cast<size_t>(N), D, 1, s)) return false;
-        gu_x1 = reinterpret_cast<const int8_t*>(w.xh);
-        gu_xs = w.xs;
+    {
+        q4kfd::ConcurrentScope conc(s, (!gu_x1 || !gu_xs));
+        k_route_rdna23<<<1, 256, 0, s>>>(d_idx, P, w.n_exp, nullptr, 0, nullptr, w.perm, w.tile_e, w.tile_j,
+                                         w.exp_start, w.exp_cnt, w.ntiles, nullptr, nullptr, 0, nullptr, nullptr, 64);
+        if (!gu_x1 || !gu_xs) {
+            if (!tc8_split(w, d_xr, static_cast<size_t>(N), D, 1, s)) return false;
+            gu_x1 = reinterpret_cast<const int8_t*>(w.xh);
+            gu_xs = w.xs;
+        }
     }
 
     // 3) Build 4-bucket lists for W_gu + launch fused Gate+Up SwiGLU -> d_act_bf16 [P, I]

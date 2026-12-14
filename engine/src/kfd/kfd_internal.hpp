@@ -201,6 +201,7 @@ struct GraphNode {
     dim3 grid{};
     dim3 block{};
     size_t shmem = 0;
+    bool no_barrier = false;
     std::vector<uint8_t> kernarg_bytes;
     // Fallback unpinned host copy/set payload (only if unpinned memory was captured)
     void* dst = nullptr;
@@ -283,6 +284,11 @@ struct Stream {
     uint64_t sync_epoch = 0;
     // Graph capture state
     Graph* capture_graph = nullptr;
+    // Barrier-free concurrent AQL dispatch scope state
+    int concurrent_depth = 0;
+    bool concurrent_first = true;
+    bool concurrent_dirty_db = false;
+    uint64_t concurrent_last_idx = 0;
 };
 
 // --- Singleton KFD Runtime ---
@@ -291,6 +297,7 @@ struct Runtime {
     std::mutex mu;
     bool initialized = false;
     bool destroyed = false;
+    bool concurrent_enabled = true;
     int kfd_fd = -1;
     int drm_fd = -1;
     uint32_t gpu_id = 0;

@@ -203,6 +203,11 @@ bool Runtime::ensure_scratch(Stream* s, uint32_t priv_bytes_per_lane) {
 uint64_t Runtime::submit_raw_packet(Stream* s, const void* pkt64, uint16_t hdr, uint16_t setup, bool ring_db) {
     const uint64_t idx = s->q->write_dispatch_id;
     while (idx - __atomic_load_n(&s->q->read_dispatch_id, __ATOMIC_ACQUIRE) >= s->ring_packets - 1u) {
+        if (s->concurrent_dirty_db && s->doorbell) {
+            std::atomic_thread_fence(std::memory_order_release);
+            *s->doorbell = s->concurrent_last_idx;
+            s->concurrent_dirty_db = false;
+        }
         std::this_thread::yield();
     }
     uint8_t* slot = s->ring + (idx & (s->ring_packets - 1u)) * 64u;
@@ -211,6 +216,7 @@ uint64_t Runtime::submit_raw_packet(Stream* s, const void* pkt64, uint16_t hdr, 
     const uint32_t full_hdr = static_cast<uint32_t>(hdr) | (static_cast<uint32_t>(setup) << 16);
     __atomic_store_n(reinterpret_cast<uint32_t*>(slot), full_hdr, __ATOMIC_RELEASE);
     if (ring_db) {
+        s->concurrent_dirty_db = false;
         std::atomic_thread_fence(std::memory_order_release);
         *s->doorbell = idx;
     }
@@ -219,6 +225,11 @@ uint64_t Runtime::submit_raw_packet(Stream* s, const void* pkt64, uint16_t hdr, 
 
 void Runtime::sync_stream(Stream* s) {
     if (!s || !s->q) return;
+    if (s->concurrent_dirty_db && s->doorbell) {
+        std::atomic_thread_fence(std::memory_order_release);
+        *s->doorbell = s->concurrent_last_idx;
+        s->concurrent_dirty_db = false;
+    }
     AmdSignal* sig = s->sync_sig ? s->sync_sig : alloc_signal();
     sig->kind = 1;
     sig->event_mailbox_ptr = s->sync_event_mailbox;
@@ -236,6 +247,7 @@ void Runtime::sync_stream(Stream* s) {
     s->kernarg_cursor = 0;
     s->stage_cursor = 0;
     s->need_sys_acquire = true;
+    s->concurrent_first = true;
 }
 
 void Runtime::sync_all_streams() {

@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
@@ -257,6 +258,11 @@ bool Runtime::ensure_init() {
     if (!kfd_alloc(kMaxSignals * sizeof(AmdSignal), sig_flags, true, signal_pool)) {
         std::fprintf(stderr, "[q4kfd] signal pool alloc failed\n");
         return false;
+    }
+
+    // Optional kill-switch for AQL BARRIER=0 concurrent dispatch (default ON).
+    if (const char* env_c = std::getenv("STRATA_KFD_CONCURRENT")) {
+        concurrent_enabled = (env_c[0] != '0');
     }
 
     initialized = true;

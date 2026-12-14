@@ -191,6 +191,41 @@ int main() {
     CHECK(std::fabs(s1_val - 77.0f) < 1e-4f);  // 7*1 + 7*10 = 77
     CHECK(hipGraphExecDestroy(ge_sub) == hipSuccess);
 
+    // 4. Barrier-free concurrent AQL dispatch scope (both eager and captured graph + disabled-packet barrier promotion).
+    CHECK(hipMemset(slot0_sub, 0, kN * sizeof(float)) == hipSuccess);
+    CHECK(hipMemset(slot1_sub, 0, kN * sizeof(float)) == hipSuccess);
+    {
+        q4kfd::ConcurrentScope conc(s);
+        k_scale_add_grid<<<2, 64, 0, s>>>(d_in_a, slot0_sub, 2u, kN);
+        k_scale_add_grid<<<2, 64, 0, s>>>(d_in_b, slot1_sub, 3u, kN);
+    }
+    k_add_bias<<<2, 64, 0, s>>>(slot0_sub, 5u, kN);
+    k_add_bias<<<2, 64, 0, s>>>(slot1_sub, 7u, kN);
+    CHECK(hipStreamSynchronize(s) == hipSuccess);
+    CHECK(hipMemcpy(h_out.data(), slot0_sub, kN * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+    for (uint32_t i = 0; i < kN; ++i) CHECK(std::fabs(h_out[i] - (h_a[i] * 2.0f + 2.0f + 5.0f)) < 1e-4f);
+    CHECK(hipMemcpy(h_out.data(), slot1_sub, kN * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+    for (uint32_t i = 0; i < kN; ++i) CHECK(std::fabs(h_out[i] - (h_b[i] * 3.0f + 2.0f + 7.0f)) < 1e-4f);
+
+    hipGraph_t g_conc = nullptr;
+    hipGraphExec_t ge_conc = nullptr;
+    CHECK(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal) == hipSuccess);
+    {
+        q4kfd::ConcurrentScope conc(s);
+        k_scale_add_grid<<<2, 64, 0, s>>>(d_in_a, slot0_sub, 4u, kN);
+        k_scale_add_grid<<<2, 64, 0, s>>>(d_in_b, slot1_sub, 6u, kN);
+    }
+    k_add_bias<<<2, 64, 0, s>>>(slot1_sub, 9u, kN);
+    CHECK(hipStreamEndCapture(s, &g_conc) == hipSuccess);
+    CHECK(hipGraphInstantiate(&ge_conc, g_conc, nullptr, nullptr, 0) == hipSuccess);
+    CHECK(hipGraphDestroy(g_conc) == hipSuccess);
+    CHECK(q4_kfd_graph_set_kernel_enabled(ge_conc, 0, 0) == hipSuccess);  // promote barrier from disabled pkt 0 -> pkt 1
+    CHECK(hipGraphLaunch(ge_conc, s) == hipSuccess);
+    CHECK(hipStreamSynchronize(s) == hipSuccess);
+    CHECK(hipMemcpy(h_out.data(), slot1_sub, kN * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+    for (uint32_t i = 0; i < kN; ++i) CHECK(std::fabs(h_out[i] - (h_b[i] * 6.0f + 2.0f + 9.0f)) < 1e-4f);
+    CHECK(hipGraphExecDestroy(ge_conc) == hipSuccess);
+
     CHECK(hipFree(d_arena) == hipSuccess);
     CHECK(hipFree(d_in_b) == hipSuccess);
     CHECK(hipFree(d_in_a) == hipSuccess);

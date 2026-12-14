@@ -9,6 +9,7 @@
 #include "q4_moe.hpp"
 #include "q4_halo.hpp"
 #include "q4_prefill.hpp"
+#include "q4/kfd_replay.hpp"
 #include "q4/mem_pool.hpp"
 #include "q4/runtime_config.hpp"
 #include "strata/core/q4_arch_switch.hpp"

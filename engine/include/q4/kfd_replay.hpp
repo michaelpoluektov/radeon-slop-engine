@@ -80,6 +80,12 @@ hipError_t q4_kfd_graph_patch_kernel_grid(hipGraphExec_t exec, size_t pkt_idx,
 // during replay without re-capturing the graph).
 hipError_t q4_kfd_graph_set_kernel_enabled(hipGraphExec_t exec, size_t pkt_idx, int enabled);
 
+// Mark a group of independent kernel launches on `stream` for barrier-free concurrent
+// HSA AQL execution (packets 2..K emit BARRIER=0, acq=NONE; works in both eager and
+// captured AQL graph replay, with a single batched doorbell ring on end).
+void q4_kfd_stream_begin_concurrent(hipStream_t stream);
+void q4_kfd_stream_end_concurrent(hipStream_t stream);
+
 #else  // !Q4_USE_KFD (ROCm fallback stubs)
 
 static inline int q4_kfd_replay_available(void) { return 0; }
@@ -127,9 +133,26 @@ static inline hipError_t q4_kfd_graph_patch_kernel_grid(hipGraphExec_t, size_t, 
 static inline hipError_t q4_kfd_graph_set_kernel_enabled(hipGraphExec_t, size_t, int) {
     return hipErrorNotSupported;
 }
+static inline void q4_kfd_stream_begin_concurrent(hipStream_t) {}
+static inline void q4_kfd_stream_end_concurrent(hipStream_t) {}
 
 #endif  // Q4_USE_KFD
 
 #ifdef __cplusplus
 }
+
+namespace q4kfd {
+struct ConcurrentScope {
+    hipStream_t s;
+    bool active;
+    explicit ConcurrentScope(hipStream_t stream, bool enable = true) : s(stream), active(enable) {
+        if (active) q4_kfd_stream_begin_concurrent(s);
+    }
+    ~ConcurrentScope() {
+        if (active) q4_kfd_stream_end_concurrent(s);
+    }
+    ConcurrentScope(const ConcurrentScope&) = delete;
+    ConcurrentScope& operator=(const ConcurrentScope&) = delete;
+};
+}  // namespace q4kfd
 #endif
