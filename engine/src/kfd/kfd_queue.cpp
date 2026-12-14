@@ -120,6 +120,10 @@ Stream* Runtime::create_stream() {
     std::memset(s->sync_sig, 0, sizeof(AmdSignal));
     s->sync_sig->kind = 1;
     s->sync_sig->value = 1;
+    if (create_kfd_signal_event(s->sync_sig, s->sync_event_id)) {
+        s->sync_event_mailbox = s->sync_sig->event_mailbox_ptr;
+        s->sync_event_trigger = s->sync_sig->event_id;
+    }
     register_va_range(s->stage_mem);
     live_streams.push_back(s);
     return s;
@@ -135,6 +139,8 @@ void Runtime::destroy_stream(Stream* s) {
         (void)ioctl(kfd_fd, AMDKFD_IOC_DESTROY_QUEUE, &dq);
         s->queue_id = 0xffffffffu;
     }
+    destroy_kfd_event(s->sync_event_id);
+    s->sync_event_id = 0;
     unregister_va_range(s->stage_mem.va);
     kfd_free(s->scratch_mem);
     kfd_free(s->stage_mem);
@@ -210,8 +216,8 @@ void Runtime::sync_stream(Stream* s) {
     if (!s || !s->q) return;
     AmdSignal* sig = s->sync_sig ? s->sync_sig : alloc_signal();
     sig->kind = 1;
-    sig->event_mailbox_ptr = 0;
-    sig->event_id = 0;
+    sig->event_mailbox_ptr = s->sync_event_mailbox;
+    sig->event_id = s->sync_event_trigger;
     __atomic_store_n(&sig->value, 1, __ATOMIC_RELEASE);
 
     HsaBarrierAndPkt bp{};
@@ -221,6 +227,7 @@ void Runtime::sync_stream(Stream* s) {
     wait_signal(sig, s->sync_event_id);
 
     // Queue is idle: safe to reclaim per-stream kernarg & H2D staging rings and mark system acquire for next host-visible write.
+    ++s->sync_epoch;
     s->kernarg_cursor = 0;
     s->stage_cursor = 0;
     s->need_sys_acquire = true;

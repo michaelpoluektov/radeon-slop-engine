@@ -664,6 +664,10 @@ hipError_t hipGraphInstantiateWithFlags(hipGraphExec_t* pGraphExec, hipGraph_t g
     return hipSuccess;
 }
 
+hipError_t hipGraphInstantiate(hipGraphExec_t* pGraphExec, hipGraph_t graph, hipGraphNode_t*, char*, size_t) {
+    return hipGraphInstantiateWithFlags(pGraphExec, graph, 0ULL);
+}
+
 hipError_t hipGraphLaunch(hipGraphExec_t graphExec, hipStream_t stream) {
     if (!graphExec) return q4kfd::set_error(hipErrorInvalidValue);
     auto& rt = q4kfd::Runtime::get();

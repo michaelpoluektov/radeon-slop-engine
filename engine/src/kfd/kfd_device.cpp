@@ -91,6 +91,8 @@ Runtime::~Runtime() {
             (void)ioctl(kfd_fd, AMDKFD_IOC_DESTROY_QUEUE, &dq);
             s->queue_id = 0xffffffffu;
         }
+        destroy_kfd_event(s->sync_event_id);
+        s->sync_event_id = 0;
         kfd_free(s->scratch_mem);
         kfd_free(s->stage_mem);
         kfd_free(s->kernarg_mem);
@@ -373,17 +375,54 @@ AmdSignal* Runtime::alloc_signal() {
     return s;
 }
 
-bool Runtime::create_kfd_signal_event(AmdSignal*, uint32_t& out_event_id) {
+bool Runtime::create_kfd_signal_event(AmdSignal* sig, uint32_t& out_event_id) {
     out_event_id = 0;
-    return false;
+    if (!sig || kfd_fd < 0) return false;
+    if (!event_page_ready) {
+        const uint32_t ep_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
+                                  KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT |
+                                  KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
+        const size_t ep_bytes = static_cast<size_t>(KFD_SIGNAL_EVENT_LIMIT) * sizeof(uint64_t);
+        if (!kfd_alloc(ep_bytes, ep_flags, true, event_page)) {
+            return false;
+        }
+        std::memset(event_page.va, 0, event_page.size);
+        event_page_ready = true;
+    }
+
+    struct kfd_ioctl_create_event_args ce{};
+    ce.event_page_offset = event_page_registered ? 0ULL : event_page.handle;
+    ce.event_type = KFD_IOC_EVENT_SIGNAL;
+    ce.auto_reset = 1;
+    ce.node_id = gpu_id;
+    if (ioctl(kfd_fd, AMDKFD_IOC_CREATE_EVENT, &ce) != 0) {
+        return false;
+    }
+    event_page_registered = true;
+    if (ce.event_slot_index >= KFD_SIGNAL_EVENT_LIMIT) {
+        destroy_kfd_event(ce.event_id);
+        return false;
+    }
+    sig->event_mailbox_ptr = reinterpret_cast<uint64_t>(event_page.va) +
+                             static_cast<uint64_t>(ce.event_slot_index) * sizeof(uint64_t);
+    sig->event_id = ce.event_trigger_data;
+    out_event_id = ce.event_id;
+    return true;
 }
 
-void Runtime::destroy_kfd_event(uint32_t) {}
+void Runtime::destroy_kfd_event(uint32_t event_id) {
+    if (event_id == 0 || kfd_fd < 0) return;
+    struct kfd_ioctl_destroy_event_args de{event_id, 0};
+    (void)ioctl(kfd_fd, AMDKFD_IOC_DESTROY_EVENT, &de);
+}
 
-void Runtime::wait_signal(AmdSignal* sig, uint32_t) {
+void Runtime::wait_signal(AmdSignal* sig, uint32_t event_id) {
     if (!sig) return;
-    // Fast spin (~200 us) for decode latency, then low-CPU 50 us sleep for long prefills.
-    constexpr int kFastSpins = 20000;
+    // Hybrid wait: short spin (~40-60 us on Zen 4) for tiny micro-kernels, then hardware-interrupt
+    // AMDKFD_IOC_WAIT_EVENTS sleep (0% CPU, <15 us GPU-IRQ wakeup, immune to CPU-contention timer jitter).
+    // Ordering guarantee: CP decrements sig->value to 0 BEFORE raising the IH interrupt, so consuming
+    // any stale auto-reset event and re-checking sig->value in the loop is race-free.
+    constexpr int kFastSpins = 4000;
     int spin = 0;
     while (__atomic_load_n(&sig->value, __ATOMIC_ACQUIRE) > 0) {
         if (spin < kFastSpins) {
@@ -391,8 +430,25 @@ void Runtime::wait_signal(AmdSignal* sig, uint32_t) {
 #if defined(__x86_64__)
             __builtin_ia32_pause();
 #endif
+        } else if (event_id != 0 && kfd_fd >= 0) {
+            struct kfd_event_data ed{};
+            ed.event_id = event_id;
+            struct kfd_ioctl_wait_events_args wa{};
+            wa.events_ptr = reinterpret_cast<uint64_t>(&ed);
+            wa.num_events = 1;
+            wa.wait_for_all = 1;
+            wa.timeout = 50;  // 50 ms bounded safety cap; GPU IRQ wakes immediately
+            const int r = ioctl(kfd_fd, AMDKFD_IOC_WAIT_EVENTS, &wa);
+            if (r != 0) {
+                if (errno == EINTR) continue;
+                struct timespec ts{0, 50000};
+                nanosleep(&ts, nullptr);
+            } else if (wa.wait_result == KFD_IOC_WAIT_RESULT_FAIL) {
+                struct timespec ts{0, 50000};
+                nanosleep(&ts, nullptr);
+            }
         } else {
-            struct timespec ts{0, 50000};  // 50 us
+            struct timespec ts{0, 50000};  // 50 us fallback when no KFD event is attached
             nanosleep(&ts, nullptr);
         }
     }

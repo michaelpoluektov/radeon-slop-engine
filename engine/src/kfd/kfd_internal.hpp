@@ -231,12 +231,29 @@ struct AqlReplaySegment {
     int memset_val = 0;
 };
 
+struct PatchSite {
+    uint32_t slab_offset = 0;
+    uint64_t delta = 0;
+};
+
+struct PatchBinding {
+    uint32_t value_bytes = 0;
+    bool is_ptr_range = false;
+    std::vector<PatchSite> sites;
+};
+
 struct GraphExec {
     std::vector<HsaKernelDispatchPkt> pkts;
     std::vector<uint32_t> pkt_kernarg_offsets;  // byte offset of each packet's kernargs inside kernarg_slab
+    std::vector<const KernelInfo*> pkt_kernels;
+    std::vector<uint8_t> pkt_enabled;
     std::vector<AqlReplaySegment> segments;
+    std::vector<PatchBinding> bindings;
     KfdAlloc kernarg_slab;
     uint32_t max_private_fixed = 0;
+    Stream* last_stream = nullptr;
+    uint64_t last_launch_epoch = 0;
+    bool launched_once = false;
 };
 
 struct Stream {
@@ -258,9 +275,12 @@ struct Stream {
     size_t stage_cursor = 0;
     size_t stage_size = 4u << 20;    // 4 MiB coherent H2D/D2H staging ring
     bool need_sys_acquire = true;
-    // Dedicated sync signal + optional KFD interrupt event for blocking wait
+    // Dedicated sync signal + KFD interrupt event for hybrid spin/wait_events blocking
     AmdSignal* sync_sig = nullptr;
+    uint64_t sync_event_mailbox = 0;
+    uint32_t sync_event_trigger = 0;
     uint32_t sync_event_id = 0;
+    uint64_t sync_epoch = 0;
     // Graph capture state
     Graph* capture_graph = nullptr;
 };
@@ -298,9 +318,10 @@ struct Runtime {
     size_t signal_next = 0;
     static constexpr size_t kMaxSignals = 4096;
 
-    // Optional KFD interrupt event page (4096 x uint64_t = 32 KiB)
+    // KFD interrupt event page (4096 x uint64_t = 32 KiB) for AMDKFD_IOC_WAIT_EVENTS
     KfdAlloc event_page;
     bool event_page_ready = false;
+    bool event_page_registered = false;
 
     Stream* default_stream = nullptr;
     std::vector<Stream*> live_streams;
@@ -353,6 +374,7 @@ struct Runtime {
     hipError_t end_capture(Stream* s, Graph** out_graph);
     hipError_t instantiate_graph(Graph* g, GraphExec** out_exec);
     hipError_t launch_graph(GraphExec* ge, Stream* s);
+    void quiesce_graph_for_patch(GraphExec* ge);
     void destroy_graph_exec(GraphExec* ge);
 };
 

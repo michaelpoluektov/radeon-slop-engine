@@ -1,5 +1,9 @@
-// engine/src/kfd/kfd_graph.cpp - Multi-stream fork-join graph capture, DAG linearization, and single-doorbell AQL replay.
+// engine/src/kfd/kfd_graph.cpp - Multi-stream fork-join graph capture, DAG linearization, single-doorbell AQL replay, and parameterized kernarg patching.
 #include "kfd_internal.hpp"
+#ifndef Q4_USE_KFD
+#define Q4_USE_KFD 1
+#endif
+#include "q4/kfd_replay.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -126,6 +130,8 @@ hipError_t Runtime::instantiate_graph(Graph* g, GraphExec** out_exec) {
 
     ge->pkts.reserve(kernel_count);
     ge->pkt_kernarg_offsets.reserve(kernel_count);
+    ge->pkt_kernels.reserve(kernel_count);
+    ge->pkt_enabled.reserve(kernel_count);
 
     // Second pass: pre-bake 64-byte AQL packets and group contiguous kernel runs into AqlBatch segments.
     size_t ka_off = 0;
@@ -157,6 +163,8 @@ hipError_t Runtime::instantiate_graph(Graph* g, GraphExec** out_exec) {
                                          HSA_FENCE_AGENT);
             ge->pkts.push_back(pkt);
             ge->pkt_kernarg_offsets.push_back(static_cast<uint32_t>(ka_off));
+            ge->pkt_kernels.push_back(nd.kinfo);
+            ge->pkt_enabled.push_back(1u);
             ge->segments.back().pkt_count += 1;
             ka_off += nd.kernarg_bytes.size();
         } else if (nd.kind == GraphNode::HostCopy) {
@@ -190,20 +198,28 @@ hipError_t Runtime::launch_graph(GraphExec* ge, Stream* s) {
     for (const AqlReplaySegment& seg : ge->segments) {
         if (seg.kind == AqlReplaySegment::AqlBatch) {
             size_t done = 0;
+            bool first_emitted = true;
             while (done < seg.pkt_count) {
                 const size_t chunk = std::min(seg.pkt_count - done, max_chunk);
                 uint64_t last_idx = 0;
+                size_t emitted = 0;
                 for (size_t i = 0; i < chunk; ++i) {
-                    const HsaKernelDispatchPkt& pkt = ge->pkts[seg.pkt_offset + done + i];
+                    const size_t pidx = seg.pkt_offset + done + i;
+                    if (pidx < ge->pkt_enabled.size() && !ge->pkt_enabled[pidx]) continue;
+                    const HsaKernelDispatchPkt& pkt = ge->pkts[pidx];
                     uint16_t hdr = pkt.header;
-                    if (done == 0 && i == 0 && s->need_sys_acquire) {
+                    if (first_emitted) {
                         hdr = make_aql_header(HSA_PKT_KERNEL_DISPATCH, true, HSA_FENCE_SYSTEM, HSA_FENCE_AGENT);
                         s->need_sys_acquire = false;
+                        first_emitted = false;
                     }
                     last_idx = submit_raw_packet(s, &pkt, hdr, pkt.setup, false);
+                    ++emitted;
                 }
-                std::atomic_thread_fence(std::memory_order_release);
-                *s->doorbell = last_idx;
+                if (emitted > 0) {
+                    std::atomic_thread_fence(std::memory_order_release);
+                    *s->doorbell = last_idx;
+                }
                 done += chunk;
             }
         } else if (seg.kind == AqlReplaySegment::HostCopy) {
@@ -216,7 +232,18 @@ hipError_t Runtime::launch_graph(GraphExec* ge, Stream* s) {
             s->need_sys_acquire = true;
         }
     }
+    ge->last_stream = s;
+    ge->last_launch_epoch = s->sync_epoch;
+    ge->launched_once = true;
     return hipSuccess;
+}
+
+void Runtime::quiesce_graph_for_patch(GraphExec* ge) {
+    if (!ge || !ge->launched_once || !ge->last_stream) return;
+    auto it = std::find(live_streams.begin(), live_streams.end(), ge->last_stream);
+    if (it != live_streams.end() && ge->last_stream->sync_epoch == ge->last_launch_epoch) {
+        sync_stream(ge->last_stream);
+    }
 }
 
 void Runtime::destroy_graph_exec(GraphExec* ge) {
@@ -230,3 +257,238 @@ void Runtime::destroy_graph_exec(GraphExec* ge) {
 }
 
 }  // namespace q4kfd
+
+// ==================== Parameterized AQL Replay C API ====================
+
+extern "C" {
+
+int q4_kfd_replay_available(void) { return 1; }
+
+size_t q4_kfd_graph_kernel_count(hipGraphExec_t exec) {
+    auto* ge = reinterpret_cast<q4kfd::GraphExec*>(exec);
+    return ge ? ge->pkts.size() : 0u;
+}
+
+const char* q4_kfd_graph_kernel_name(hipGraphExec_t exec, size_t pkt_idx) {
+    auto* ge = reinterpret_cast<q4kfd::GraphExec*>(exec);
+    if (!ge || pkt_idx >= ge->pkt_kernels.size() || !ge->pkt_kernels[pkt_idx]) return "";
+    return ge->pkt_kernels[pkt_idx]->name.c_str();
+}
+
+hipError_t q4_kfd_graph_bind_bytes(hipGraphExec_t exec, const void* orig_value, size_t value_bytes,
+                                   int32_t* out_binding_id, size_t* out_match_count) {
+    auto* ge = reinterpret_cast<q4kfd::GraphExec*>(exec);
+    if (!ge || !orig_value || value_bytes == 0 || !out_binding_id) {
+        return q4kfd::set_error(hipErrorInvalidValue);
+    }
+    auto& rt = q4kfd::Runtime::get();
+    std::lock_guard<std::mutex> lk(rt.mu);
+
+    q4kfd::PatchBinding b;
+    b.value_bytes = static_cast<uint32_t>(value_bytes);
+    b.is_ptr_range = false;
+    const auto* slab = static_cast<const uint8_t*>(ge->kernarg_slab.va);
+    if (slab) {
+        for (size_t i = 0; i < ge->pkts.size(); ++i) {
+            const q4kfd::KernelInfo* ki = ge->pkt_kernels[i];
+            if (!ki) continue;
+            const uint32_t base_off = ge->pkt_kernarg_offsets[i];
+            for (const q4kfd::ArgDesc& a : ki->explicit_args) {
+                if (a.size == value_bytes && std::memcmp(slab + base_off + a.offset, orig_value, value_bytes) == 0) {
+                    b.sites.push_back(q4kfd::PatchSite{base_off + a.offset, 0ULL});
+                }
+            }
+        }
+    }
+    const int32_t id = static_cast<int32_t>(ge->bindings.size());
+    const size_t n = b.sites.size();
+    ge->bindings.push_back(std::move(b));
+    *out_binding_id = id;
+    if (out_match_count) *out_match_count = n;
+    return hipSuccess;
+}
+
+hipError_t q4_kfd_graph_bind_u32(hipGraphExec_t exec, uint32_t orig_value,
+                                 int32_t* out_binding_id, size_t* out_match_count) {
+    return q4_kfd_graph_bind_bytes(exec, &orig_value, sizeof(orig_value), out_binding_id, out_match_count);
+}
+
+hipError_t q4_kfd_graph_bind_u64(hipGraphExec_t exec, uint64_t orig_value,
+                                 int32_t* out_binding_id, size_t* out_match_count) {
+    return q4_kfd_graph_bind_bytes(exec, &orig_value, sizeof(orig_value), out_binding_id, out_match_count);
+}
+
+hipError_t q4_kfd_graph_bind_ptr(hipGraphExec_t exec, const void* orig_ptr,
+                                 int32_t* out_binding_id, size_t* out_match_count) {
+    const uint64_t v = reinterpret_cast<uint64_t>(orig_ptr);
+    return q4_kfd_graph_bind_bytes(exec, &v, sizeof(v), out_binding_id, out_match_count);
+}
+
+hipError_t q4_kfd_graph_bind_ptr_range(hipGraphExec_t exec, const void* orig_base_ptr, size_t byte_len,
+                                       int32_t* out_binding_id, size_t* out_match_count) {
+    auto* ge = reinterpret_cast<q4kfd::GraphExec*>(exec);
+    if (!ge || byte_len == 0 || !out_binding_id) {
+        return q4kfd::set_error(hipErrorInvalidValue);
+    }
+    const uint64_t base = reinterpret_cast<uint64_t>(orig_base_ptr);
+    if (base > UINT64_MAX - byte_len) {
+        return q4kfd::set_error(hipErrorInvalidValue);
+    }
+    const uint64_t end = base + byte_len;
+
+    auto& rt = q4kfd::Runtime::get();
+    std::lock_guard<std::mutex> lk(rt.mu);
+
+    q4kfd::PatchBinding b;
+    b.value_bytes = sizeof(uint64_t);
+    b.is_ptr_range = true;
+    const auto* slab = static_cast<const uint8_t*>(ge->kernarg_slab.va);
+    if (slab) {
+        for (size_t i = 0; i < ge->pkts.size(); ++i) {
+            const q4kfd::KernelInfo* ki = ge->pkt_kernels[i];
+            if (!ki) continue;
+            const uint32_t base_off = ge->pkt_kernarg_offsets[i];
+            for (const q4kfd::ArgDesc& a : ki->explicit_args) {
+                if (a.size != sizeof(uint64_t)) continue;
+                uint64_t v = 0;
+                std::memcpy(&v, slab + base_off + a.offset, sizeof(uint64_t));
+                if (v >= base && v < end) {
+                    b.sites.push_back(q4kfd::PatchSite{base_off + a.offset, v - base});
+                }
+            }
+        }
+    }
+    const int32_t id = static_cast<int32_t>(ge->bindings.size());
+    const size_t n = b.sites.size();
+    ge->bindings.push_back(std::move(b));
+    *out_binding_id = id;
+    if (out_match_count) *out_match_count = n;
+    return hipSuccess;
+}
+
+hipError_t q4_kfd_graph_bind_kernel_arg(hipGraphExec_t exec, size_t pkt_idx, uint32_t user_arg_idx,
+                                        int32_t* out_binding_id) {
+    auto* ge = reinterpret_cast<q4kfd::GraphExec*>(exec);
+    if (!ge || !out_binding_id || pkt_idx >= ge->pkt_kernels.size() || !ge->pkt_kernels[pkt_idx]) {
+        return q4kfd::set_error(hipErrorInvalidValue);
+    }
+    const q4kfd::KernelInfo* ki = ge->pkt_kernels[pkt_idx];
+    if (user_arg_idx >= ki->explicit_args.size()) {
+        return q4kfd::set_error(hipErrorInvalidValue);
+    }
+
+    auto& rt = q4kfd::Runtime::get();
+    std::lock_guard<std::mutex> lk(rt.mu);
+
+    const q4kfd::ArgDesc& a = ki->explicit_args[user_arg_idx];
+    q4kfd::PatchBinding b;
+    b.value_bytes = a.size;
+    b.is_ptr_range = false;
+    b.sites.push_back(q4kfd::PatchSite{ge->pkt_kernarg_offsets[pkt_idx] + a.offset, 0ULL});
+    const int32_t id = static_cast<int32_t>(ge->bindings.size());
+    ge->bindings.push_back(std::move(b));
+    *out_binding_id = id;
+    return hipSuccess;
+}
+
+hipError_t q4_kfd_graph_patch_bytes(hipGraphExec_t exec, int32_t binding_id,
+                                    const void* new_value, size_t value_bytes) {
+    auto* ge = reinterpret_cast<q4kfd::GraphExec*>(exec);
+    if (!ge || !new_value || binding_id < 0 || static_cast<size_t>(binding_id) >= ge->bindings.size()) {
+        return q4kfd::set_error(hipErrorInvalidValue);
+    }
+    auto& rt = q4kfd::Runtime::get();
+    std::lock_guard<std::mutex> lk(rt.mu);
+    const q4kfd::PatchBinding& b = ge->bindings[static_cast<size_t>(binding_id)];
+    if (b.is_ptr_range || value_bytes != b.value_bytes) {
+        return q4kfd::set_error(hipErrorInvalidValue);
+    }
+    if (b.sites.empty()) return hipSuccess;
+    rt.quiesce_graph_for_patch(ge);
+    auto* slab = static_cast<uint8_t*>(ge->kernarg_slab.va);
+    for (const q4kfd::PatchSite& s : b.sites) {
+        std::memcpy(slab + s.slab_offset, new_value, value_bytes);
+    }
+    return hipSuccess;
+}
+
+hipError_t q4_kfd_graph_patch_u32(hipGraphExec_t exec, int32_t binding_id, uint32_t new_value) {
+    return q4_kfd_graph_patch_bytes(exec, binding_id, &new_value, sizeof(new_value));
+}
+
+hipError_t q4_kfd_graph_patch_u64(hipGraphExec_t exec, int32_t binding_id, uint64_t new_value) {
+    return q4_kfd_graph_patch_bytes(exec, binding_id, &new_value, sizeof(new_value));
+}
+
+hipError_t q4_kfd_graph_patch_ptr(hipGraphExec_t exec, int32_t binding_id, const void* new_ptr) {
+    const uint64_t v = reinterpret_cast<uint64_t>(new_ptr);
+    return q4_kfd_graph_patch_bytes(exec, binding_id, &v, sizeof(v));
+}
+
+hipError_t q4_kfd_graph_patch_ptr_base(hipGraphExec_t exec, int32_t binding_id, const void* new_base_ptr) {
+    auto* ge = reinterpret_cast<q4kfd::GraphExec*>(exec);
+    if (!ge || binding_id < 0 || static_cast<size_t>(binding_id) >= ge->bindings.size()) {
+        return q4kfd::set_error(hipErrorInvalidValue);
+    }
+    auto& rt = q4kfd::Runtime::get();
+    std::lock_guard<std::mutex> lk(rt.mu);
+    const q4kfd::PatchBinding& b = ge->bindings[static_cast<size_t>(binding_id)];
+    if (!b.is_ptr_range) {
+        return q4kfd::set_error(hipErrorInvalidValue);
+    }
+    if (b.sites.empty()) return hipSuccess;
+    rt.quiesce_graph_for_patch(ge);
+    const uint64_t base = reinterpret_cast<uint64_t>(new_base_ptr);
+    auto* slab = static_cast<uint8_t*>(ge->kernarg_slab.va);
+    for (const q4kfd::PatchSite& s : b.sites) {
+        const uint64_t v = base + s.delta;
+        std::memcpy(slab + s.slab_offset, &v, sizeof(uint64_t));
+    }
+    return hipSuccess;
+}
+
+hipError_t q4_kfd_graph_patch_kernel_grid(hipGraphExec_t exec, size_t pkt_idx,
+                                          uint32_t grid_x, uint32_t grid_y, uint32_t grid_z) {
+    auto* ge = reinterpret_cast<q4kfd::GraphExec*>(exec);
+    if (!ge || pkt_idx >= ge->pkts.size() || grid_x == 0 || grid_y == 0 || grid_z == 0) {
+        return q4kfd::set_error(hipErrorInvalidValue);
+    }
+    auto& rt = q4kfd::Runtime::get();
+    std::lock_guard<std::mutex> lk(rt.mu);
+    rt.quiesce_graph_for_patch(ge);
+
+    q4kfd::HsaKernelDispatchPkt& pkt = ge->pkts[pkt_idx];
+    pkt.grid_size_x = grid_x * pkt.workgroup_size_x;
+    pkt.grid_size_y = grid_y * pkt.workgroup_size_y;
+    pkt.grid_size_z = grid_z * pkt.workgroup_size_z;
+    const uint16_t dims = (grid_z > 1 || pkt.workgroup_size_z > 1) ? 3u
+                        : ((grid_y > 1 || pkt.workgroup_size_y > 1) ? 2u : 1u);
+    pkt.setup = dims;
+
+    if (const q4kfd::KernelInfo* ki = ge->pkt_kernels[pkt_idx]) {
+        uint8_t* dst = static_cast<uint8_t*>(ge->kernarg_slab.va) + ge->pkt_kernarg_offsets[pkt_idx];
+        for (const q4kfd::ArgDesc& h : ki->hidden_args) {
+            switch (h.kind) {
+                case q4kfd::ArgDesc::HiddenBlockCountX: std::memcpy(dst + h.offset, &grid_x, 4); break;
+                case q4kfd::ArgDesc::HiddenBlockCountY: std::memcpy(dst + h.offset, &grid_y, 4); break;
+                case q4kfd::ArgDesc::HiddenBlockCountZ: std::memcpy(dst + h.offset, &grid_z, 4); break;
+                case q4kfd::ArgDesc::HiddenGridDims: std::memcpy(dst + h.offset, &dims, 2); break;
+                default: break;
+            }
+        }
+    }
+    return hipSuccess;
+}
+
+hipError_t q4_kfd_graph_set_kernel_enabled(hipGraphExec_t exec, size_t pkt_idx, int enabled) {
+    auto* ge = reinterpret_cast<q4kfd::GraphExec*>(exec);
+    if (!ge || pkt_idx >= ge->pkt_enabled.size()) {
+        return q4kfd::set_error(hipErrorInvalidValue);
+    }
+    auto& rt = q4kfd::Runtime::get();
+    std::lock_guard<std::mutex> lk(rt.mu);
+    ge->pkt_enabled[pkt_idx] = enabled ? 1u : 0u;
+    return hipSuccess;
+}
+
+}  // extern "C"
