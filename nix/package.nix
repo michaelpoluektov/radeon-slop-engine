@@ -136,13 +136,13 @@ stdenv.mkDerivation (finalAttrs: {
     (lib.cmakeFeature "CMAKE_HIP_COMPILER" "${hipClangBin}/clang++")
     (lib.cmakeFeature "CMAKE_HIP_COMPILER_ROCM_ROOT" "${activeToolkit}")
     (lib.cmakeFeature "Q4_HIP_ARCH" hipArch)
-    (lib.cmakeFeature "GPU_TARGETS" hipArch)
     (lib.cmakeBool "Q4_USE_CCACHE" false)
     (lib.cmakeBool "Q4_USE_LLD" false)
     (lib.cmakeFeature "Q4_HIP_COMPILE_JOBS" (toString hipCompileJobs))
     (lib.cmakeBool "CMAKE_INSTALL_RPATH_USE_LINK_PATH" true)
   ]
   ++ lib.optionals (!useKfd) [
+    (lib.cmakeFeature "GPU_TARGETS" hipArch)
     (lib.cmakeFeature "amd_comgr_DIR" "${rocmPackages.rocm-comgr}/lib/cmake/amd_comgr")
   ];
 

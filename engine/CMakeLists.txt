@@ -10,13 +10,25 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(Q4_HIP_ARCH "gfx1103" CACHE STRING "AMD HIP GPU architecture target")
 set(CMAKE_HIP_ARCHITECTURES ${Q4_HIP_ARCH})
 set(CMAKE_HIP_STANDARD 17)
+set(CMAKE_HIP_STANDARD_REQUIRED ON)
+set(CMAKE_HIP_EXTENSIONS OFF)
 
 option(Q4_USE_KFD "Use zero-ROCm direct /dev/kfd + HSA AQL runtime (libq4_kfd.a) instead of libamdhip64" ON)
 if(Q4_USE_KFD)
   # Set BEFORE enable_language(HIP) so header-only hipHeaders works without libamdhip64.so.
+  # Clang's HIP driver implicitly links -lamdhip64 when compiling+linking a .hip source
+  # during CMakeDetermineHIPCompiler's compiler-ID probe; -no-hip-rt suppresses that link
+  # so CMake identifies Clang and loads Compiler/Clang-HIP.cmake (-x hip, -O3, -std=c++17).
   set(CMAKE_HIP_RUNTIME_LIBRARY NONE)
+  list(PREPEND CMAKE_HIP_COMPILER_ID_TEST_FLAGS_FIRST "-no-hip-rt -v")
+  list(APPEND CMAKE_HIP_COMPILER_ID_TEST_FLAGS "-c")
 endif()
 enable_language(HIP)
+if(NOT CMAKE_HIP_COMPILER_ID)
+  message(FATAL_ERROR
+    "Failed to identify HIP compiler (CMAKE_HIP_COMPILER_ID is empty). "
+    "Without compiler identification CMake omits -x hip, -O3 -DNDEBUG, and -std=c++17.")
+endif()
 
 # --- Build speed & compile-RAM controls: ccache/sccache, lld, Ninja HIP job pool ---
 option(Q4_USE_CCACHE "Use ccache or sccache compiler launcher when available" ON)
