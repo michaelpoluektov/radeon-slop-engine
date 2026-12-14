@@ -92,17 +92,161 @@ def read_proc_mem_kb(pid: int) -> dict[str, int]:
     return res
 
 
-def sample_mem(pid: int) -> dict[str, float]:
+def read_smaps_rollup_kb(pid: int) -> dict[str, int]:
+    """Read per-process memory breakdown from /proc/<pid>/smaps_rollup (KiB)."""
+    want = (
+        "Rss",
+        "Pss",
+        "Pss_Anon",
+        "Pss_File",
+        "Pss_Shmem",
+        "Private_Dirty",
+        "Swap",
+        "SwapPss",
+        "Locked",
+    )
+    res: dict[str, int] = {}
+    try:
+        for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
+            if ":" not in line:
+                continue
+            k, rest = line.split(":", 1)
+            k = k.strip()
+            if k in want:
+                parts = rest.split()
+                if parts:
+                    res[k] = int(parts[0])
+    except OSError:
+        pass
+    return res
+
+
+_DRM_SIZE_MULT = {
+    "": 1,
+    "b": 1,
+    "kib": 1024,
+    "kb": 1024,
+    "mib": 1024 * 1024,
+    "mb": 1024 * 1024,
+    "gib": 1024 * 1024 * 1024,
+    "gb": 1024 * 1024 * 1024,
+}
+
+
+def _parse_drm_bytes(val: str) -> int | None:
+    parts = val.strip().split()
+    if not parts:
+        return None
+    try:
+        num = int(parts[0])
+    except ValueError:
+        return None
+    unit = parts[1].lower() if len(parts) > 1 else ""
+    mult = _DRM_SIZE_MULT.get(unit)
+    if mult is None:
+        return None
+    return num * mult
+
+
+def read_proc_drm_fdinfo_bytes(pid: int) -> dict[str, Any]:
+    """Read per-process DRM memory from /proc/<pid>/fdinfo/*, deduplicated by drm-client-id."""
+    clients: dict[str, dict[str, str]] = {}
+    fdinfo_dir = Path(f"/proc/{pid}/fdinfo")
+    try:
+        entries = list(fdinfo_dir.iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        try:
+            text = entry.read_text()
+        except OSError:
+            continue
+        if "drm-client-id:" not in text:
+            continue
+        kv: dict[str, str] = {}
+        for line in text.splitlines():
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            kv[k.strip()] = v.strip()
+        cid = kv.get("drm-client-id")
+        if cid and cid not in clients:
+            clients[cid] = kv
+
+    fields = (
+        "drm-memory-vram",
+        "drm-memory-gtt",
+        "drm-resident-vram",
+        "drm-resident-gtt",
+        "drm-memory-cpu",
+    )
+    totals: dict[str, int] = {}
+    for cid_kv in clients.values():
+        for f in fields:
+            if f in cid_kv:
+                b = _parse_drm_bytes(cid_kv[f])
+                if b is not None:
+                    totals[f] = totals.get(f, 0) + b
+    return {
+        "client_ids": sorted(clients.keys()),
+        "bytes": totals,
+    }
+
+
+def parse_mem_stats_line(line: str) -> dict[str, int]:
+    """Parse engine `MEM total_mib=... used_mib=...` response line."""
+    res: dict[str, int] = {}
+    for tok in line.split()[1:]:
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        try:
+            res[k] = int(v)
+        except ValueError:
+            pass
+    return res
+
+
+def sample_mem(pid: int, engine_mem_stats: dict[str, int] | None = None) -> dict[str, Any]:
     pm = read_proc_mem_kb(pid)
     vram = read_sysfs_u64("/sys/class/drm/card1/device/mem_info_vram_used")
     gtt = read_sysfs_u64("/sys/class/drm/card1/device/mem_info_gtt_used")
-    return {
+    smaps = read_smaps_rollup_kb(pid)
+    drm = read_proc_drm_fdinfo_bytes(pid)
+    drm_b: dict[str, int] = drm["bytes"]
+
+    proc_drm: dict[str, Any] = {
+        "client_ids": drm["client_ids"],
+        "drm_memory_vram_mib": drm_b.get("drm-memory-vram", 0) / 1048576.0,
+        "drm_memory_gtt_mib": drm_b.get("drm-memory-gtt", 0) / 1048576.0,
+        "drm_resident_vram_mib": drm_b.get("drm-resident-vram", 0) / 1048576.0,
+        "drm_resident_gtt_mib": drm_b.get("drm-resident-gtt", 0) / 1048576.0,
+    }
+    if "drm-memory-cpu" in drm_b:
+        proc_drm["drm_memory_cpu_mib"] = drm_b["drm-memory-cpu"] / 1048576.0
+
+    out: dict[str, Any] = {
         "rss_gib": pm.get("VmRSS", 0) / 1048576.0,
         "hwm_gib": pm.get("VmHWM", 0) / 1048576.0,
         "vram_gib": vram / 1073741824.0,
         "gtt_gib": gtt / 1073741824.0,
         "gpu_total_gib": (vram + gtt) / 1073741824.0,
+        "smaps_rollup": {
+            "rss_mib": smaps.get("Rss", 0) / 1024.0,
+            "pss_mib": smaps.get("Pss", 0) / 1024.0,
+            "pss_anon_mib": smaps.get("Pss_Anon", 0) / 1024.0,
+            "pss_file_mib": smaps.get("Pss_File", 0) / 1024.0,
+            "pss_shmem_mib": smaps.get("Pss_Shmem", 0) / 1024.0,
+            "private_dirty_mib": smaps.get("Private_Dirty", 0) / 1024.0,
+            "swap_mib": smaps.get("Swap", 0) / 1024.0,
+            "swap_pss_mib": smaps.get("SwapPss", 0) / 1024.0,
+            "locked_mib": smaps.get("Locked", 0) / 1024.0,
+        },
+        "fdinfo_drm": proc_drm,
     }
+    if engine_mem_stats is not None:
+        out["engine_mem_stats"] = engine_mem_stats
+    return out
 
 
 class EngineClient:
@@ -138,6 +282,25 @@ class EngineClient:
         assert self.proc.stdin is not None
         self.proc.stdin.write(line + "\n")
         self.proc.stdin.flush()
+
+    def query_mem_stats(self) -> dict[str, int] | None:
+        assert self.proc.stdout is not None
+        try:
+            self.send("MEM_STATS")
+        except OSError:
+            return None
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                return None
+            line = line.strip()
+            if line.startswith("MEM "):
+                return parse_mem_stats_line(line)
+            if line.startswith("ERR "):
+                return None
+
+    def sample_mem(self) -> dict[str, Any]:
+        return sample_mem(self.proc.pid, self.query_mem_stats())
 
     def gen_solo(self, ids: list[int], max_new: int) -> dict[str, Any]:
         assert self.proc.stdout is not None
@@ -198,7 +361,7 @@ class EngineClient:
             "reason": done_meta.get("reason", ""),
             "stat": stat_line,
             "ids": toks,
-            "mem": sample_mem(self.proc.pid),
+            "mem": self.sample_mem(),
         }
 
     def gen_parallel2(self, ids0: list[int], ids1: list[int], max_new: int) -> dict[str, Any]:
@@ -250,7 +413,7 @@ class EngineClient:
             "wall_s": wall_s,
             "slot0_ids": toks[0],
             "slot1_ids": toks[1],
-            "mem": sample_mem(self.proc.pid),
+            "mem": self.sample_mem(),
         }
 
     def close(self) -> None:
@@ -324,6 +487,7 @@ def main() -> int:
     ap.add_argument("--parallel", type=int, default=1)
     ap.add_argument("--gen", type=int, default=128)
     ap.add_argument("--fixtures", default="/workspace/bench/e2e/fixtures.json")
+    ap.add_argument("--tokenizer", default="")
     ap.add_argument("--out", required=True)
     ap.add_argument("--compare", default="")
     ap.add_argument("--skip-16k", action="store_true")
@@ -332,7 +496,13 @@ def main() -> int:
     args = ap.parse_args()
 
     fix = json.loads(Path(args.fixtures).read_text())
-    dec = SimpleDecoder(Path("/workspace/refs/qwen4-35b-a3b/tokenizer.json"))
+    if args.tokenizer:
+        tok_path = Path(args.tokenizer)
+    elif Path("/qwen4/tokenizer.json").exists():
+        tok_path = Path("/qwen4/tokenizer.json")
+    else:
+        tok_path = Path("/workspace/refs/qwen4-35b-a3b/tokenizer.json")
+    dec = SimpleDecoder(tok_path)
     eos_csv = ",".join(str(x) for x in fix["eos_ids"])
 
     cmd = [
@@ -365,8 +535,18 @@ def main() -> int:
 
     print(f"Launching: {' '.join(cmd)}", flush=True)
     eng = EngineClient(cmd, env, stderr_log)
-    mem_loaded = sample_mem(eng.proc.pid)
-    print(f"Ready in {eng.load_s:.2f}s | {eng.ready_line} | RSS={mem_loaded['rss_gib']:.2f} GiB VRAM={mem_loaded['vram_gib']:.2f} GTT={mem_loaded['gtt_gib']:.2f}", flush=True)
+    mem_loaded = eng.sample_mem()
+    sm = mem_loaded.get("smaps_rollup", {})
+    fd = mem_loaded.get("fdinfo_drm", {})
+    em = mem_loaded.get("engine_mem_stats") or {}
+    print(
+        f"Ready in {eng.load_s:.2f}s | {eng.ready_line} | "
+        f"RSS={mem_loaded['rss_gib']:.2f} GiB PSS={sm.get('pss_mib', 0.0)/1024.0:.2f} GiB "
+        f"procDRM(vram={fd.get('drm_resident_vram_mib', 0.0):.0f}M gtt={fd.get('drm_resident_gtt_mib', 0.0):.0f}M) "
+        f"sysDRM(VRAM={mem_loaded['vram_gib']:.2f} GTT={mem_loaded['gtt_gib']:.2f}) "
+        f"pool={em.get('used_mib', 0)}M",
+        flush=True,
+    )
 
     results: dict[str, Any] = {
         "cmd": cmd,
