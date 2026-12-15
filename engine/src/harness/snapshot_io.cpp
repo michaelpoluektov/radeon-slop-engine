@@ -9,27 +9,25 @@
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <thread>
 #include <unistd.h>
-#include <vector>
 
 namespace strata::q4lite {
 
 namespace {
 
-// Private 4-thread O_DIRECT file I/O helpers (kept strictly anonymous so zero symbol collision with DirectIO).
+// Private O_DIRECT file I/O helpers delegating parallel chunk I/O to DirectIO's persistent zero-alloc worker pool.
 namespace snap_io {
 
-std::string sys_err(const char* op, const std::string& path, int e) {
-    return std::string(op) + "(" + path + "): " + std::strerror(e);
+std::string sys_err(const char* op, const char* path, int e) {
+    return std::string(op) + "(" + (path ? path : "") + "): " + std::strerror(e);
 }
 
-bool open_with_direct_fallback(const std::string& path, int flags, mode_t mode, int& fd_out, bool& is_direct,
+bool open_with_direct_fallback(const char* path, int flags, mode_t mode, int& fd_out, bool& is_direct,
                                std::string& err) {
     fd_out = -1;
     is_direct = false;
 #ifdef O_DIRECT
-    int fd = ::open(path.c_str(), flags | O_DIRECT, mode);
+    int fd = ::open(path, flags | O_DIRECT, mode);
     if (fd >= 0) {
         fd_out = fd;
         is_direct = true;
@@ -40,7 +38,7 @@ bool open_with_direct_fallback(const std::string& path, int flags, mode_t mode, 
         return false;
     }
 #endif
-    int fd2 = ::open(path.c_str(), flags, mode);
+    int fd2 = ::open(path, flags, mode);
     if (fd2 < 0) {
         err = sys_err("open", path, errno);
         return false;
@@ -50,15 +48,15 @@ bool open_with_direct_fallback(const std::string& path, int flags, mode_t mode, 
     return true;
 }
 
-bool open_ro(const std::string& path, int& fd_out, bool& is_direct, std::string& err) {
+bool open_ro(const char* path, int& fd_out, bool& is_direct, std::string& err) {
     return open_with_direct_fallback(path, O_RDONLY, 0, fd_out, is_direct, err);
 }
 
-bool open_rw_create(const std::string& path, int& fd_out, bool& is_direct, std::string& err) {
+bool open_rw_create(const char* path, int& fd_out, bool& is_direct, std::string& err) {
     return open_with_direct_fallback(path, O_RDWR | O_CREAT | O_TRUNC, 0644, fd_out, is_direct, err);
 }
 
-bool open_rw_existing(const std::string& path, int& fd_out, bool& is_direct, std::string& err) {
+bool open_rw_existing(const char* path, int& fd_out, bool& is_direct, std::string& err) {
     return open_with_direct_fallback(path, O_RDWR, 0644, fd_out, is_direct, err);
 }
 
@@ -103,89 +101,46 @@ bool pwrite_all(int fd, const void* src, size_t bytes, uint64_t off, std::string
     return true;
 }
 
-bool read_parallel(int fd, uint64_t file_offset, void* dst, size_t bytes, int n_threads, std::string& err) {
+bool read_parallel(int fd, bool is_direct, uint64_t file_offset, void* dst, size_t bytes, int n_threads,
+                   std::string& err) {
     if (bytes == 0) return true;
-    const int T = std::max(1, std::min(n_threads > 0 ? n_threads : kDefaultIoThreads, 8));
+    const int T = std::max(1, std::min(n_threads > 0 ? n_threads : kDefaultIoThreads, kDefaultIoThreads));
     if (T == 1 || bytes <= 256 * 1024) {
         return pread_all(fd, dst, bytes, file_offset, err);
     }
-    const size_t total_blks = bytes / kDirectIoAlign;
-    if (total_blks < static_cast<size_t>(T) || (bytes % kDirectIoAlign) != 0) {
-        return pread_all(fd, dst, bytes, file_offset, err);
+    return DirectIO::read_parallel(fd, is_direct, file_offset, dst, bytes, T, err);
+}
+
+bool write_parallel(int fd, bool is_direct, uint64_t file_offset, const void* src, size_t bytes, int n_threads,
+                    std::string& err) {
+    if (bytes == 0) return true;
+    const int T = std::max(1, std::min(n_threads > 0 ? n_threads : kDefaultIoThreads, kDefaultIoThreads));
+    if (T == 1 || bytes <= 256 * 1024) {
+        return pwrite_all(fd, src, bytes, file_offset, err);
     }
-    std::vector<std::string> errs(static_cast<size_t>(T));
-    std::vector<char> ok(static_cast<size_t>(T), 1);
-    auto worker = [&](int tid) {
-        const size_t b0 = (total_blks * static_cast<size_t>(tid)) / static_cast<size_t>(T);
-        const size_t b1 = (total_blks * static_cast<size_t>(tid + 1)) / static_cast<size_t>(T);
-        if (b1 <= b0) return;
-        const size_t rel = b0 * kDirectIoAlign;
-        const size_t sz = (b1 - b0) * kDirectIoAlign;
-        if (!pread_all(fd, static_cast<uint8_t*>(dst) + rel, sz, file_offset + rel, errs[static_cast<size_t>(tid)])) {
-            ok[static_cast<size_t>(tid)] = 0;
-        }
-    };
-    std::vector<std::thread> th;
-    th.reserve(static_cast<size_t>(T - 1));
-    for (int t = 1; t < T; ++t) th.emplace_back(worker, t);
-    worker(0);
-    for (auto& t : th) t.join();
-    for (int t = 0; t < T; ++t) {
-        if (!ok[static_cast<size_t>(t)]) {
-            err = errs[static_cast<size_t>(t)];
-            return false;
-        }
+    return DirectIO::write_parallel(fd, is_direct, file_offset, src, bytes, T, err);
+}
+
+bool make_tmp_path(const std::string& path, char* buf, size_t cap, std::string& err) {
+    const int n = std::snprintf(buf, cap, "%s.tmp", path.c_str());
+    if (n <= 0 || static_cast<size_t>(n) >= cap) {
+        err = "snapshot path too long";
+        return false;
     }
     return true;
 }
 
-bool write_parallel(int fd, uint64_t file_offset, const void* src, size_t bytes, int n_threads, std::string& err) {
-    if (bytes == 0) return true;
-    const int T = std::max(1, std::min(n_threads > 0 ? n_threads : kDefaultIoThreads, 8));
-    if (T == 1 || bytes <= 256 * 1024) {
-        return pwrite_all(fd, src, bytes, file_offset, err);
-    }
-    const size_t total_blks = bytes / kDirectIoAlign;
-    if (total_blks < static_cast<size_t>(T) || (bytes % kDirectIoAlign) != 0) {
-        return pwrite_all(fd, src, bytes, file_offset, err);
-    }
-    std::vector<std::string> errs(static_cast<size_t>(T));
-    std::vector<char> ok(static_cast<size_t>(T), 1);
-    auto worker = [&](int tid) {
-        const size_t b0 = (total_blks * static_cast<size_t>(tid)) / static_cast<size_t>(T);
-        const size_t b1 = (total_blks * static_cast<size_t>(tid + 1)) / static_cast<size_t>(T);
-        if (b1 <= b0) return;
-        const size_t rel = b0 * kDirectIoAlign;
-        const size_t sz = (b1 - b0) * kDirectIoAlign;
-        if (!pwrite_all(fd, static_cast<const uint8_t*>(src) + rel, sz, file_offset + rel, errs[static_cast<size_t>(tid)])) {
-            ok[static_cast<size_t>(tid)] = 0;
-        }
-    };
-    std::vector<std::thread> th;
-    th.reserve(static_cast<size_t>(T - 1));
-    for (int t = 1; t < T; ++t) th.emplace_back(worker, t);
-    worker(0);
-    for (auto& t : th) t.join();
-    for (int t = 0; t < T; ++t) {
-        if (!ok[static_cast<size_t>(t)]) {
-            err = errs[static_cast<size_t>(t)];
-            return false;
-        }
-    }
-    return true;
-}
-
-bool commit_atomic(int& fd, const std::string& tmp_path, const std::string& final_path, std::string& err) {
+bool commit_atomic(int& fd, const char* tmp_path, const char* final_path, std::string& err) {
     if (::fsync(fd) != 0) {
         err = sys_err("fsync", tmp_path, errno);
         close_fd(fd);
-        ::unlink(tmp_path.c_str());
+        ::unlink(tmp_path);
         return false;
     }
     close_fd(fd);
-    if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+    if (::rename(tmp_path, final_path) != 0) {
         err = sys_err("rename", final_path, errno);
-        ::unlink(tmp_path.c_str());
+        ::unlink(tmp_path);
         return false;
     }
     return true;
@@ -354,26 +309,27 @@ bool write_gdn_snapshot(const std::string& path, GdnSnapshotHeader& hdr, const v
         hdr.payload_checksum = 0;
     }
 
-    const std::string tmp_path = path + ".tmp";
+    char tmp_path[4096];
+    if (!snap_io::make_tmp_path(path, tmp_path, sizeof(tmp_path), err)) return false;
     int fd = -1;
     bool is_direct = false;
     if (!snap_io::open_rw_create(tmp_path, fd, is_direct, err)) return false;
 
     alignas(4096) GdnSnapshotHeader hdr_aligned = hdr;
     if (!snap_io::pwrite_all(fd, &hdr_aligned, sizeof(hdr_aligned), 0, err) ||
-        !snap_io::write_parallel(fd, sizeof(hdr_aligned), payload_aligned, static_cast<size_t>(payload_bytes), n_threads, err)) {
+        !snap_io::write_parallel(fd, is_direct, sizeof(hdr_aligned), payload_aligned, static_cast<size_t>(payload_bytes), n_threads, err)) {
         snap_io::close_fd(fd);
-        ::unlink(tmp_path.c_str());
+        ::unlink(tmp_path);
         return false;
     }
-    return snap_io::commit_atomic(fd, tmp_path, path, err);
+    return snap_io::commit_atomic(fd, tmp_path, path.c_str(), err);
 }
 
 bool read_gdn_snapshot(const std::string& path, const GdnSnapshotExpect& exp, GdnSnapshotHeader& hdr_out,
                        AlignedBuffer& payload_out, int n_threads, std::string& err) {
     int fd = -1;
     bool is_direct = false;
-    if (!snap_io::open_ro(path, fd, is_direct, err)) return false;
+    if (!snap_io::open_ro(path.c_str(), fd, is_direct, err)) return false;
 
     struct stat st{};
     if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(GdnSnapshotHeader))) {
@@ -400,7 +356,7 @@ bool read_gdn_snapshot(const std::string& path, const GdnSnapshotExpect& exp, Gd
         snap_io::close_fd(fd);
         return false;
     }
-    if (!snap_io::read_parallel(fd, sizeof(GdnSnapshotHeader), payload_out.data(),
+    if (!snap_io::read_parallel(fd, is_direct, sizeof(GdnSnapshotHeader), payload_out.data(),
                                 static_cast<size_t>(hdr_aligned.payload_bytes), n_threads, err)) {
         snap_io::close_fd(fd);
         return false;
@@ -419,7 +375,7 @@ bool read_gdn_snapshot(const std::string& path, const GdnSnapshotExpect& exp, Gd
 
 bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_hdr, uint32_t from_page,
                        uint32_t batch_pages, AlignedBuffer& stage,
-                       const std::function<bool(uint32_t page0, uint32_t count, void* dst, std::string& err)>& fill_batch,
+                       KvFillBatchRef fill_batch,
                        bool with_checksum, int n_threads, uint32_t& pages_written_out, uint64_t& bytes_written_out,
                        std::string& err) {
     pages_written_out = 0;
@@ -442,7 +398,8 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
     std::memset(hdr.reserved, 0, sizeof(hdr.reserved));
 
     if (from_page == 0) {
-        const std::string tmp_path = path + ".tmp";
+        char tmp_path[4096];
+        if (!snap_io::make_tmp_path(path, tmp_path, sizeof(tmp_path), err)) return false;
         int fd = -1;
         bool is_direct = false;
         if (!snap_io::open_rw_create(tmp_path, fd, is_direct, err)) return false;
@@ -451,7 +408,7 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
         const uint32_t stage_pages = std::min(step, std::max<uint32_t>(1, to_write));
         if (to_write > 0 && !stage.reserve(static_cast<size_t>(stage_pages) * static_cast<size_t>(stride), err)) {
             snap_io::close_fd(fd);
-            ::unlink(tmp_path.c_str());
+            ::unlink(tmp_path);
             return false;
         }
         // Write header with checksum bit cleared first; overwrite after payload if checksum requested.
@@ -459,7 +416,7 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
         hdr.payload_checksum = 0;
         if (!snap_io::pwrite_all(fd, &hdr, sizeof(hdr), 0, err)) {
             snap_io::close_fd(fd);
-            ::unlink(tmp_path.c_str());
+            ::unlink(tmp_path);
             return false;
         }
         for (uint32_t p = 0; p < to_write;) {
@@ -467,16 +424,16 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
             const size_t chunk_bytes = static_cast<size_t>(cnt) * static_cast<size_t>(stride);
             if (!fill_batch(p, cnt, stage.data(), err)) {
                 snap_io::close_fd(fd);
-                ::unlink(tmp_path.c_str());
+                ::unlink(tmp_path);
                 return false;
             }
             if (with_checksum) {
                 ck = fnv1a_64_update(ck, stage.data(), chunk_bytes);
             }
-            if (!snap_io::write_parallel(fd, sizeof(hdr) + static_cast<uint64_t>(p) * stride, stage.data(),
+            if (!snap_io::write_parallel(fd, is_direct, sizeof(hdr) + static_cast<uint64_t>(p) * stride, stage.data(),
                                          chunk_bytes, n_threads, err)) {
                 snap_io::close_fd(fd);
-                ::unlink(tmp_path.c_str());
+                ::unlink(tmp_path);
                 return false;
             }
             p += cnt;
@@ -486,14 +443,14 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
             hdr.payload_checksum = ck;
             if (!snap_io::pwrite_all(fd, &hdr, sizeof(hdr), 0, err)) {
                 snap_io::close_fd(fd);
-                ::unlink(tmp_path.c_str());
+                ::unlink(tmp_path);
                 return false;
             }
         } else {
             hdr.flags &= ~kSnapFlagChecksum;
             hdr.payload_checksum = 0;
         }
-        if (!snap_io::commit_atomic(fd, tmp_path, path, err)) return false;
+        if (!snap_io::commit_atomic(fd, tmp_path, path.c_str(), err)) return false;
         pages_written_out = to_write;
         bytes_written_out = sizeof(hdr) + static_cast<uint64_t>(to_write) * stride;
         return true;
@@ -502,7 +459,7 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
     // Incremental append (from_page > 0): open existing file, verify header, write ONLY [from_page, n_pages), update header.
     int fd = -1;
     bool is_direct = false;
-    if (!snap_io::open_rw_existing(path, fd, is_direct, err)) return false;
+    if (!snap_io::open_rw_existing(path.c_str(), fd, is_direct, err)) return false;
 
     struct stat st{};
     if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(KvSnapshotHeader))) {
@@ -544,7 +501,7 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
             const uint32_t cnt = std::min(step, target_hdr.n_pages - p);
             const size_t chunk_bytes = static_cast<size_t>(cnt) * static_cast<size_t>(stride);
             if (!fill_batch(p, cnt, stage.data(), err) ||
-                !snap_io::write_parallel(fd, sizeof(hdr) + static_cast<uint64_t>(p) * stride, stage.data(),
+                !snap_io::write_parallel(fd, is_direct, sizeof(hdr) + static_cast<uint64_t>(p) * stride, stage.data(),
                                          chunk_bytes, n_threads, err)) {
                 snap_io::close_fd(fd);
                 return false;
@@ -555,7 +512,7 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
     if (existing.n_pages > target_hdr.n_pages) {
         const off_t new_sz = static_cast<off_t>(sizeof(hdr) + static_cast<uint64_t>(target_hdr.n_pages) * stride);
         if (::ftruncate(fd, new_sz) != 0) {
-            err = snap_io::sys_err("ftruncate", path, errno);
+            err = snap_io::sys_err("ftruncate", path.c_str(), errno);
             snap_io::close_fd(fd);
             return false;
         }
@@ -568,7 +525,7 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
         return false;
     }
     if (::fsync(fd) != 0) {
-        err = snap_io::sys_err("fsync", path, errno);
+        err = snap_io::sys_err("fsync", path.c_str(), errno);
         snap_io::close_fd(fd);
         return false;
     }
@@ -580,15 +537,15 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
 
 bool read_kv_snapshot(const std::string& path, const KvSnapshotExpect& exp, int req_pages, uint32_t batch_pages,
                       AlignedBuffer& stage,
-                      const std::function<bool(uint32_t n_pages, const KvSnapshotHeader& hdr, std::string& err)>& alloc_pages,
-                      const std::function<bool(uint32_t page0, uint32_t count, const void* src, std::string& err)>& load_batch,
+                      KvAllocPagesRef alloc_pages,
+                      KvLoadBatchRef load_batch,
                       int n_threads, KvSnapshotHeader& hdr_out, uint32_t& pages_loaded_out, uint64_t& bytes_read_out,
                       std::string& err) {
     pages_loaded_out = 0;
     bytes_read_out = 0;
     int fd = -1;
     bool is_direct = false;
-    if (!snap_io::open_ro(path, fd, is_direct, err)) return false;
+    if (!snap_io::open_ro(path.c_str(), fd, is_direct, err)) return false;
 
     struct stat st{};
     if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(KvSnapshotHeader))) {
@@ -638,7 +595,7 @@ bool read_kv_snapshot(const std::string& path, const KvSnapshotExpect& exp, int 
         for (uint32_t p = 0; p < to_load;) {
             const uint32_t cnt = std::min(step, to_load - p);
             const size_t chunk_bytes = static_cast<size_t>(cnt) * static_cast<size_t>(stride);
-            if (!snap_io::read_parallel(fd, sizeof(hdr) + static_cast<uint64_t>(p) * stride, stage.data(),
+            if (!snap_io::read_parallel(fd, is_direct, sizeof(hdr) + static_cast<uint64_t>(p) * stride, stage.data(),
                                         chunk_bytes, n_threads, err)) {
                 snap_io::close_fd(fd);
                 return false;

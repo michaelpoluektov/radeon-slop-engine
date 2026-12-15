@@ -18,11 +18,13 @@
 #include "q4_spec_policy.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <random>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace strata::spec { class SuffixDrafter; }
@@ -163,6 +165,43 @@ void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win,
 // forward, so nothing else may run on the engine in between.  decode() then runs rounds: seq = the history INCLUDING the pending token (emitted, counted in `made`, not yet fed);
 // every produced token goes to seq, to `made` (up to `limit`) and to emit(); emit returning false ends the call (Stopped).  NeedPlain: there is no room for a window (or no window
 // graphs): the caller feeds seq.back() through Q4Engine::forward and goes on one token at a time.
+// Non-allocating callable views for SpecDecoder::decode() hot callbacks (zero std::function heap spills).
+struct EmitRef {
+    bool (*fn)(void*, int) = nullptr;
+    void* ctx = nullptr;
+    EmitRef() noexcept = default;
+    EmitRef(std::nullptr_t) noexcept {}
+    EmitRef(const std::function<bool(int)>& f) noexcept
+        : fn(f ? +[](void* p, int t) -> bool { return (*static_cast<const std::function<bool(int)>*>(p))(t); } : nullptr),
+          ctx(const_cast<void*>(static_cast<const void*>(std::addressof(f)))) {}
+    template <class F, std::enable_if_t<!std::is_same_v<std::decay_t<F>, EmitRef> &&
+                                        !std::is_same_v<std::decay_t<F>, std::function<bool(int)>> &&
+                                        !std::is_same_v<std::decay_t<F>, std::nullptr_t>, int> = 0>
+    EmitRef(F&& f) noexcept
+        : fn([](void* p, int t) -> bool { return (*static_cast<std::remove_reference_t<F>*>(p))(t); }),
+          ctx(const_cast<void*>(static_cast<const void*>(std::addressof(f)))) {}
+    explicit operator bool() const noexcept { return fn != nullptr; }
+    bool operator()(int tok) const { return fn(ctx, tok); }
+};
+
+struct CancelRef {
+    bool (*fn)(void*) = nullptr;
+    void* ctx = nullptr;
+    CancelRef() noexcept = default;
+    CancelRef(std::nullptr_t) noexcept {}
+    CancelRef(const std::function<bool()>& f) noexcept
+        : fn(f ? +[](void* p) -> bool { return (*static_cast<const std::function<bool()>*>(p))(); } : nullptr),
+          ctx(const_cast<void*>(static_cast<const void*>(std::addressof(f)))) {}
+    template <class F, std::enable_if_t<!std::is_same_v<std::decay_t<F>, CancelRef> &&
+                                        !std::is_same_v<std::decay_t<F>, std::function<bool()>> &&
+                                        !std::is_same_v<std::decay_t<F>, std::nullptr_t>, int> = 0>
+    CancelRef(F&& f) noexcept
+        : fn([](void* p) -> bool { return (*static_cast<std::remove_reference_t<F>*>(p))(); }),
+          ctx(const_cast<void*>(static_cast<const void*>(std::addressof(f)))) {}
+    explicit operator bool() const noexcept { return fn != nullptr; }
+    bool operator()() const { return fn(ctx); }
+};
+
 class SpecDecoder {
 public:
     enum class DecodeEnd { Done, Stopped, Cancel, NeedPlain };
@@ -173,8 +212,8 @@ public:
     void resume_at(int start);             // a request resumes at position `start` of the resident state: keeps the drafter when it covers exactly that, else resets it
     bool chunk(const int* ids, int n, int done, int next_tok, std::string& err);
     bool start(const int* ids, int n, int done, int first_tok, std::string& err);
-    bool decode(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng, const std::function<bool(int)>& emit,
-                const std::function<bool()>& cancelled, SpecStats* st, DecodeEnd& end, std::string& err);
+    bool decode(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng, EmitRef emit,
+                CancelRef cancelled, SpecStats* st, DecodeEnd& end, std::string& err);
     int drafter_pos() const { return mtp_pos_; }
     // host draft sources (q4_draft.hpp): off unless set (`--lookup`, `--num-draft`).  capacity: history tokens the suffix index holds (max context + slack)
     void set_lookup(const LookupCfg& cfg, size_t capacity);
@@ -184,8 +223,9 @@ public:
     // runs every window size 2..lookup().max_t once (eager, capture, launch) on the empty engine so that no request pays for graph capture; leaves engine and drafter empty
     bool warm(std::string& err);
 private:
+    struct Scratch;
     bool decode_dynamic(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng,
-                        const std::function<bool(int)>& emit, const std::function<bool()>& cancelled,
+                        EmitRef emit, CancelRef cancelled,
                         SpecStats* st, DecodeEnd& end, std::string& err);
     Q4Engine& eng_;
     Q4Mtp& mtp_;
@@ -200,6 +240,7 @@ private:
     bool have_root_draft_ = false;
     std::unique_ptr<HostDrafter> hd_;
     std::unique_ptr<strata::spec::SuffixDrafter> halo_pld_;   // STRATA_HALO_Q4: 0-ms Zen 5 PLD suffix graft (N <= 16)
+    std::unique_ptr<Scratch> sc_;                             // pre-allocated reusable decode/prefill host scratch
 };
 
 // Dynamic variable-depth / branching tree speculative generation (CLI --ids / --prompts).

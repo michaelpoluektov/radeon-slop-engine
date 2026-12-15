@@ -184,6 +184,6 @@ void qsa_ward_cluster_dev_step(const float* ix_pooled, const int32_t* d_step, co
 bool qsa_block_select_ward_lsa(const QsaWardState& ward, const float* ix_pooled, const float* dead,
                                const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
                                int64_t cap, const QsaShapes& s, int32_t* ids, void* stream,
-                               int64_t active_blocks = -1);
+                               int64_t active_blocks = -1, void* scratch = nullptr, uint64_t scratch_bytes = 0);
 
 }  // namespace strata::kernels

@@ -266,6 +266,9 @@ bool Runtime::ensure_init() {
     }
 
     initialized = true;
+    va_ranges.reserve(512);
+    user_allocs.reserve(512);
+    live_streams.reserve(32);
     default_stream = create_stream();
     return default_stream != nullptr;
 }

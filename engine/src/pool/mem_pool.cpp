@@ -4,11 +4,146 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
+
+#ifdef __linux__
+#include <execinfo.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+alignas(64) std::atomic<bool> g_host_alloc_sealed{false};
+alignas(64) std::atomic<uint64_t> g_host_untracked_allocs{0};
+alignas(64) std::atomic<uint64_t> g_host_untracked_bytes{0};
+std::atomic<int> g_host_alloc_trap_mode{0};   // 0 = count only, 1 = abort+backtrace, 2 = log first 32
+std::atomic<uint32_t> g_host_alloc_log_count{0};
+
+thread_local int t_host_alloc_allow_depth = 0;
+thread_local bool t_host_alloc_in_hook = false;
+
+int parse_trap_host_alloc_env() noexcept {
+    const char* e = std::getenv("Q4_TRAP_HOST_ALLOC");
+    if (!e || !e[0] || e[0] == '0') return 0;
+    if (std::strcmp(e, "log") == 0 || std::strcmp(e, "warn") == 0 || std::strcmp(e, "2") == 0) return 2;
+    if (std::strcmp(e, "off") == 0 || std::strcmp(e, "false") == 0 || std::strcmp(e, "no") == 0) return 0;
+    return 1;
+}
+
+void on_host_alloc_post_seal(size_t size) noexcept {
+    if (t_host_alloc_allow_depth > 0 || t_host_alloc_in_hook) return;
+    t_host_alloc_in_hook = true;
+    const uint64_t seq = g_host_untracked_allocs.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_host_untracked_bytes.fetch_add(static_cast<uint64_t>(size), std::memory_order_relaxed);
+    const int mode = g_host_alloc_trap_mode.load(std::memory_order_relaxed);
+    if (mode != 0) {
+        const bool should_log = (mode == 1) || (g_host_alloc_log_count.fetch_add(1, std::memory_order_relaxed) < 32u);
+        if (should_log) {
+            char msg[192];
+            const int n = std::snprintf(
+                msg, sizeof(msg),
+                "[q4_host_alloc_guard] UNTRACKED post-seal operator new #%llu (%zu bytes)%s\n",
+                static_cast<unsigned long long>(seq), size,
+                mode == 1 ? " [Q4_TRAP_HOST_ALLOC=1 -> ABORT]" : "");
+#ifdef __linux__
+            if (n > 0) {
+                const ssize_t ignored = ::write(STDERR_FILENO, msg, static_cast<size_t>(n < static_cast<int>(sizeof(msg)) ? n : static_cast<int>(sizeof(msg)) - 1));
+                (void)ignored;
+            }
+            void* frames[24];
+            const int nf = ::backtrace(frames, 24);
+            if (nf > 0) ::backtrace_symbols_fd(frames, nf, STDERR_FILENO);
+#else
+            if (n > 0) std::fputs(msg, stderr);
+#endif
+        }
+        if (mode == 1) std::abort();
+    }
+    t_host_alloc_in_hook = false;
+}
+
+inline void* guarded_host_alloc(size_t size, size_t align) noexcept {
+    if (g_host_alloc_sealed.load(std::memory_order_acquire)) {
+        on_host_alloc_post_seal(size);
+    }
+    const size_t req = (size == 0) ? 1u : size;
+    if (align <= alignof(std::max_align_t)) {
+        return std::malloc(req);
+    }
+    const size_t eff_align = std::max<size_t>(align, sizeof(void*));
+    void* p = nullptr;
+    if (posix_memalign(&p, eff_align, req) != 0) return nullptr;
+    return p;
+}
+
+inline void* guarded_host_alloc_throw(size_t size, size_t align) {
+    for (;;) {
+        if (void* p = guarded_host_alloc(size, align)) return p;
+        std::new_handler nh = std::get_new_handler();
+        if (!nh) throw std::bad_alloc();
+        nh();
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+void q4_host_alloc_allow_push() noexcept {
+    ++t_host_alloc_allow_depth;
+}
+
+void q4_host_alloc_allow_pop() noexcept {
+    if (t_host_alloc_allow_depth > 0) --t_host_alloc_allow_depth;
+}
+
+}  // extern "C"
+
+void* operator new(std::size_t size) {
+    return guarded_host_alloc_throw(size, alignof(std::max_align_t));
+}
+void* operator new[](std::size_t size) {
+    return guarded_host_alloc_throw(size, alignof(std::max_align_t));
+}
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    return guarded_host_alloc(size, alignof(std::max_align_t));
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+    return guarded_host_alloc(size, alignof(std::max_align_t));
+}
+void operator delete(void* ptr) noexcept { std::free(ptr); }
+void operator delete[](void* ptr) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, const std::nothrow_t&) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, const std::nothrow_t&) noexcept { std::free(ptr); }
+
+#if defined(__cpp_aligned_new) && __cpp_aligned_new >= 201606L
+void* operator new(std::size_t size, std::align_val_t al) {
+    return guarded_host_alloc_throw(size, static_cast<size_t>(al));
+}
+void* operator new[](std::size_t size, std::align_val_t al) {
+    return guarded_host_alloc_throw(size, static_cast<size_t>(al));
+}
+void* operator new(std::size_t size, std::align_val_t al, const std::nothrow_t&) noexcept {
+    return guarded_host_alloc(size, static_cast<size_t>(al));
+}
+void* operator new[](std::size_t size, std::align_val_t al, const std::nothrow_t&) noexcept {
+    return guarded_host_alloc(size, static_cast<size_t>(al));
+}
+void operator delete(void* ptr, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::align_val_t, const std::nothrow_t&) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::align_val_t, const std::nothrow_t&) noexcept { std::free(ptr); }
+#endif
 
 namespace strata::q4lite {
 
@@ -121,6 +256,7 @@ bool StaticPool::init(const PoolAllocOptions& opt, std::string& err) {
 }
 
 void StaticPool::destroy() {
+    if (this == &global_pool()) host_alloc_guard_set_sealed(false);
     Impl* impl = p_;
     if (!impl) return;
     {
@@ -439,11 +575,15 @@ void StaticPool::reset_arena(ArenaKind kind) {
 void StaticPool::seal() {
     Impl* impl = p_;
     if (!impl) return;
-    std::lock_guard<std::mutex> lk(impl->mu);
-    impl->sealed = true;
+    {
+        std::lock_guard<std::mutex> lk(impl->mu);
+        impl->sealed = true;
+    }
+    if (this == &global_pool()) host_alloc_guard_set_sealed(true);
 }
 
 void StaticPool::unseal() {
+    if (this == &global_pool()) host_alloc_guard_set_sealed(false);
     Impl* impl = p_;
     if (!impl) return;
     std::lock_guard<std::mutex> lk(impl->mu);
@@ -498,17 +638,18 @@ PoolStats StaticPool::stats() const {
     out.kv_used_pages = impl->kv_used_pages;
     out.kv_free_pages = impl->kv_free_pages;
     out.untracked_allocs = impl->untracked_allocs;
+    out.host_untracked_allocs = host_untracked_allocs();
     out.sealed = impl->sealed;
     return out;
 }
 
-std::string StaticPool::format_mem_stats() const {
+size_t StaticPool::format_mem_stats(char* buf, size_t cap) const noexcept {
+    if (!buf || cap == 0) return 0;
     const PoolStats s = stats();
-    char buf[384];
-    std::snprintf(
-        buf, sizeof(buf),
+    const int n = std::snprintf(
+        buf, cap,
         "MEM total_mib=%llu used_mib=%llu weights_mib=%llu kv_used_pages=%d kv_free_pages=%d "
-        "gdn_mib=%llu scratch_mib=%llu vision_mib=%llu untracked_allocs=%llu",
+        "gdn_mib=%llu scratch_mib=%llu vision_mib=%llu untracked_allocs=%llu host_untracked_allocs=%llu",
         static_cast<unsigned long long>(s.cap_bytes >> 20),
         static_cast<unsigned long long>(bytes_to_mib_ceil(s.used_bytes)),
         static_cast<unsigned long long>(bytes_to_mib_ceil(s.arena_used[static_cast<int>(ArenaKind::WeightsNonCoherent)])),
@@ -517,8 +658,52 @@ std::string StaticPool::format_mem_stats() const {
         static_cast<unsigned long long>(bytes_to_mib_ceil(s.arena_used[static_cast<int>(ArenaKind::GdnSlots)])),
         static_cast<unsigned long long>(bytes_to_mib_ceil(s.arena_used[static_cast<int>(ArenaKind::Scratch)])),
         static_cast<unsigned long long>(bytes_to_mib_ceil(s.arena_used[static_cast<int>(ArenaKind::VisionTransient)])),
-        static_cast<unsigned long long>(s.untracked_allocs));
+        static_cast<unsigned long long>(s.untracked_allocs),
+        static_cast<unsigned long long>(s.host_untracked_allocs));
+    if (n <= 0) { buf[0] = '\0'; return 0; }
+    return static_cast<size_t>(n) >= cap ? cap - 1 : static_cast<size_t>(n);
+}
+
+std::string StaticPool::format_mem_stats() const {
+    char buf[384];
+    format_mem_stats(buf, sizeof(buf));
     return std::string(buf);
+}
+
+uint64_t host_untracked_allocs() noexcept {
+    return g_host_untracked_allocs.load(std::memory_order_relaxed);
+}
+
+uint64_t host_untracked_bytes() noexcept {
+    return g_host_untracked_bytes.load(std::memory_order_relaxed);
+}
+
+void reset_host_untracked_allocs() noexcept {
+    g_host_untracked_allocs.store(0, std::memory_order_relaxed);
+    g_host_untracked_bytes.store(0, std::memory_order_relaxed);
+    g_host_alloc_log_count.store(0, std::memory_order_relaxed);
+}
+
+void host_alloc_guard_set_sealed(bool sealed) noexcept {
+    if (sealed) {
+        const int mode = parse_trap_host_alloc_env();
+        g_host_alloc_trap_mode.store(mode, std::memory_order_relaxed);
+        g_host_alloc_log_count.store(0, std::memory_order_relaxed);
+#ifdef __linux__
+        if (mode != 0) {
+            // Warm up libgcc_s dlopen inside glibc backtrace() BEFORE arming the guard.
+            void* dummy[2];
+            (void)::backtrace(dummy, 2);
+        }
+#endif
+        g_host_alloc_sealed.store(true, std::memory_order_release);
+    } else {
+        g_host_alloc_sealed.store(false, std::memory_order_release);
+    }
+}
+
+bool host_alloc_guard_sealed() noexcept {
+    return g_host_alloc_sealed.load(std::memory_order_acquire);
 }
 
 StaticPool& global_pool() {

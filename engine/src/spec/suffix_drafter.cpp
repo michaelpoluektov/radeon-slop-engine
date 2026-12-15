@@ -1,8 +1,10 @@
 // src/spec/suffix_drafter.cpp - see include/strata/spec/suffix_drafter.hpp.
 #include "strata/spec/suffix_drafter.hpp"
+#include "q4/fixed_containers.hpp"
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -36,8 +38,7 @@ struct ColFit {
     }
 };
 
-bool fit_column(const std::vector<long long>& v, ColFit& f) {
-    const int t = static_cast<int>(v.size());
+bool fit_column(const long long* v, int t, ColFit& f) {
     if (t < 3) return false;
     long long lvl[4][8];
     int len[4];
@@ -67,8 +68,7 @@ int numeric_progression_draft(const std::vector<int32_t>& h, int d0, int max_k, 
     if (d0 < 0 || n < 8 || max_k <= 0) return 0;
     auto isd = [&](int t) { return t >= d0 && t < d0 + 10; };
     const int W = std::min(n, 400);
-    std::vector<Seg> segs;
-    segs.reserve(96);
+    strata::q4lite::FixedVec<Seg, 400> segs;
     for (int i = n - W; i < n;) {
         const bool d = isd(h[i]);
         int j = i + 1;
@@ -76,16 +76,17 @@ int numeric_progression_draft(const std::vector<int32_t>& h, int d0, int max_k, 
         segs.push_back({i, j, d});
         i = j;
     }
-    if (segs.size() > 1) segs.erase(segs.begin());   // the first one may be cut by the window
-    std::vector<int> ns;                             // segment index of every number
+    if (segs.size() > 1) segs.erase(segs.cbegin());   // the first one may be cut by the window
+    strata::q4lite::FixedVec<int, 400> ns;            // segment index of every number
     for (size_t k = 0; k < segs.size(); ++k)
         if (segs[k].num) ns.push_back(static_cast<int>(k));
     const int m = static_cast<int>(ns.size());
     if (m < 4) return 0;
     const bool ends_num = segs.back().num;
     const int kn = ends_num ? m - 1 : m;   // complete numbers: 0 .. kn-1
-    std::vector<long long> val(kn, -1);
+    long long val[400];
     for (int i = 0; i < kn; ++i) {
+        val[i] = -1;
         const Seg& g = segs[ns[i]];
         if (g.e - g.s > 12) continue;
         long long x = 0;
@@ -114,16 +115,17 @@ int numeric_progression_draft(const std::vector<int32_t>& h, int d0, int max_k, 
         ColFit fits[8];
         bool fitted[8] = {false, false, false, false, false, false, false, false};
         for (int c = 0; c < p; ++c) {
-            std::vector<long long> v;
+            long long v[8];
+            int vn = 0;
             int last = -1;
-            for (int i = kn - 1; i >= 0 && static_cast<int>(v.size()) < 6; --i)
+            for (int i = kn - 1; i >= 0 && vn < 6; --i)
                 if (i % p == c) {
-                    if (val[i] < 0) { v.clear(); break; }
+                    if (val[i] < 0) { vn = 0; break; }
                     if (last < 0) last = i;
-                    v.push_back(val[i]);
+                    v[vn++] = val[i];
                 }
-            std::reverse(v.begin(), v.end());
-            if (last >= 0 && fit_column(v, fits[c])) {
+            for (int a = 0, b = vn - 1; a < b; ++a, --b) std::swap(v[a], v[b]);
+            if (last >= 0 && fit_column(v, vn, fits[c])) {
                 fits[c].at = last;
                 fitted[c] = true;
             }
@@ -135,22 +137,24 @@ int numeric_progression_draft(const std::vector<int32_t>& h, int d0, int max_k, 
             while (f.at < idx) { x = f.advance(); f.at += p; }
             return x >= 0;
         };
-        std::vector<int32_t> toks;
+        strata::q4lite::FixedVec<int32_t, 512> toks;
         int idx = m - 1;
+        char dbuf[32];
         if (ends_num) {
             long long x = 0;
             if (!number_at(idx, x)) continue;
-            const std::string d = std::to_string(x);
+            const auto res = std::to_chars(dbuf, dbuf + sizeof(dbuf), x);
+            const int dlen = static_cast<int>(res.ptr - dbuf);
             const Seg& g = segs.back();
             const int lp = g.e - g.s;
-            if (static_cast<int>(d.size()) < lp) continue;
+            if (dlen < lp) continue;
             bool pre = true;
-            for (int j = 0; j < lp && pre; ++j) pre = (d[j] - '0') == h[g.s + j] - d0;
+            for (int j = 0; j < lp && pre; ++j) pre = (dbuf[j] - '0') == h[g.s + j] - d0;
             if (!pre) continue;
-            for (size_t j = lp; j < d.size(); ++j) toks.push_back(d0 + (d[j] - '0'));
+            for (int j = lp; j < dlen; ++j) (void) toks.try_push_back(d0 + (dbuf[j] - '0'));
             const int t = tsep(idx % p);
             if (t < 0) continue;
-            for (int j = 0; j < sep_len(t); ++j) toks.push_back(sep_tok(t, j));
+            for (int j = 0; j < sep_len(t); ++j) (void) toks.try_push_back(sep_tok(t, j));
         } else {
             const int t = tsep(idx % p);
             if (t < 0) continue;
@@ -160,21 +164,22 @@ int numeric_progression_draft(const std::vector<int32_t>& h, int d0, int max_k, 
             bool pre = true;
             for (int j = 0; j < lp && pre; ++j) pre = h[g.s + j] == sep_tok(t, j);
             if (!pre) continue;
-            for (int j = lp; j < sep_len(t); ++j) toks.push_back(sep_tok(t, j));
+            for (int j = lp; j < sep_len(t); ++j) (void) toks.try_push_back(sep_tok(t, j));
         }
-        while (static_cast<int>(toks.size()) < max_k) {
+        while (static_cast<int>(toks.size()) < max_k && !toks.full()) {
             ++idx;
             long long x = 0;
             if (!number_at(idx, x)) break;
-            const std::string d = std::to_string(x);
-            for (char ch : d) toks.push_back(d0 + (ch - '0'));
+            const auto res = std::to_chars(dbuf, dbuf + sizeof(dbuf), x);
+            const int dlen = static_cast<int>(res.ptr - dbuf);
+            for (int j = 0; j < dlen; ++j) (void) toks.try_push_back(d0 + (dbuf[j] - '0'));
             const int t = tsep(idx % p);
             if (t < 0) break;
-            for (int j = 0; j < sep_len(t); ++j) toks.push_back(sep_tok(t, j));
+            for (int j = 0; j < sep_len(t); ++j) (void) toks.try_push_back(sep_tok(t, j));
         }
         const int k = std::min<int>(max_k, static_cast<int>(toks.size()));
         if (k <= 0) continue;
-        for (int i = 0; i < k; ++i) out[i] = toks[i];
+        for (int i = 0; i < k; ++i) out[i] = toks[static_cast<size_t>(i)];
         return k;
     }
     return 0;

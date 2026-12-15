@@ -51,6 +51,9 @@ public:
 
     // fsync + atomic rename(tmp_path, final_path).
     static bool commit_atomic(int fd, const std::string& tmp_path, const std::string& final_path, std::string& err);
+
+    // Pre-spawns the persistent background I/O worker pool so post-seal snapshot I/O performs zero thread spawns.
+    static void warm_pool(int n_threads = kDefaultIoThreads);
 };
 
 // -----------------------------------------------------------------------------

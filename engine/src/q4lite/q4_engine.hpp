@@ -173,6 +173,7 @@ public:
     bool kv_load(int slot, const std::string& path, int req_pages, uint32_t& pages_loaded_out, int& pos_out,
                  uint64_t& bytes_out, double& ms_out, std::string& err);
     KvStats kv_stats() const;
+    size_t format_mem_stats(char* buf, size_t cap, uint64_t vision_bytes = 0) const;
     std::string format_mem_stats(uint64_t vision_bytes = 0) const;
 
     // test hook: named intermediates "L<il>.<tag>" of the last forward() when opt.capture: [N][width] floats

@@ -819,13 +819,15 @@ struct Q4Mtp::Impl {
     bool em_want_ridx = false;
     bool em_uniform = false;
 
+    template <class SecFn>
     bool body(int n, const float* d_R, const int* ids_dev, int mode, int pos0, const int* keep_dev, int* d_tok_out,
-              const std::function<void(const char*)>& sec, std::string& err,
+              SecFn&& sec, std::string& err,
               const int32_t* d_anc_in = nullptr, const int32_t* d_kv_slot_in = nullptr);
     void head_top4(int b, const float* R_rows, gpu::MtpDraftTop4Dev* out_top4, cudaStream_t st);
     bool draft_step_body(int j, cudaStream_t st, std::string& err);
     bool draft_step(int j, std::string& err);
-    bool run_graph(cudaGraphExec_t& ge, int& state, const std::function<bool(cudaStream_t)>& body_fn, std::string& err);
+    template <class BodyFn>
+    bool run_graph(cudaGraphExec_t& ge, int& state, BodyFn&& body_fn, std::string& err);
     void build_head_q4(int rows);
 
     void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout) {
@@ -1518,8 +1520,9 @@ const float* Q4Mtp::last_stream() const { return p_->last_n > 0 ? p_->Rsel : nul
 //   mode 2   : mode 1 + the commit with *keep_dev rows (the refresh window of a speculative round)
 //   mode 3   : provisional tree attention (attn_window_tree_dev, never mutating ix_tail/ix_pooled; d_anc_in & d_kv_slot_in set by caller)
 //   afterwards Rsel = row (keep_dev ? *keep_dev - 1 : n - 1) of the drafter's streams; head: its greedy token -> d_tok_out (device int)
+template <class SecFn>
 bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, int pos0, const int* keep_dev, int* d_tok_out,
-                       const std::function<void(const char*)>& sec, std::string& err,
+                       SecFn&& sec, std::string& err,
                        const int32_t* d_anc_in, const int32_t* d_kv_slot_in) {
     const Q4Cfg& c = this->c;
     cudaStream_t s = this->s;
@@ -1917,7 +1920,7 @@ bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
 bool Q4Mtp::Impl::draft_step_body(int j, cudaStream_t st, std::string& err) {
     const int32_t* d_dep = d_lin_dep + (j - 1);
     attn_win_set_tree_slots_dev(as, win, d_pn, d_dep, d_dep, 1, st);
-    const std::function<void(const char*)> nosec = [](const char*) {};
+    auto nosec = [](const char*) {};
     conf_dst = (need_conf || halo) ? d_conf + j : nullptr;
     tok2_dst = d_dr2 ? d_dr2 + j : nullptr;
     return body(1, Rsel, d_dr + (j - 1), 3, 0, nullptr, d_dr + j, nosec, err, d_lin_dep, d_dep);
@@ -1928,7 +1931,8 @@ bool Q4Mtp::Impl::draft_step(int j, std::string& err) {
     return run_graph(gstep[j], gstate_step[j], launch, err);
 }
 
-bool Q4Mtp::Impl::run_graph(cudaGraphExec_t& ge, int& state, const std::function<bool(cudaStream_t)>& body_fn, std::string& err) {
+template <class BodyFn>
+bool Q4Mtp::Impl::run_graph(cudaGraphExec_t& ge, int& state, BodyFn&& body_fn, std::string& err) {
     if (state == 0 || !use_graphs) {   // first call: eagerly (kernel warm-up)
         const bool ok = body_fn(s);
         if (ok && use_graphs) state = 1;
@@ -1978,7 +1982,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
         gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
         gpu::scalar_sub(I.d_mtp_p0, sd.p0, I.d_pos_off, st);
         attn_win_set_pos_dev(I.as, I.win, I.d_mtp_p0, 0, N, st);
-        const std::function<void(const char*)> nosec = [](const char*) {};
+        auto nosec = [](const char*) {};
         I.conf_dst = (I.need_conf || I.halo) ? I.d_conf : nullptr;
         I.tok2_dst = I.d_dr2;
         if (!I.body(N, sd.R, I.d_ids, 2, 0, sd.keep, I.d_dr, nosec, err)) return false;
@@ -1991,7 +1995,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
         gpu::scalar_sub(I.d_mtp_p0, sd.p0, I.d_pos_off, st);
         gpu::tail_prep(sd.ids, sd.am, sd.keep, sd.R, N, I.tail, HD, I.d_mtp_p0, I.d_ids, I.d_Rtail, I.d_aux, st);
         attn_win_set_pos_dev(I.as, I.win, I.d_aux, 0, I.tail, st);
-        const std::function<void(const char*)> nosec = [](const char*) {};
+        auto nosec = [](const char*) {};
         I.conf_dst = (I.need_conf || I.halo) ? I.d_conf : nullptr;
         I.tok2_dst = I.d_dr2;
         if (!I.body(I.tail, I.d_Rtail, I.d_ids, 2, 0, I.d_aux + 1, I.d_dr, nosec, err)) return false;
@@ -2083,7 +2087,7 @@ bool Q4Mtp::draft_frontier_batch(const int parent_slots[4], const int dst_slots[
         const int HD = I.c.hcD();
         gpu::gather_batch_rows(I.d_Rtree, I.d_batch_meta->parent_slots, b, HD, I.d_Rbatch, st);
         attn_win_set_tree_slots_dev(I.as, I.win, I.d_pn, I.d_batch_meta->depth, I.d_batch_meta->kv_slot, b, st);
-        const std::function<void(const char*)> nosec = [](const char*) {};
+        auto nosec = [](const char*) {};
         I.conf_dst = nullptr;
         I.tok2_dst = nullptr;
         if (!I.body(b, I.d_Rbatch, I.d_batch_meta->ids, 3, 0, nullptr, nullptr, nosec, err,
@@ -2110,7 +2114,7 @@ bool Q4Mtp::refresh_and_sync_linear(const Q4Engine::SpecDev& sd, int N, int& kee
         gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
         gpu::scalar_sub(I.d_mtp_p0, sd.p0, I.d_pos_off, st);
         attn_win_set_pos_dev(I.as, I.win, I.d_mtp_p0, 0, N, st);
-        const std::function<void(const char*)> nosec = [](const char*) {};
+        auto nosec = [](const char*) {};
         I.conf_dst = nullptr;
         I.tok2_dst = nullptr;
         if (!I.body(N, sd.R, I.d_ids, 2, 0, sd.keep, nullptr, nosec, err)) return false;
@@ -2142,7 +2146,7 @@ bool Q4Mtp::refresh_and_sync_tree(const Q4Engine::SpecDev& sd, const Q4Engine::T
         gpu::gather_rows_by_slots(sd.R, td.win_slots, sd.keep, N, HD, I.d_Rtree, st);
         gpu::scalar_sub(I.d_mtp_p0, sd.p0, I.d_pos_off, st);
         attn_win_set_pos_dev(I.as, I.win, I.d_mtp_p0, 0, N, st);
-        const std::function<void(const char*)> nosec = [](const char*) {};
+        auto nosec = [](const char*) {};
         I.conf_dst = nullptr;
         I.tok2_dst = nullptr;
         if (!I.body(N, I.d_Rtree, I.d_ids, 2, 0, sd.keep, nullptr, nosec, err)) return false;
@@ -2277,10 +2281,32 @@ void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win,
 
 
 // ------------------------------------------------------------------------------------------------ the decoder (CLI and serve)
-SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m, int K) : eng_(e), mtp_(m), K_(K) {
+struct SpecDecoder::Scratch {
+    std::vector<int> nt_buf;
+    std::vector<float> win_lg;
+    std::vector<float> copy;
+    std::vector<float> lg_single;
+    std::vector<int> scratch;
+    std::vector<int> hist;
+    std::vector<gpu::SpecPenEntry> pen_host;
+};
+
+SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m, int K) : eng_(e), mtp_(m), K_(K), sc_(new Scratch()) {
     if (eng_.halo_mode() != 0 && halo_q4_env_sub("STRATA_HALO_Q4_PLD", false)) {
         const size_t cap = static_cast<size_t>(std::max<int>(eng_.opt.max_ctx, 8192)) + 4096;
         halo_pld_.reset(new strata::spec::SuffixDrafter(3, 64, cap));
+    }
+    sc_->nt_buf.resize(static_cast<size_t>(std::max<int>(eng_.opt.max_tokens, 64)));
+    sc_->scratch.reserve(256);
+    sc_->pen_host.reserve(256);
+    sc_->hist.reserve(static_cast<size_t>(std::max<int>(eng_.opt.max_ctx, 256)) + 64);
+    const size_t V = static_cast<size_t>(std::max<int>(eng_.vocab(), 0));
+    if (V > 0) {
+        sc_->lg_single.reserve(V);
+        sc_->copy.reserve(V);
+        if (strata::core::q4_arch_env_set("STRATA_Q4_SPEC_GPU") && !strata::core::q4_arch_env_on("STRATA_Q4_SPEC_GPU")) {
+            sc_->win_lg.reserve(static_cast<size_t>(16) * V);
+        }
     }
 }
 SpecDecoder::~SpecDecoder() = default;
@@ -2309,35 +2335,37 @@ bool SpecDecoder::chunk(const int* ids, int n, int done, int next_tok, std::stri
         // Bounded prompt-tail catch-up runs only on the last chunk in start(), avoiding multi-second full-prompt MTP prefill stalls.
         return true;
     }
-    std::vector<int> nt(n);
+    if (static_cast<int>(sc_->nt_buf.size()) < n) sc_->nt_buf.resize(static_cast<size_t>(n));
+    int* nt = sc_->nt_buf.data();
     for (int i = 0; i + 1 < n; ++i) nt[i] = ids[i + 1];
     nt[n - 1] = next_tok;
-    if (!mtp_.step(eng_.streams_dev(), nt.data(), n, done, nullptr, err)) return false;
+    if (!mtp_.step(eng_.streams_dev(), nt, n, done, nullptr, err)) return false;
     mtp_pos_ = done + n;
     return true;
 }
 
 bool SpecDecoder::start(const int* ids, int n, int done, int first_tok, std::string& err) {
-    std::vector<int> nt(n);
+    if (static_cast<int>(sc_->nt_buf.size()) < n) sc_->nt_buf.resize(static_cast<size_t>(n));
+    int* nt = sc_->nt_buf.data();
     for (int i = 0; i + 1 < n; ++i) nt[i] = ids[i + 1];
     nt[n - 1] = first_tok;
     int d1 = 0;
     const int lim = mtp_prompt_tail_limit();
     if (lim <= 0) {
-        if (!mtp_.step(eng_.streams_dev(), nt.data(), n, done, dcfg_.enabled ? nullptr : &d1, err)) return false;
+        if (!mtp_.step(eng_.streams_dev(), nt, n, done, dcfg_.enabled ? nullptr : &d1, err)) return false;
     } else {
         const bool can_continue = (done == mtp_pos_) && (done >= mtp_.pos_offset()) && (n <= lim) &&
                                   ((done - mtp_.pos_offset()) + n <= eng_.opt.max_ctx);
         if (can_continue) {
             const int pos0 = done - mtp_.pos_offset();
-            if (!mtp_.step(eng_.streams_dev(), nt.data(), n, pos0, dcfg_.enabled ? nullptr : &d1, err)) return false;
+            if (!mtp_.step(eng_.streams_dev(), nt, n, pos0, dcfg_.enabled ? nullptr : &d1, err)) return false;
         } else {
             const int keep_n = std::min(n, lim);
             const int skip = n - keep_n;
             mtp_.reset();
             mtp_.set_pos_offset(done + skip);
             const size_t hd = static_cast<size_t>(mtp_.stream_width());
-            if (!mtp_.step(eng_.streams_dev() + static_cast<size_t>(skip) * hd, nt.data() + skip, keep_n, 0, dcfg_.enabled ? nullptr : &d1, err)) return false;
+            if (!mtp_.step(eng_.streams_dev() + static_cast<size_t>(skip) * hd, nt + skip, keep_n, 0, dcfg_.enabled ? nullptr : &d1, err)) return false;
         }
     }
     mtp_pos_ = done + n;
@@ -2388,14 +2416,14 @@ bool SpecDecoder::warm(std::string& err) {
         eng_.reset();
         mtp_.reset();
         int rep[40];
-        std::vector<int> tmp(16);
+        int tmp[16];
         for (int i = 0; i < 16; ++i) tmp[i] = 1000 + 37 * i;
         // a 2-token prefill gives the windows a context; the drafter has no rows (only its warm-up matters)
         int am0 = -1;
-        if (!eng_.forward(tmp.data(), 2, 1, nullptr, err, &am0)) return false;
+        if (!eng_.forward(tmp, 2, 1, nullptr, err, &am0)) return false;
         for (int n = 2; n <= lk_.max_t; ++n) {
             if (!eng_.window_ok(n)) continue;
-            if (!eng_.spec_launch(tmp.data(), n, err)) return false;
+            if (!eng_.spec_launch(tmp, n, err)) return false;
             if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), n, rep, err)) return false;
             eng_.spec_finish(std::max(1, std::min(rep[0], n)));
         }
@@ -2406,8 +2434,8 @@ bool SpecDecoder::warm(std::string& err) {
     return true;
 }
 
-bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng, const std::function<bool(int)>& emit,
-                         const std::function<bool()>& cancelled, SpecStats* st, DecodeEnd& end, std::string& err) {
+bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng, EmitRef emit,
+                         CancelRef cancelled, SpecStats* st, DecodeEnd& end, std::string& err) {
     if (dcfg_.enabled) return decode_dynamic(seq, made, limit, sp, rng, emit, cancelled, st, end, err);
     using clk = std::chrono::steady_clock;
     const int K = K_, V = eng_.vocab();
@@ -2427,13 +2455,18 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                                 maxN <= gpu::SpecGpuSamplerWs::kMaxN &&
                                 (pooled_ws != nullptr || !global_pool().sealed());
     int win[16], rep[40];
-    std::vector<float> win_lg, copy;
-    std::vector<int> scratch, hist;
-    std::vector<gpu::SpecPenEntry> pen_host;
+    std::vector<float>& win_lg = sc_->win_lg;
+    std::vector<float>& copy = sc_->copy;
+    std::vector<int>& scratch = sc_->scratch;
+    std::vector<int>& hist = sc_->hist;
+    std::vector<gpu::SpecPenEntry>& pen_host = sc_->pen_host;
+    scratch.clear();
+    hist.clear();
+    pen_host.clear();
     gpu::SpecGpuSamplerWs local_gpu_ws;
     struct WsGuard { gpu::SpecGpuSamplerWs& w; ~WsGuard() { w.release(); } } ws_guard{local_gpu_ws};
     gpu::SpecGpuSamplerWs& gpu_ws = pooled_ws ? *pooled_ws : local_gpu_ws;
-    if (sampled && !use_gpu_sample) win_lg.resize(static_cast<size_t>(maxN) * V);
+    if (sampled && !use_gpu_sample && win_lg.size() < static_cast<size_t>(maxN) * V) win_lg.resize(static_cast<size_t>(maxN) * V);
     Dist dist;
     if (host_src) hd_->rebuild(seq);
     auto win_cap_ok = [&](int wn) { return eng_.window_ok(wn); };
@@ -2646,7 +2679,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
 }
 
 bool SpecDecoder::decode_dynamic(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng,
-                                 const std::function<bool(int)>& emit, const std::function<bool()>& cancelled,
+                                 EmitRef emit, CancelRef cancelled,
                                  SpecStats* st, DecodeEnd& end, std::string& err) {
     using clk = std::chrono::steady_clock;
     const int V = eng_.vocab();
@@ -2667,19 +2700,25 @@ bool SpecDecoder::decode_dynamic(std::vector<int>& seq, int& made, int limit, co
                                 max_n_cfg <= gpu::SpecGpuSamplerWs::kMaxN &&
                                 (pooled_ws != nullptr || !global_pool().sealed());
 
-    // Pre-reserve all host scratch buffers ONCE before the decode loop (zero hot heap allocations!).
-    seq.reserve(seq.size() + static_cast<size_t>(std::max(0, limit - made)) + 32);
-    std::vector<float> win_lg, copy, lg_single;
-    std::vector<int> scratch, hist;
-    std::vector<gpu::SpecPenEntry> pen_host;
-    scratch.reserve(256);
-    pen_host.reserve(256);
+    // Reuse pre-allocated SpecDecoder::Scratch buffers (zero per-request heap allocations after seal!).
+    const size_t seq_need = seq.size() + static_cast<size_t>(std::max(0, limit - made)) + 32;
+    if (seq.capacity() < seq_need) seq.reserve(seq_need);
+    std::vector<float>& win_lg = sc_->win_lg;
+    std::vector<float>& copy = sc_->copy;
+    std::vector<float>& lg_single = sc_->lg_single;
+    std::vector<int>& scratch = sc_->scratch;
+    std::vector<int>& hist = sc_->hist;
+    std::vector<gpu::SpecPenEntry>& pen_host = sc_->pen_host;
+    scratch.clear();
+    hist.clear();
+    pen_host.clear();
     if (sampled && !use_gpu_sample) {
-        win_lg.resize(static_cast<size_t>(max_n_cfg) * V);
-        copy.reserve(static_cast<size_t>(V));
-        hist.reserve(seq.capacity());
+        const size_t wneed = static_cast<size_t>(max_n_cfg) * V;
+        if (win_lg.size() < wneed) win_lg.resize(wneed);
+        if (copy.capacity() < static_cast<size_t>(V)) copy.reserve(static_cast<size_t>(V));
+        if (hist.capacity() < seq.capacity()) hist.reserve(seq.capacity());
     }
-    if (sampled) lg_single.reserve(static_cast<size_t>(V));
+    if (sampled && lg_single.capacity() < static_cast<size_t>(V)) lg_single.reserve(static_cast<size_t>(V));
 
     gpu::SpecGpuSamplerWs local_gpu_ws;
     struct WsGuard { gpu::SpecGpuSamplerWs& w; ~WsGuard() { w.release(); } } ws_guard{local_gpu_ws};
@@ -3290,8 +3329,13 @@ bool tree_verify_selftest(Q4Engine& eng, std::string& report) {
                            int& post_am, std::vector<float>& post_lg) -> bool {
         int r0 = -1;
         if (!prefill6(r0)) return false;
-        lgs.resize(static_cast<size_t>(len));
-        ams.resize(static_cast<size_t>(len));
+        {
+            ScopedAllowHostAlloc allow_test_ref;
+            lgs.resize(static_cast<size_t>(len));
+            for (int k = 0; k < len; ++k) lgs[k].reserve(static_cast<size_t>(V));
+            ams.resize(static_cast<size_t>(len));
+            post_lg.reserve(static_cast<size_t>(V));
+        }
         for (int k = 0; k < len; ++k) {
             const int tk = toks_raw[orig_path[k]];
             if (!eng.forward(&tk, 1, 1, &lgs[k], err, &ams[k])) return false;
@@ -3333,9 +3377,10 @@ bool tree_verify_selftest(Q4Engine& eng, std::string& report) {
     const bool exact_mode = (eng.halo_mode() != 2);
     bool all_ok = (tr.max_gdn_slots <= 3);
     char buf[256];
+    auto append_report = [&](const char* s) { ScopedAllowHostAlloc allow_rep; report += s; };
     std::snprintf(buf, sizeof buf, "tree-selftest (%s): N=12 max_gdn_slots=%d (limit 3) %s\n",
                   exact_mode ? "exact" : "fast", tr.max_gdn_slots, tr.max_gdn_slots <= 3 ? "ok" : "FAIL");
-    report += buf;
+    append_report(buf);
 
     // 0. Linear-Tree (N=12) vs Linear spec_launch(N=12): verifies 0-drift parity of tree kernels vs linear kernels in BOTH fast & exact modes!
     // Run BEFORE the branching tree launch so the branching tree remains the active pending window for Arm B commit below!
@@ -3348,9 +3393,15 @@ bool tree_verify_selftest(Q4Engine& eng, std::string& report) {
             lin_tr.parent[i] = i - 1;
         }
         lin_tr.finalize_hld_dfs(4, 3);
-        std::vector<float> lg_lin(static_cast<size_t>(12) * V), lg_ltr(static_cast<size_t>(12) * V);
+        std::vector<float> lg_lin, lg_ltr;
+        {
+            ScopedAllowHostAlloc allow_test_ref;
+            lg_lin.resize(static_cast<size_t>(12) * V);
+            lg_ltr.resize(static_cast<size_t>(12) * V);
+        }
         if (!prefill6(root_tok) || !eng.spec_launch(lin_tr.token_id, 12, err, true) || !eng.spec_logits(lg_lin.data(), 12, err) ||
             !eng.spec_commit_keep(1, lin_tr.token_id[1], err)) {
+            ScopedAllowHostAlloc allow_rep;
             report += "tree-selftest linear ref failed: " + err + "\n";
             return false;
         }
@@ -3358,6 +3409,7 @@ bool tree_verify_selftest(Q4Engine& eng, std::string& report) {
         if (!prefill6(root_tok) ||
             !eng.spec_launch_tree(lin_tr.token_id, lin_tr.parent, lin_tr.depth, lin_tr.gdn_save, lin_tr.gdn_load, &lin_tr.anc[0][0], 12, err, true) ||
             !eng.spec_logits(lg_ltr.data(), 12, err)) {
+            ScopedAllowHostAlloc allow_rep;
             report += "tree-selftest linear-tree failed: " + err + "\n";
             return false;
         }
@@ -3378,17 +3430,19 @@ bool tree_verify_selftest(Q4Engine& eng, std::string& report) {
         all_ok = all_ok && ok_lt;
         std::snprintf(buf, sizeof buf, "  linear-tree vs spec_launch (N=12): argmax %d/12, max_logit_diff=%.6f, min_cos=%.6f -> %s\n",
                       am_lt, worst_lt, min_cos_lt, ok_lt ? "ok" : "FAIL");
-        report += buf;
+        append_report(buf);
     }
 
     // Run tree verify in sampled mode (all 12 logits rows) and compare every arm node vs N=1 reference!
-    if (!prefill6(root_tok)) { report = "tree-selftest prefill2: " + err + "\n"; return false; }
+    if (!prefill6(root_tok)) { ScopedAllowHostAlloc a; report = "tree-selftest prefill2: " + err + "\n"; return false; }
     if (!eng.spec_launch_tree(tr.token_id, tr.parent, tr.depth, tr.gdn_save, tr.gdn_load, &tr.anc[0][0], 12, err, true)) {
+        ScopedAllowHostAlloc a;
         report = "tree-selftest spec_launch_tree(sample): " + err + "\n";
         return false;
     }
-    std::vector<float> tree_lg(static_cast<size_t>(12) * V);
-    if (!eng.spec_logits(tree_lg.data(), 12, err)) { report = "tree-selftest spec_logits: " + err + "\n"; return false; }
+    std::vector<float> tree_lg;
+    { ScopedAllowHostAlloc allow_test_ref; tree_lg.resize(static_cast<size_t>(12) * V); }
+    if (!eng.spec_logits(tree_lg.data(), 12, err)) { ScopedAllowHostAlloc a; report = "tree-selftest spec_logits: " + err + "\n"; return false; }
 
     auto check_arm = [&](const char* name, const int* orig_path, int len,
                          const std::vector<std::vector<float>>& ref_lgs, const std::vector<int>& ref_ams) {
@@ -3409,7 +3463,7 @@ bool tree_verify_selftest(Q4Engine& eng, std::string& report) {
         all_ok = all_ok && ok;
         std::snprintf(buf, sizeof buf, "  arm %s (%d nodes): argmax %d/%d, max_logit_diff=%.5f, min_cos=%.6f -> %s\n",
                       name, len, am_ok, len, worst, min_cos, ok ? "ok" : "FAIL");
-        report += buf;
+        append_report(buf);
     };
     check_arm("A (greedy)", armA, 5, ref_lgA, ref_amA);
     check_arm("B (root-split)", armB, 4, ref_lgB, ref_amB);
@@ -3425,13 +3479,16 @@ bool tree_verify_selftest(Q4Engine& eng, std::string& report) {
         !cu_ok(cudaMemcpyAsync(td.win_slots, b_slots, sizeof(b_slots), cudaMemcpyHostToDevice, eng.stream()), "selftest slotsB H2D", err) ||
         !cu_ok(cudaMemcpyAsync(td.bonus_tok, &bonus_b, sizeof(int), cudaMemcpyHostToDevice, eng.stream()), "selftest bonusB H2D", err) ||
         !eng.spec_commit_tree_dev(err)) {
+        ScopedAllowHostAlloc a;
         report += "tree-selftest commit Arm B failed: " + err + "\n";
         return false;
     }
     eng.spec_finish_tree(b_slots, keep_b);
     std::vector<float> post_lgB;
+    { ScopedAllowHostAlloc a; post_lgB.reserve(static_cast<size_t>(V)); }
     int post_amB = -1;
     if (!eng.forward(&bonus_b, 1, 1, &post_lgB, err, &post_amB)) {
+        ScopedAllowHostAlloc a;
         report += "tree-selftest post-commit B forward failed: " + err + "\n";
         return false;
     }
@@ -3443,14 +3500,16 @@ bool tree_verify_selftest(Q4Engine& eng, std::string& report) {
     all_ok = all_ok && okB;
     std::snprintf(buf, sizeof buf, "  commit Arm B (sibling branch) + next N=1: argmax %d==%d, max_logit_diff=%.5f, cos=%.6f -> %s\n",
                   post_amB, ref_postB, post_mdB, post_cosB, okB ? "ok" : "FAIL");
-    report += buf;
+    append_report(buf);
 
     // Test greedy auto-accept + commit (spec_launch_tree sample=false): run 3 times (eager, capture, replay) and assert exact determinism!
-    std::vector<float> eager_post_lgA;
+    std::vector<float> eager_post_lgA, post_lgA;
+    { ScopedAllowHostAlloc a; eager_post_lgA.reserve(static_cast<size_t>(V)); post_lgA.reserve(static_cast<size_t>(V)); }
     int eager_keep = 0, eager_bonus = -1, eager_post = -1;
     for (int pass = 0; pass < 3; ++pass) {
-        if (!prefill6(root_tok)) { report += "tree-selftest prefill3: " + err + "\n"; return false; }
+        if (!prefill6(root_tok)) { ScopedAllowHostAlloc a; report += "tree-selftest prefill3: " + err + "\n"; return false; }
         if (!eng.spec_launch_tree(tr.token_id, tr.parent, tr.depth, tr.gdn_save, tr.gdn_load, &tr.anc[0][0], 12, err, false)) {
+            ScopedAllowHostAlloc a;
             report += "tree-selftest greedy pass " + std::to_string(pass) + ": " + err + "\n";
             return false;
         }
@@ -3459,13 +3518,15 @@ bool tree_verify_selftest(Q4Engine& eng, std::string& report) {
             !cu_ok(cudaMemcpyAsync(&g_bonus, td.bonus_tok, sizeof(int), cudaMemcpyDeviceToHost, eng.stream()), "selftest g_bonus", err) ||
             !cu_ok(cudaMemcpyAsync(g_slots, td.win_slots, sizeof(g_slots), cudaMemcpyDeviceToHost, eng.stream()), "selftest g_slots", err) ||
             !cu_ok(cudaStreamSynchronize(eng.stream()), "selftest sync", err)) {
+            ScopedAllowHostAlloc a;
             report += "tree-selftest greedy D2H: " + err + "\n";
             return false;
         }
         eng.spec_finish_tree(g_slots, g_keep);
-        std::vector<float> post_lgA;
+        post_lgA.clear();
         int post_amA = -1;
         if (!eng.forward(&g_bonus, 1, 1, &post_lgA, err, &post_amA)) {
+            ScopedAllowHostAlloc a;
             report += "tree-selftest post-commit A forward: " + err + "\n";
             return false;
         }
@@ -3474,7 +3535,7 @@ bool tree_verify_selftest(Q4Engine& eng, std::string& report) {
         int dummy_am = -1;
         max_diff_and_am(post_lgA.data(), ref_post_lgA.data(), post_mdA, post_cosA, dummy_am);
         if (pass == 0) {
-            eager_post_lgA = post_lgA;
+            eager_post_lgA.assign(post_lgA.begin(), post_lgA.end());
             eager_keep = g_keep;
             eager_bonus = g_bonus;
             eager_post = post_amA;
@@ -3491,7 +3552,7 @@ bool tree_verify_selftest(Q4Engine& eng, std::string& report) {
         std::snprintf(buf, sizeof buf, "  greedy auto-accept pass %d (%s): keep=%d/5 bonus=%d post=%d==%d cos=%.6f det_diff=%.6f -> %s\n",
                       pass, pass == 0 ? "eager" : (pass == 1 ? "capture" : "replay"),
                       g_keep, g_bonus, post_amA, ref_postA, post_cosA, det_diff, okA ? "ok" : "FAIL");
-        report += buf;
+        append_report(buf);
     }
     eng.reset();
     return all_ok;

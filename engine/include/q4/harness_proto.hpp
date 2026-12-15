@@ -2,10 +2,16 @@
 // matching docs/HARNESS_API.md, while keeping backward compatibility with legacy GEN/STOP/QUIT.
 #pragma once
 
+#include "q4/fixed_containers.hpp"
+
 #include <cctype>
+#include <charconv>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strata::q4lite {
@@ -46,73 +52,161 @@ struct HarnessCmd {
     std::vector<std::string> images;
     std::vector<int> ids;
     std::vector<int> stop_ids;
+
+    // Resets all fields while preserving pre-reserved heap capacities of path/ids/stop_ids/images.
+    void reset() noexcept {
+        kind = HarnessCmdKind::Invalid;
+        slot = 0;
+        dst_slot = -1;
+        max_new = 0;
+        new_pos = 0;
+        from_page = 0;
+        pages = -1;
+        spec = -1;
+        temperature = 0.0f;
+        top_p = 1.0f;
+        min_p = 0.0f;
+        top_k = 64;
+        seed = 0;
+        path.clear();
+        images.clear();
+        ids.clear();
+        stop_ids.clear();
+    }
 };
 
 namespace harness_detail {
 
-inline std::vector<std::string> split_ws(const std::string& line) {
-    std::vector<std::string> w;
+inline bool next_ws_tok(std::string_view& rest, std::string_view& tok) noexcept {
     size_t i = 0;
-    while (i < line.size()) {
-        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
-        size_t j = i;
-        while (j < line.size() && line[j] != ' ' && line[j] != '\t') ++j;
-        if (j > i) w.push_back(line.substr(i, j - i));
-        i = j;
+    while (i < rest.size() && (rest[i] == ' ' || rest[i] == '\t')) ++i;
+    if (i >= rest.size()) {
+        rest = std::string_view{};
+        return false;
     }
-    return w;
-}
-
-inline bool parse_int_strict(const std::string& s, int& out) {
-    if (s.empty()) return false;
-    char* e = nullptr;
-    const long v = std::strtol(s.c_str(), &e, 10);
-    if (*e != '\0') return false;
-    out = static_cast<int>(v);
+    size_t j = i;
+    while (j < rest.size() && rest[j] != ' ' && rest[j] != '\t') ++j;
+    tok = rest.substr(i, j - i);
+    rest.remove_prefix(j);
     return true;
 }
 
-inline bool parse_id_csv(const std::string& s, std::vector<int>& out) {
+inline bool parse_int_strict(std::string_view s, int& out) noexcept {
+    if (s.empty()) return false;
+    int v = 0;
+    const char* p = s.data();
+    const char* e = p + s.size();
+    auto res = std::from_chars(p, e, v, 10);
+    if (res.ec != std::errc{} || res.ptr != e) return false;
+    out = v;
+    return true;
+}
+
+inline bool parse_u64_strict(std::string_view s, uint64_t& out) noexcept {
+    if (s.empty()) return false;
+    uint64_t v = 0;
+    const char* p = s.data();
+    const char* e = p + s.size();
+    auto res = std::from_chars(p, e, v, 10);
+    if (res.ec != std::errc{} || res.ptr != e) return false;
+    out = v;
+    return true;
+}
+
+inline double parse_double_sv(std::string_view s) noexcept {
+    char buf[64];
+    const size_t n = s.size() < sizeof(buf) - 1 ? s.size() : sizeof(buf) - 1;
+    std::memcpy(buf, s.data(), n);
+    buf[n] = '\0';
+    return std::atof(buf);
+}
+
+inline int parse_int_loose(std::string_view s) noexcept {
+    int v = 0;
+    if (!s.empty()) {
+        const char* p = s.data();
+        const char* e = p + s.size();
+        (void)std::from_chars(p, e, v, 10);
+    }
+    return v;
+}
+
+inline uint64_t parse_u64_loose(std::string_view s) noexcept {
+    uint64_t v = 0;
+    if (!s.empty()) {
+        const char* p = s.data();
+        const char* e = p + s.size();
+        (void)std::from_chars(p, e, v, 10);
+    }
+    return v;
+}
+
+inline bool parse_id_csv(std::string_view s, std::vector<int>& out) {
     out.clear();
-    size_t p = 0;
-    while (p < s.size()) {
-        char* e = nullptr;
-        const long v = std::strtol(s.c_str() + p, &e, 10);
-        if (e == s.c_str() + p) return false;
-        out.push_back(static_cast<int>(v));
-        p = static_cast<size_t>(e - s.c_str());
-        if (p < s.size()) {
-            if (s[p] != ',') return false;
+    const char* p = s.data();
+    const char* e = p + s.size();
+    while (p < e) {
+        int v = 0;
+        auto res = std::from_chars(p, e, v, 10);
+        if (res.ec != std::errc{} || res.ptr == p) return false;
+        out.push_back(v);
+        p = res.ptr;
+        if (p < e) {
+            if (*p != ',') return false;
             ++p;
         }
     }
     return !out.empty();
 }
 
-inline std::string pct_decode_path(const std::string& s) {
-    std::string o;
+inline int hex_val(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+inline void pct_decode_into(std::string_view s, std::string& o) {
+    o.clear();
     for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '%' && i + 2 < s.size() &&
-            std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
-            std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
-            o += static_cast<char>(std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16));
-            i += 2;
-        } else {
-            o += s[i];
+        if (s[i] == '%' && i + 2 < s.size()) {
+            const int hi = hex_val(s[i + 1]);
+            const int lo = hex_val(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                o.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
         }
+        o.push_back(s[i]);
     }
+}
+
+inline std::string pct_decode_path(std::string_view s) {
+    std::string o;
+    o.reserve(s.size());
+    pct_decode_into(s, o);
     return o;
 }
 
 }  // namespace harness_detail
 
-// Parses a single protocol line into `out`. Returns false and sets `err` on syntax error.
-inline bool parse_harness_cmd(const std::string& line, HarnessCmd& out, std::string& err) {
+// Zero-copy parser for a single protocol line into `out` (reuses pre-reserved capacities of `out`).
+// Returns false and sets `err` on syntax error.
+inline bool parse_harness_cmd(std::string_view line, HarnessCmd& out, std::string& err) {
     using namespace harness_detail;
-    out = HarnessCmd{};
-    const auto w = split_ws(line);
+    out.reset();
+    FixedVec<std::string_view, 64> w;
+    std::string_view rest = line;
+    std::string_view tok;
+    while (next_ws_tok(rest, tok)) {
+        if (!w.try_push_back(tok)) {
+            err = "command has too many tokens";
+            return false;
+        }
+    }
     if (w.empty()) { err = "empty command"; return false; }
-    const std::string& op = w[0];
+    const std::string_view op = w[0];
 
     if (op == "QUIT") { out.kind = HarnessCmdKind::Quit; return true; }
     if (op == "MEM_STATS") { out.kind = HarnessCmdKind::MemStats; return true; }
@@ -149,11 +243,11 @@ inline bool parse_harness_cmd(const std::string& line, HarnessCmd& out, std::str
     }
     if (op == "GDN_SAVE" || op == "GDN_LOAD") {
         if (w.size() != 3 || !parse_int_strict(w[1], out.slot) || out.slot < 0) {
-            err = "expected: " + op + " <slot> <path>";
+            err = std::string("expected: ") + std::string(op) + " <slot> <path>";
             return false;
         }
         out.kind = (op == "GDN_SAVE") ? HarnessCmdKind::GdnSave : HarnessCmdKind::GdnLoad;
-        out.path = pct_decode_path(w[2]);
+        pct_decode_into(w[2], out.path);
         return true;
     }
     if (op == "KV_SAVE") {
@@ -162,15 +256,15 @@ inline bool parse_harness_cmd(const std::string& line, HarnessCmd& out, std::str
             return false;
         }
         out.kind = HarnessCmdKind::KvSave;
-        out.path = pct_decode_path(w[2]);
+        pct_decode_into(w[2], out.path);
         for (size_t k = 3; k < w.size(); ++k) {
-            if (w[k].rfind("from_page=", 0) == 0) {
+            if (w[k].size() >= 10 && w[k].substr(0, 10) == "from_page=") {
                 if (!parse_int_strict(w[k].substr(10), out.from_page) || out.from_page < 0) {
                     err = "KV_SAVE: bad from_page";
                     return false;
                 }
             } else {
-                err = "KV_SAVE: unknown key " + w[k];
+                err = std::string("KV_SAVE: unknown key ") + std::string(w[k]);
                 return false;
             }
         }
@@ -182,15 +276,15 @@ inline bool parse_harness_cmd(const std::string& line, HarnessCmd& out, std::str
             return false;
         }
         out.kind = HarnessCmdKind::KvLoad;
-        out.path = pct_decode_path(w[2]);
+        pct_decode_into(w[2], out.path);
         for (size_t k = 3; k < w.size(); ++k) {
-            if (w[k].rfind("pages=", 0) == 0) {
+            if (w[k].size() >= 6 && w[k].substr(0, 6) == "pages=") {
                 if (!parse_int_strict(w[k].substr(6), out.pages) || out.pages < 0) {
                     err = "KV_LOAD: bad pages";
                     return false;
                 }
             } else {
-                err = "KV_LOAD: unknown key " + w[k];
+                err = std::string("KV_LOAD: unknown key ") + std::string(w[k]);
                 return false;
             }
         }
@@ -203,10 +297,10 @@ inline bool parse_harness_cmd(const std::string& line, HarnessCmd& out, std::str
         }
         out.kind = HarnessCmdKind::Prefill;
         for (size_t k = 2; k + 1 < w.size(); ++k) {
-            if (w[k].rfind("image=", 0) == 0) {
+            if (w[k].size() >= 6 && w[k].substr(0, 6) == "image=") {
                 out.images.push_back(pct_decode_path(w[k].substr(6)));
             } else {
-                err = "PREFILL: unknown key " + w[k];
+                err = std::string("PREFILL: unknown key ") + std::string(w[k]);
                 return false;
             }
         }
@@ -221,25 +315,25 @@ inline bool parse_harness_cmd(const std::string& line, HarnessCmd& out, std::str
         out.kind = HarnessCmdKind::Decode;
         for (size_t k = 3; k < w.size(); ++k) {
             const size_t eq = w[k].find('=');
-            if (eq == std::string::npos) { err = "DECODE: bad key " + w[k]; return false; }
-            const std::string key = w[k].substr(0, eq), val = w[k].substr(eq + 1);
-            if (key == "temp" || key == "temperature") out.temperature = static_cast<float>(std::atof(val.c_str()));
-            else if (key == "top_p") out.top_p = static_cast<float>(std::atof(val.c_str()));
-            else if (key == "min_p") out.min_p = static_cast<float>(std::atof(val.c_str()));
-            else if (key == "top_k") { const int tk = std::atoi(val.c_str()); out.top_k = (tk <= 0 || tk > 64) ? 64 : tk; }
-            else if (key == "seed") out.seed = static_cast<uint64_t>(std::strtoull(val.c_str(), nullptr, 10));
-            else if (key == "spec") out.spec = std::atoi(val.c_str()) ? 1 : 0;
+            if (eq == std::string_view::npos) { err = std::string("DECODE: bad key ") + std::string(w[k]); return false; }
+            const std::string_view key = w[k].substr(0, eq), val = w[k].substr(eq + 1);
+            if (key == "temp" || key == "temperature") out.temperature = static_cast<float>(parse_double_sv(val));
+            else if (key == "top_p") out.top_p = static_cast<float>(parse_double_sv(val));
+            else if (key == "min_p") out.min_p = static_cast<float>(parse_double_sv(val));
+            else if (key == "top_k") { const int tk = parse_int_loose(val); out.top_k = (tk <= 0 || tk > 64) ? 64 : tk; }
+            else if (key == "seed") out.seed = parse_u64_loose(val);
+            else if (key == "spec") out.spec = parse_int_loose(val) ? 1 : 0;
             else if (key == "stop") {
                 if (!parse_id_csv(val, out.stop_ids)) { err = "DECODE: bad stop list"; return false; }
             } else {
-                err = "DECODE: unknown key " + key;
+                err = std::string("DECODE: unknown key ") + std::string(key);
                 return false;
             }
         }
         return true;
     }
 
-    err = "unknown command: " + op;
+    err = std::string("unknown command: ") + std::string(op);
     return false;
 }
 

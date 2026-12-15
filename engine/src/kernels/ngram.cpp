@@ -2,6 +2,7 @@
 //
 // See include/strata/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "strata/kernels/ngram.hpp"
+#include "q4/fixed_containers.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/dequant.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -293,9 +294,10 @@ struct PleTable::Impl {
     // SpecMoEOff++ async raw-bytes batch ticket (STRATA_Q4_PLE_SPEC_BATCH)
     strata::ngram::PleReader::Ticket batch_ticket;
     bool batch_pending = false;
-    std::vector<uint32_t> batch_rows;
+    strata::q4lite::FixedVec<uint32_t, 512> batch_rows;
     uint8_t* batch_out_raw = nullptr;
 #endif
+    std::vector<uint8_t> batch_raw_buf;   // pre-allocated reusable Direct-IO gather_batch staging buffer
     bool locked = false;
     bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
@@ -469,6 +471,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             return false;
         }
         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
+        impl_->batch_raw_buf.resize(1024u * (size_t) PLE_N_HEADS * impl_->rb);
         impl_->n_rows = n_rows;
     }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
@@ -600,6 +603,8 @@ void PleTable::close() {
     impl_->batch_out_raw = nullptr;
 #endif
     impl_->reader.close();
+    impl_->batch_raw_buf.clear();
+    impl_->batch_raw_buf.shrink_to_fit();
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
     impl_->faulted = false;
@@ -805,12 +810,14 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             impl_->bytes_read += (uint64_t) unique_rows.size() * impl_->rb;
             return true;
         }
-        std::vector<uint8_t> raw(n * impl_->rb);
-        const auto ticket = impl_->reader.issue(rows, n, raw.data());
+        const size_t need_bytes = n * impl_->rb;
+        if (impl_->batch_raw_buf.size() < need_bytes) impl_->batch_raw_buf.resize(need_bytes);
+        uint8_t* raw = impl_->batch_raw_buf.data();
+        const auto ticket = impl_->reader.issue(rows, n, raw);
         if (!impl_->reader.collect(ticket, err)) return false;
         for (size_t i = 0; i < n; ++i) {
-            impl_->decode(raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
-            if (Impl::check_on()) impl_->check_row("gather_batch", rows[i], raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
+            impl_->decode(raw + i * impl_->rb, out + i * PLE_HEAD_DIM);
+            if (Impl::check_on()) impl_->check_row("gather_batch", rows[i], raw + i * impl_->rb, out + i * PLE_HEAD_DIM);
         }
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;

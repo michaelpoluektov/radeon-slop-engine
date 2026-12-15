@@ -591,24 +591,22 @@ void build_strix_16node_eagle2_tree(const int32_t* slot_tokens, const int32_t* p
         if (out.primary_child[p] < 0) out.primary_child[p] = i;
         else if (out.secondary_child[p] < 0) out.secondary_child[p] = i;
     }
-    std::vector<int> chain;
-    chain.reserve(16);
+    int chain[16];
     for (int i = 0; i < N; ++i) {
-        chain.clear();
-        for (int cur = i; cur >= 0 && cur < N && static_cast<int>(chain.size()) < 16; cur = out.parent[cur]) chain.push_back(cur);
-        std::reverse(chain.begin(), chain.end());
+        int L = 0;
+        for (int cur = i; cur >= 0 && cur < N && L < 16; cur = out.parent[cur]) chain[L++] = cur;
+        for (int a = 0, b = L - 1; a < b; ++a, --b) std::swap(chain[a], chain[b]);
         uint16_t mask = 0;
-        for (int anc : chain) mask |= static_cast<uint16_t>(1u << anc);
+        for (int k = 0; k < L; ++k) mask |= static_cast<uint16_t>(1u << chain[k]);
         out.ancestor_mask[i] = mask;
-        const int L = static_cast<int>(chain.size());
         out.depth[i] = L - 1;
         for (int tap = 0; tap < 4; ++tap) {
             const int pos = L - 4 + tap;
-            out.conv4_taps[i][tap] = pos >= 0 ? chain[static_cast<size_t>(pos)] : pos;
+            out.conv4_taps[i][tap] = pos >= 0 ? chain[pos] : pos;
         }
         for (int tap = 0; tap < 3; ++tap) {
             const int pos = (L - 1) - (2 - tap) * 3;
-            out.ple_taps[i][tap] = pos >= 0 ? chain[static_cast<size_t>(pos)] : pos;
+            out.ple_taps[i][tap] = pos >= 0 ? chain[pos] : pos;
         }
     }
 }

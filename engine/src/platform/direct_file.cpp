@@ -1,6 +1,7 @@
 // src/platform/direct_file.cpp - see include/strata/platform/direct_file.hpp.
 #include "strata/platform/direct_file.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "q4/fixed_containers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -302,13 +303,14 @@ void DirectFile::wake() {
 // count is the queue depth).  It replaced one synchronous pread inside `submit`, which read the n-gram table's
 // rows one at a time.
 struct DirectFile::Impl {
+    static constexpr size_t kQueueCap = 2048;
     int fd = -1;
     uint64_t size = 0;
     uint32_t sector_align = 4096;
     std::mutex mu;
     std::condition_variable cv_work, cv_done;
-    std::deque<Pending> queue;
-    std::deque<Completion> done;
+    strata::q4lite::FixedRing<Pending, kQueueCap> queue;
+    strata::q4lite::FixedRing<Completion, kQueueCap> done;
     bool stop = false;
     std::vector<std::thread> pool;
 
@@ -380,7 +382,10 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
     }
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->queue.push_back(Pending{offset, buffer, length, tag});
+        if (!impl_->queue.try_push_back(Pending{offset, buffer, length, tag})) {
+            err = "DirectFile: queue full";
+            return false;
+        }
     }
     impl_->cv_work.notify_one();
     return true;
@@ -388,7 +393,9 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
 
 void DirectFile::wake() {
     std::lock_guard<std::mutex> lk(impl_->mu);
-    impl_->done.push_back(Completion{WAKE_TAG, 0, true});
+    if (impl_->done.empty() || impl_->done.back().tag != WAKE_TAG) {
+        (void) impl_->done.try_push_back(Completion{WAKE_TAG, 0, true});
+    }
     impl_->cv_done.notify_all();
 }
 

@@ -244,7 +244,7 @@ uint64_t vision_gpu_total_bytes(int device) {
 
 VisionGpu::VisionGpu(const std::string& vision_file, int device, double idle_seconds) : file_(vision_file), device_(device), idle_(idle_seconds) {
     last_use_ = std::chrono::steady_clock::now();
-    th_ = std::thread([this] { idle_loop(); });
+    if (idle_ > 0.0) th_ = std::thread([this] { idle_loop(); });
 }
 
 VisionGpu::~VisionGpu() {
@@ -267,10 +267,13 @@ uint64_t VisionGpu::device_bytes() const {
     return d_ ? d_->bytes : 0;
 }
 void VisionGpu::set_idle_seconds(double s) {
+    bool spawn = false;
     {
         std::lock_guard<std::mutex> g(mu_);
         idle_ = s;
+        spawn = (idle_ > 0.0 && !stop_ && !th_.joinable());
     }
+    if (spawn) th_ = std::thread([this] { idle_loop(); });
     cv_.notify_all();
 }
 void VisionGpu::unload() {

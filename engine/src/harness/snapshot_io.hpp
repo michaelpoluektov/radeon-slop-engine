@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <type_traits>
 
 namespace strata::q4lite {
 
@@ -92,18 +93,61 @@ bool write_gdn_snapshot(const std::string& path, GdnSnapshotHeader& hdr, const v
 bool read_gdn_snapshot(const std::string& path, const GdnSnapshotExpect& exp, GdnSnapshotHeader& hdr_out,
                        AlignedBuffer& payload_out, int n_threads, std::string& err);
 
+// Non-allocating callable views for KV snapshot callbacks (zero std::function heap allocs).
+struct KvFillBatchRef {
+    bool (*fn)(void*, uint32_t, uint32_t, void*, std::string&) = nullptr;
+    void* ctx = nullptr;
+    template <class F, std::enable_if_t<!std::is_same_v<std::decay_t<F>, KvFillBatchRef>, int> = 0>
+    KvFillBatchRef(F&& f) noexcept
+        : fn([](void* p, uint32_t p0, uint32_t cnt, void* dst, std::string& err) -> bool {
+              return (*static_cast<std::remove_reference_t<F>*>(p))(p0, cnt, dst, err);
+          }),
+          ctx(const_cast<void*>(static_cast<const void*>(std::addressof(f)))) {}
+    bool operator()(uint32_t page0, uint32_t count, void* dst, std::string& err) const {
+        return fn(ctx, page0, count, dst, err);
+    }
+};
+
+struct KvAllocPagesRef {
+    bool (*fn)(void*, uint32_t, const KvSnapshotHeader&, std::string&) = nullptr;
+    void* ctx = nullptr;
+    template <class F, std::enable_if_t<!std::is_same_v<std::decay_t<F>, KvAllocPagesRef>, int> = 0>
+    KvAllocPagesRef(F&& f) noexcept
+        : fn([](void* p, uint32_t n_pages, const KvSnapshotHeader& hdr, std::string& err) -> bool {
+              return (*static_cast<std::remove_reference_t<F>*>(p))(n_pages, hdr, err);
+          }),
+          ctx(const_cast<void*>(static_cast<const void*>(std::addressof(f)))) {}
+    bool operator()(uint32_t n_pages, const KvSnapshotHeader& hdr, std::string& err) const {
+        return fn(ctx, n_pages, hdr, err);
+    }
+};
+
+struct KvLoadBatchRef {
+    bool (*fn)(void*, uint32_t, uint32_t, const void*, std::string&) = nullptr;
+    void* ctx = nullptr;
+    template <class F, std::enable_if_t<!std::is_same_v<std::decay_t<F>, KvLoadBatchRef>, int> = 0>
+    KvLoadBatchRef(F&& f) noexcept
+        : fn([](void* p, uint32_t p0, uint32_t cnt, const void* src, std::string& err) -> bool {
+              return (*static_cast<std::remove_reference_t<F>*>(p))(p0, cnt, src, err);
+          }),
+          ctx(const_cast<void*>(static_cast<const void*>(std::addressof(f)))) {}
+    bool operator()(uint32_t page0, uint32_t count, const void* src, std::string& err) const {
+        return fn(ctx, page0, count, src, err);
+    }
+};
+
 // Full atomic (from_page == 0) or incremental in-place append (from_page > 0) of KV macro-pages via 4T O_DIRECT.
 bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_hdr, uint32_t from_page,
                        uint32_t batch_pages, AlignedBuffer& stage,
-                       const std::function<bool(uint32_t page0, uint32_t count, void* dst, std::string& err)>& fill_batch,
+                       KvFillBatchRef fill_batch,
                        bool with_checksum, int n_threads, uint32_t& pages_written_out, uint64_t& bytes_written_out,
                        std::string& err);
 
 // Validated 4T O_DIRECT load of KV macro-pages (invokes alloc_pages before reading payload so OOM fails cleanly).
 bool read_kv_snapshot(const std::string& path, const KvSnapshotExpect& exp, int req_pages, uint32_t batch_pages,
                       AlignedBuffer& stage,
-                      const std::function<bool(uint32_t n_pages, const KvSnapshotHeader& hdr, std::string& err)>& alloc_pages,
-                      const std::function<bool(uint32_t page0, uint32_t count, const void* src, std::string& err)>& load_batch,
+                      KvAllocPagesRef alloc_pages,
+                      KvLoadBatchRef load_batch,
                       int n_threads, KvSnapshotHeader& hdr_out, uint32_t& pages_loaded_out, uint64_t& bytes_read_out,
                       std::string& err);
 

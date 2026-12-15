@@ -30,8 +30,20 @@ void StrataFileReader::close() {
     direct_is_direct_ = false;
     file_size_ = 0;
     manifest_json_.clear();
+    manifest_json_.shrink_to_fit();
     experts_.clear();
+    experts_.shrink_to_fit();
     vram_load_order_.clear();
+    vram_load_order_.shrink_to_fit();
+}
+
+void StrataFileReader::release_manifest() {
+    manifest_json_.clear();
+    manifest_json_.shrink_to_fit();
+    experts_.clear();
+    experts_.shrink_to_fit();
+    vram_load_order_.clear();
+    vram_load_order_.shrink_to_fit();
 }
 
 bool StrataFileReader::manifest_top_string(const char* key, std::string& out) const {

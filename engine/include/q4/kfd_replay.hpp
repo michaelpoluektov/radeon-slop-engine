@@ -86,6 +86,10 @@ hipError_t q4_kfd_graph_set_kernel_enabled(hipGraphExec_t exec, size_t pkt_idx, 
 void q4_kfd_stream_begin_concurrent(hipStream_t stream);
 void q4_kfd_stream_end_concurrent(hipStream_t stream);
 
+// Eagerly decompress & load all registered .hip_fatbin modules and populate the
+// kernel lookup cache so post-seal dispatches perform zero lazy ELF/ZSTD host allocations.
+void q4_kfd_preload_all_modules(void);
+
 #else  // !Q4_USE_KFD (ROCm fallback stubs)
 
 static inline int q4_kfd_replay_available(void) { return 0; }
@@ -135,6 +139,7 @@ static inline hipError_t q4_kfd_graph_set_kernel_enabled(hipGraphExec_t, size_t,
 }
 static inline void q4_kfd_stream_begin_concurrent(hipStream_t) {}
 static inline void q4_kfd_stream_end_concurrent(hipStream_t) {}
+static inline void q4_kfd_preload_all_modules(void) {}
 
 #endif  // Q4_USE_KFD
 

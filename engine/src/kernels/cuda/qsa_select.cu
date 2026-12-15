@@ -1662,29 +1662,6 @@ k_qsa_lsa_fallback(const float* __restrict__ pooled, const float* __restrict__ d
     }
 }
 
-struct LsaDevBuf {
-    void* ptr = nullptr;
-    uint64_t bytes = 0;
-};
-LsaDevBuf g_lsa_buf[64];
-
-void* lsa_get_scratch(int dev, uint64_t need) {
-    if (dev < 0 || dev >= 64) return nullptr;
-    if (g_lsa_buf[dev].bytes >= need && g_lsa_buf[dev].ptr) return g_lsa_buf[dev].ptr;
-    if (g_lsa_buf[dev].ptr) {
-        cudaFree(g_lsa_buf[dev].ptr);
-        g_lsa_buf[dev].ptr = nullptr;
-        g_lsa_buf[dev].bytes = 0;
-    }
-    if (cudaMalloc(&g_lsa_buf[dev].ptr, (size_t) need) != cudaSuccess) {
-        cudaGetLastError();
-        g_lsa_buf[dev].ptr = nullptr;
-        return nullptr;
-    }
-    g_lsa_buf[dev].bytes = need;
-    return g_lsa_buf[dev].ptr;
-}
-
 }  // namespace
 
 bool qsa_lsa_scan_enabled() {
@@ -1738,15 +1715,8 @@ bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q
     }
     const int64_t reach = (active_blocks > 0 && active_blocks < max_blocks) ? active_blocks : max_blocks;
     const uint64_t need = qsa_lsa_scratch_bytes(nq);
-    uint8_t* base = nullptr;
-    if (scratch && scratch_bytes >= need) {
-        base = static_cast<uint8_t*>(scratch);
-    } else {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
-        base = static_cast<uint8_t*>(lsa_get_scratch(dev, need));
-        if (!base) return false;
-    }
+    if (!scratch || scratch_bytes < need) return false;
+    uint8_t* base = static_cast<uint8_t*>(scratch);
     const auto al16 = [](uint64_t x) { return (x + 15ull) & ~15ull; };
     uint64_t* d_shortlist = reinterpret_cast<uint64_t*>(base);
     base += al16((uint64_t) nq * kLsaShortlistCap * sizeof(uint64_t));
@@ -2354,29 +2324,6 @@ k_qsa_ward_topk_expand(QsaWardState ward, const float* __restrict__ item_scores,
     }
 }
 
-struct WardScratchDev {
-    void* ptr = nullptr;
-    uint64_t bytes = 0;
-};
-WardScratchDev g_ward_sc[64];
-
-void* ward_get_scratch(int dev, uint64_t need) {
-    if (dev < 0 || dev >= 64) return nullptr;
-    if (g_ward_sc[dev].bytes >= need && g_ward_sc[dev].ptr) return g_ward_sc[dev].ptr;
-    if (g_ward_sc[dev].ptr) {
-        cudaFree(g_ward_sc[dev].ptr);
-        g_ward_sc[dev].ptr = nullptr;
-        g_ward_sc[dev].bytes = 0;
-    }
-    if (cudaMalloc(&g_ward_sc[dev].ptr, (size_t) need) != cudaSuccess) {
-        cudaGetLastError();
-        g_ward_sc[dev].ptr = nullptr;
-        return nullptr;
-    }
-    g_ward_sc[dev].bytes = need;
-    return g_ward_sc[dev].ptr;
-}
-
 }  // namespace
 
 void qsa_ward_lsa_set(bool on) { g_ward_lsa_override.store(on ? 1 : 0, std::memory_order_release); }
@@ -2448,7 +2395,7 @@ void qsa_ward_cluster_dev_step(const float* ix_pooled, const int32_t* d_step, co
 bool qsa_block_select_ward_lsa(const QsaWardState& ward, const float* ix_pooled, const float* dead,
                                const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
                                int64_t cap, const QsaShapes& s, int32_t* ids, void* stream,
-                               int64_t active_blocks) {
+                               int64_t active_blocks, void* scratch, uint64_t scratch_bytes) {
     if (nq <= 0) return true;
     if (!ward.centroids || !ward.clustered_wins || ward.max_wins <= 0 ||
         s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R ||
@@ -2463,10 +2410,8 @@ bool qsa_block_select_ward_lsa(const QsaWardState& ward, const float* ix_pooled,
     const int64_t item_stride = max_cent + (reach - est_wins * kWardWinBlocks) + 16;
     const auto al16 = [](uint64_t x) { return (x + 15ull) & ~15ull; };
     const uint64_t sc_bytes = al16((uint64_t) nq * (uint64_t) item_stride * sizeof(float));
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
-    float* d_sc = static_cast<float*>(ward_get_scratch(dev, sc_bytes));
-    if (!d_sc) return false;
+    if (!scratch || scratch_bytes < sc_bytes) return false;
+    float* d_sc = static_cast<float*>(scratch);
     cudaStream_t st = (cudaStream_t) stream;
 
     {

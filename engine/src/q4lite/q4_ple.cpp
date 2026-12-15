@@ -61,24 +61,15 @@ void PleHash::init(int ngram_size, int heads_per_ngram, int64_t vocab_base, int 
 
 void PleHash::rows(const int32_t* tok, int n, const int32_t* ctx, uint32_t* out) const {
     const int c = ngram - 1;
-    const size_t total = static_cast<size_t>(c) + static_cast<size_t>(n);
-    int32_t stack_hist[32];
-    std::vector<int32_t> heap_hist;
-    int32_t* hist = stack_hist;
-    if (total > 32) {
-        heap_hist.resize(total);
-        hist = heap_hist.data();
-    }
-    for (int i = 0; i < c; ++i) hist[i] = ctx[i];
-    for (int i = 0; i < n; ++i) hist[c + i] = tok[i];
+    auto hist_at = [&](int idx) -> int32_t { return idx < c ? ctx[idx] : tok[idx - c]; };
     for (int i = 0; i < n; ++i) {
         const int p = c + i;
         int64_t sh[8];   // shifted tokens 0..ngram-1
         for (int s = 0; s < ngram; ++s) {
             bool ok = p - s >= 0;
             for (int q = p - s; ok && q < p; ++q)   // an EOS between the source and the current position cuts the context
-                if (hist[q] == eos) ok = false;
-            sh[s] = ok ? hist[p - s] : eos;
+                if (hist_at(q) == eos) ok = false;
+            sh[s] = ok ? hist_at(p - s) : eos;
         }
         for (int g = 2; g <= ngram; ++g) {
             uint64_t mixed = static_cast<uint64_t>(sh[0]) * mult[0];
@@ -93,28 +84,19 @@ void PleHash::rows(const int32_t* tok, int n, const int32_t* ctx, uint32_t* out)
 
 void PleHash::rows_spec(const int32_t* tok, int n, const int32_t* ctx, int32_t image_token_id, uint32_t* out) const {
     const int c = ngram - 1;
-    const size_t total = static_cast<size_t>(c) + static_cast<size_t>(n);
-    int32_t stack_hist[32];
-    std::vector<int32_t> heap_hist;
-    int32_t* hist = stack_hist;
-    if (total > 32) {
-        heap_hist.resize(total);
-        hist = heap_hist.data();
-    }
     auto norm_tok = [&](int32_t t) -> int32_t {
         if (t < 0) return image_token_id >= 0 ? image_token_id : eos;
         return t;
     };
-    for (int i = 0; i < c; ++i) hist[i] = norm_tok(ctx[i]);
-    for (int i = 0; i < n; ++i) hist[c + i] = norm_tok(tok[i]);
+    auto hist_at = [&](int idx) -> int32_t { return norm_tok(idx < c ? ctx[idx] : tok[idx - c]); };
     for (int i = 0; i < n; ++i) {
         const int p = c + i;
         int64_t sh[8];
         for (int s = 0; s < ngram; ++s) {
             bool ok = p - s >= 0;
             for (int q = p - s; ok && q < p; ++q)
-                if (hist[q] == eos) ok = false;
-            sh[s] = ok ? hist[p - s] : eos;
+                if (hist_at(q) == eos) ok = false;
+            sh[s] = ok ? hist_at(p - s) : eos;
         }
         for (int g = 2; g <= ngram; ++g) {
             uint64_t mixed = static_cast<uint64_t>(sh[0]) * mult[0];

@@ -190,6 +190,7 @@ public:
             if (!attn_scratch_assign(as_, 1, max_ctx_, take(attn_scratch_bytes(as_, 1, max_ctx_)), wa_[k])) { err = "attn worker scratch"; return false; }
             if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), wd_[k])) { err = "attn worker decode buffers"; return false; }
         }
+        if (KW_ > 1) pool_start();
         auto assign_gdn_s = [&](GdnState& st) {
             if (use_gdn_bf16_) { st.S = nullptr; st.S_bf16 = (uint16_t*) take(gdn_st_b); }
             else { st.S = (float*) take(gdn_st_b); st.S_bf16 = nullptr; }
@@ -1454,14 +1455,14 @@ private:
         pool_start();
         const int K = std::min(KW_, B);
         fork_workers(B, s);
-        std::vector<std::string> errs(K);
-        std::vector<char> ok(K, 1);
-        pool_run(K, [&](int k) {
+        for (int k = 0; k < K; ++k) { perrs_[k].clear(); pok_[k] = 1; }
+        auto work = [&](int k) {
             for (int r = k; r < B; r += K)
-                if (!fn(r, k, wst_[k], errs[k])) { ok[k] = 0; return; }
-        });
+                if (!fn(r, k, wst_[k], perrs_[k])) { pok_[k] = 0; return; }
+        };
+        pool_run(K, work);
         join_workers(B, s);
-        for (int k = 0; k < K; ++k) if (!ok[k]) { err = errs[k]; return false; }
+        for (int k = 0; k < K; ++k) if (!pok_[k]) { err = perrs_[k]; return false; }
         return true;
     }
     void pool_start() {
@@ -1479,18 +1480,22 @@ private:
                     if (pstop_) return;
                     seen = pgen_;
                     const int act = pact_;
-                    const std::function<void(int)> job = pjob_;
+                    void (*job_fn)(void*, int) = pjob_fn_;
+                    void* job_ctx = pjob_ctx_;
                     lk.unlock();
-                    if (k < act) job(k);
+                    if (k < act && job_fn) job_fn(job_ctx, k);
                     lk.lock();
                     if (k < act && --ppend_ == 0) pdone_.notify_all();
                 }
             });
     }
-    void pool_run(int K, const std::function<void(int)>& f) {
+    template <class F>
+    void pool_run(int K, F&& f) {
+        using Fn = std::remove_reference_t<F>;
         {
             std::lock_guard<std::mutex> lk(pm_);
-            pjob_ = f;
+            pjob_fn_ = [](void* ctx, int k) { (*static_cast<Fn*>(ctx))(k); };
+            pjob_ctx_ = static_cast<void*>(std::addressof(f));
             pact_ = K;
             ppend_ = K - 1;
             ++pgen_;
@@ -1514,7 +1519,10 @@ private:
     std::vector<std::thread> pool_th_;
     std::mutex pm_;
     std::condition_variable pcv_, pdone_;
-    std::function<void(int)> pjob_;
+    void (*pjob_fn_)(void*, int) = nullptr;
+    void* pjob_ctx_ = nullptr;
+    std::string perrs_[8];
+    char pok_[8] = {};
     int pgen_ = 0, pact_ = 0, ppend_ = 0;
     bool pstop_ = false, pool_started_ = false;
     // fork: the workers wait for everything queued on s so far; join: s waits for the workers

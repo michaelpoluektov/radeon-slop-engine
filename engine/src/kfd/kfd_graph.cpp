@@ -12,6 +12,7 @@
 namespace q4kfd {
 
 int32_t Runtime::append_graph_node(Stream* s, GraphNode&& node) {
+    KfdAllowHostAlloc allow_guard;
     Graph* g = s->capture_graph;
     node.origin_stream = s;
     auto lit = g->last_node_on_stream.find(s);
@@ -34,6 +35,7 @@ int32_t Runtime::append_graph_node(Stream* s, GraphNode&& node) {
 hipError_t Runtime::begin_capture(Stream* s) {
     if (!s) return hipErrorInvalidValue;
     if (s->capture_graph) return hipErrorStreamCaptureUnsupported;
+    KfdAllowHostAlloc allow_guard;
     auto* g = new Graph();
     g->root_stream = s;
     g->captured_streams.push_back(s);
@@ -65,6 +67,7 @@ hipError_t Runtime::end_capture(Stream* s, Graph** out_graph) {
 
 hipError_t Runtime::instantiate_graph(Graph* g, GraphExec** out_exec) {
     if (!g || !out_exec) return hipErrorInvalidValue;
+    KfdAllowHostAlloc allow_guard;
     const size_t n = g->nodes.size();
     auto* ge = new GraphExec();
 
@@ -294,6 +297,7 @@ hipError_t q4_kfd_graph_bind_bytes(hipGraphExec_t exec, const void* orig_value, 
     }
     auto& rt = q4kfd::Runtime::get();
     std::lock_guard<std::mutex> lk(rt.mu);
+    q4kfd::KfdAllowHostAlloc allow_guard;
 
     q4kfd::PatchBinding b;
     b.value_bytes = static_cast<uint32_t>(value_bytes);
@@ -349,6 +353,7 @@ hipError_t q4_kfd_graph_bind_ptr_range(hipGraphExec_t exec, const void* orig_bas
 
     auto& rt = q4kfd::Runtime::get();
     std::lock_guard<std::mutex> lk(rt.mu);
+    q4kfd::KfdAllowHostAlloc allow_guard;
 
     q4kfd::PatchBinding b;
     b.value_bytes = sizeof(uint64_t);
@@ -390,6 +395,7 @@ hipError_t q4_kfd_graph_bind_kernel_arg(hipGraphExec_t exec, size_t pkt_idx, uin
 
     auto& rt = q4kfd::Runtime::get();
     std::lock_guard<std::mutex> lk(rt.mu);
+    q4kfd::KfdAllowHostAlloc allow_guard;
 
     const q4kfd::ArgDesc& a = ki->explicit_args[user_arg_idx];
     q4kfd::PatchBinding b;
@@ -421,6 +427,7 @@ hipError_t q4_kfd_graph_bind_subarg(hipGraphExec_t exec, int32_t* inout_binding_
 
     auto& rt = q4kfd::Runtime::get();
     std::lock_guard<std::mutex> lk(rt.mu);
+    q4kfd::KfdAllowHostAlloc allow_guard;
 
     const q4kfd::PatchSite site{ge->pkt_kernarg_offsets[pkt_idx] + a.offset + sub_offset, 0ULL};
     if (*inout_binding_id < 0) {

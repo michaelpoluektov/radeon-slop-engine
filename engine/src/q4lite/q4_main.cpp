@@ -28,7 +28,12 @@
 #include "q4_mtp_reserve.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "q4_halo.hpp"
+#include "q4/kfd_replay.hpp"
 #include "q4/mem_pool.hpp"
+
+#ifdef __linux__
+#include <malloc.h>
+#endif
 
 #ifdef _WIN32
 #include <io.h>
@@ -626,10 +631,24 @@ int main(int argc, char** argv) {
                          eng.capture_win_ridx() ? 1 : 0);
         }
     }
+    // Release startup-only Q4File manifest/directory heap metadata, preload all KFD fatbin modules into
+    // GPU memory + kernel lookup cache, warm the persistent DirectIO worker pool, and trim glibc heap before seal().
+    if (!use_mtp || !dcfg.enabled || model.embed_disk.active() || model.h_embed != nullptr) {
+        if (use_mtp) mtp.expert_model().detach_file();
+        f.close();
+    } else {
+        f.release_manifest();
+    }
+    q4_kfd_preload_all_modules();
+    DirectIO::warm_pool();
+#ifdef __linux__
+    (void)malloc_trim(0);
+#endif
     if (o.tree_selftest) {
         if (global_pool().active()) global_pool().seal();
         std::string rep;
         const bool ok = tree_verify_selftest(eng, rep);
+        if (global_pool().active()) global_pool().unseal();
         std::printf("%stree-selftest: %s\n", rep.c_str(), ok ? "PASS" : "FAIL");
         if (global_pool().active()) std::fprintf(stderr, "%s\n", eng.format_mem_stats().c_str());
         return ok ? 0 : 1;
@@ -739,14 +758,13 @@ int main(int argc, char** argv) {
                          sc.prefill_yield_exact ? " (exact: whole chunks)" : "");
         sc.n_embd = model.cfg.D;
         if (vision_on && eng.mm_enabled()) sc.vision = &vision;
-        sc.mem_stats_fn = [&]() { return eng.format_mem_stats(); };
+        sc.seal_on_ready = true;
         sc.vision_status_fn = [&](bool& loaded, uint64_t& bytes) {
             if (!vision_on) { loaded = false; bytes = 0; return; }
             const auto st = vision.status();
             loaded = st.loaded;
             bytes = st.device_bytes + st.host_bytes;
         };
-        if (global_pool().active()) global_pool().seal();
         emit_load_progress("ready", load_total);
         // After an "ERR ..." line the serve loop returns 1, but the reader thread of LineInput is still blocked in getline(std::cin) on the Control's open pipe and holds the stdin lock; the libc exit() that
         // follows a return from main takes that lock and never returns (glibc: the process sits in futex_wait for ever, GPU idle, no exit code).  Leave at once instead; the OS frees the card.

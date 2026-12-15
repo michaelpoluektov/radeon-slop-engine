@@ -23,7 +23,9 @@
 #include "q4_engine.hpp"
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
+#include "q4/fixed_containers.hpp"
 #include "q4/harness_proto.hpp"
+#include "q4/mem_pool.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -35,13 +37,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -63,7 +66,8 @@ struct ServeCfg {
     Q4Vision* vision = nullptr;                       // --vision: the picture reader (header checked, weights on the card at the first picture); null = pictures are off (ERR image)
     int64_t prefill_yield_tokens = 0;                 // STRATA_PREFILL_YIELD_TOKENS / --prefill-yield-tokens (q4_serve_batch.hpp): 0 = off (every pass reads `chunk` tokens)
     bool prefill_yield_exact = false;                 // STRATA_PREFILL_YIELD_TOKENS_EXACT: whole chunks only (prefill_yield.hpp)
-    std::function<std::string()> mem_stats_fn;        // optional MEM_STATS provider (e.g. global_pool().format_mem_stats()); falls back to Q4Engine::format_mem_stats() when null
+    bool seal_on_ready = true;                        // seal global_pool() right before printing READY (after serve buffers are pre-allocated)
+    std::function<std::string()> mem_stats_fn;        // optional MEM_STATS provider; leave null to use zero-alloc stack buffer Q4Engine::format_mem_stats()
     std::function<void(bool&, uint64_t&)> vision_status_fn;  // optional VISION_STATUS provider (loaded, bytes)
 };
 
@@ -87,14 +91,18 @@ inline void proto(const char* fmt, ...) {
 
 inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// stdin on its own thread: STOP and STOP <slot> are seen while a request runs
+// stdin on its own thread: STOP and STOP <slot> are seen while a request runs.
+// Uses a fixed ring of pre-reserved line buffers swapped with the consumer (0 heap allocations after start()).
 class LineInput {
     struct State {
+        static constexpr size_t kCap = 8;
         std::atomic<bool> stop{false};
         std::atomic<uint64_t> stop_slots{0};
         std::mutex mutex;
         std::condition_variable ready;
-        std::deque<std::string> lines;
+        std::condition_variable space;
+        std::string ring[kCap];
+        size_t head = 0, tail = 0, count = 0;
         bool eof = false;
     };
     std::shared_ptr<State> state_ = std::make_shared<State>();
@@ -109,50 +117,73 @@ public:
     void clear_slot_stop(int k) {
         if (k >= 0 && k < 64) stop_slots.fetch_and(~(1ULL << k));
     }
-    void start() {
-        std::thread([state = state_] {
-            std::string line;
+    void start(size_t line_cap = 131072) {
+        for (size_t i = 0; i < State::kCap; ++i) {
+            state_->ring[i].reserve(line_cap);
+        }
+        std::string init_buf;
+        init_buf.reserve(line_cap);
+        std::thread([state = state_, line = std::move(init_buf)]() mutable {
             while (std::getline(std::cin, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                if (line == "STOP") {
+                const std::string_view sv(line);
+                if (sv == "STOP") {
                     state->stop.store(true);
                     continue;
                 }
-                if (line.rfind("STOP ", 0) == 0) {
+                if (sv.size() > 5 && sv.substr(0, 5) == "STOP ") {
                     int k = -1;
-                    if (harness_detail::parse_int_strict(line.substr(5), k) && k >= 0 && k < 64) {
+                    if (harness_detail::parse_int_strict(sv.substr(5), k) && k >= 0 && k < 64) {
                         state->stop_slots.fetch_or(1ULL << k);
                         continue;
                     }
                 }
-                const bool quit = line == "QUIT";
-                std::lock_guard<std::mutex> lk(state->mutex);
-                state->lines.push_back(std::move(line));
+                const bool quit = (sv == "QUIT");
+                {
+                    std::unique_lock<std::mutex> lk(state->mutex);
+                    state->space.wait(lk, [&] { return state->count < State::kCap; });
+                    state->ring[state->tail].swap(line);
+                    line.clear();
+                    state->tail = (state->tail + 1) % State::kCap;
+                    ++state->count;
+                }
                 state->ready.notify_one();
                 if (quit) break;
             }
-            std::lock_guard<std::mutex> lk(state->mutex);
-            state->eof = true;
+            {
+                std::lock_guard<std::mutex> lk(state->mutex);
+                state->eof = true;
+            }
             state->ready.notify_all();
         }).detach();
     }
-    bool try_next(std::string& out) {   // a line if one is waiting (never blocks)
-        std::lock_guard<std::mutex> lk(state_->mutex);
-        if (state_->lines.empty()) return false;
-        out = std::move(state_->lines.front());
-        state_->lines.pop_front();
+    bool try_next(std::string& out) {   // a line if one is waiting (never blocks); swaps pre-reserved buffers
+        {
+            std::lock_guard<std::mutex> lk(state_->mutex);
+            if (state_->count == 0) return false;
+            out.swap(state_->ring[state_->head]);
+            state_->ring[state_->head].clear();
+            state_->head = (state_->head + 1) % State::kCap;
+            --state_->count;
+        }
+        state_->space.notify_one();
         return true;
     }
     bool at_eof() {   // stdin is closed and every line was taken
         std::lock_guard<std::mutex> lk(state_->mutex);
-        return state_->eof && state_->lines.empty();
+        return state_->eof && state_->count == 0;
     }
-    bool next(std::string& out) {   // false at EOF with nothing left
-        std::unique_lock<std::mutex> lk(state_->mutex);
-        state_->ready.wait(lk, [this] { return !state_->lines.empty() || state_->eof; });
-        if (state_->lines.empty()) return false;
-        out = std::move(state_->lines.front());
-        state_->lines.pop_front();
+    bool next(std::string& out) {   // false at EOF with nothing left; swaps pre-reserved buffers
+        {
+            std::unique_lock<std::mutex> lk(state_->mutex);
+            state_->ready.wait(lk, [this] { return state_->count > 0 || state_->eof; });
+            if (state_->count == 0) return false;
+            out.swap(state_->ring[state_->head]);
+            state_->ring[state_->head].clear();
+            state_->head = (state_->head + 1) % State::kCap;
+            --state_->count;
+        }
+        state_->space.notify_one();
         return true;
     }
 };
@@ -168,83 +199,112 @@ struct GenReq {
     std::vector<std::string> images;   // image=<path> keys (percent-decoded), in prompt order
     std::vector<int> ids;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
+    void reset() noexcept {
+        max_new = 0;
+        temperature = 0.0f;
+        top_p = 1.0f;
+        min_p = 0.0f;
+        top_k = 64;
+        seed = 0;
+        pen_repeat = 1.0f;
+        pen_freq = 0.0f;
+        pen_present = 0.0f;
+        pen_last_n = 64;
+        pen_from = -1;
+        has_image = false;
+        images.clear();
+        ids.clear();
+    }
 };
 
 // a picture path as the protocol writes it: %20 is a space, %25 a percent sign (any %XX is decoded)
-inline std::string pct_decode(const std::string& s) {
-    std::string o;
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '%' && i + 2 < s.size() + 0 && std::isxdigit(static_cast<unsigned char>(s[i + 1])) && std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
-            o += static_cast<char>(std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16));
-            i += 2;
-        } else {
-            o += s[i];
-        }
-    }
-    return o;
+inline std::string pct_decode(std::string_view s) {
+    return harness_detail::pct_decode_path(s);
 }
 
-// "GEN <max_new> [k=v ...] <ids>"
-inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
-    std::vector<std::string> w;
-    size_t i = 0;
-    while (i < line.size()) {
-        while (i < line.size() && line[i] == ' ') ++i;
-        size_t j = i;
-        while (j < line.size() && line[j] != ' ') ++j;
-        if (j > i) w.push_back(line.substr(i, j - i));
-        i = j;
-    }
-    if (w.size() < 3 || w[0] != "GEN") {
-        err = "expected: GEN <max_new> [key=value ...] <ids>";
-        return false;
-    }
-    char* e = nullptr;
-    const long mn = std::strtol(w[1].c_str(), &e, 10);
-    if (*e || mn < 0) {
-        err = "bad max_new";
-        return false;
-    }
-    r.max_new = static_cast<int>(mn);
-    for (size_t k = 2; k + 1 < w.size(); ++k) {
-        const size_t eq = w[k].find('=');
-        if (eq == std::string::npos) {
-            err = "bad key " + w[k];
+// Zero-copy "GEN <max_new> [k=v ...] <ids>" parser (preserves r.ids pre-reserved capacity).
+inline bool parse_gen_sv(std::string_view line, bool implicit_gen_max1, bool skip_op, GenReq& r, std::string& err) {
+    using namespace harness_detail;
+    r.reset();
+    FixedVec<std::string_view, 64> w;
+    std::string_view rest = line;
+    std::string_view tok;
+    while (next_ws_tok(rest, tok)) {
+        if (!w.try_push_back(tok)) {
+            err = "too many tokens in GEN line";
             return false;
         }
-        const std::string key = w[k].substr(0, eq), val = w[k].substr(eq + 1);
-        const double d = std::atof(val.c_str());
+    }
+    size_t idx = 0;
+    if (!skip_op) {
+        if (w.size() < 3 || w[0] != "GEN") {
+            err = "expected: GEN <max_new> [key=value ...] <ids>";
+            return false;
+        }
+        idx = 1;
+    }
+    if (implicit_gen_max1) {
+        if (idx >= w.size()) {
+            err = "expected: BCO <slot> <ids>";
+            return false;
+        }
+        r.max_new = 1;
+    } else {
+        if (w.size() < idx + 2) {
+            err = "expected: GEN <max_new> [key=value ...] <ids>";
+            return false;
+        }
+        int mn = -1;
+        if (!parse_int_strict(w[idx], mn) || mn < 0) {
+            err = "bad max_new";
+            return false;
+        }
+        r.max_new = mn;
+        ++idx;
+    }
+    for (size_t k = idx; k + 1 < w.size(); ++k) {
+        const size_t eq = w[k].find('=');
+        if (eq == std::string_view::npos) {
+            err = std::string("bad key ") + std::string(w[k]);
+            return false;
+        }
+        const std::string_view key = w[k].substr(0, eq), val = w[k].substr(eq + 1);
         if (key == "image") { r.has_image = true; r.images.push_back(pct_decode(val)); }
-        else if (key == "temperature") r.temperature = static_cast<float>(d);
-        else if (key == "top_p") r.top_p = static_cast<float>(d);
-        else if (key == "top_k") { const int tk = static_cast<int>(d); r.top_k = (tk <= 0 || tk > 64) ? 64 : tk; }
-        else if (key == "min_p") r.min_p = static_cast<float>(d);
-        else if (key == "seed") r.seed = static_cast<uint64_t>(std::strtoull(val.c_str(), nullptr, 10));
-        else if (key == "penalty_repeat") r.pen_repeat = static_cast<float>(d);
-        else if (key == "penalty_freq") r.pen_freq = static_cast<float>(d);
-        else if (key == "penalty_present") r.pen_present = static_cast<float>(d);
-        else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(d);
-        else if (key == "pen_from") r.pen_from = static_cast<int>(d);
+        else if (key == "temperature") r.temperature = static_cast<float>(parse_double_sv(val));
+        else if (key == "top_p") r.top_p = static_cast<float>(parse_double_sv(val));
+        else if (key == "top_k") { const int tk = static_cast<int>(parse_double_sv(val)); r.top_k = (tk <= 0 || tk > 64) ? 64 : tk; }
+        else if (key == "min_p") r.min_p = static_cast<float>(parse_double_sv(val));
+        else if (key == "seed") r.seed = parse_u64_loose(val);
+        else if (key == "penalty_repeat") r.pen_repeat = static_cast<float>(parse_double_sv(val));
+        else if (key == "penalty_freq") r.pen_freq = static_cast<float>(parse_double_sv(val));
+        else if (key == "penalty_present") r.pen_present = static_cast<float>(parse_double_sv(val));
+        else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(parse_double_sv(val));
+        else if (key == "pen_from") r.pen_from = static_cast<int>(parse_double_sv(val));
         else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
         else {
-            err = "unsupported key " + key;
+            err = std::string("unsupported key ") + std::string(key);
             return false;
         }
     }
-    const std::string& ids = w.back();
-    size_t p = 0;
-    while (p < ids.size()) {
-        char* ee = nullptr;
-        const long v = std::strtol(ids.c_str() + p, &ee, 10);
-        if (ee == ids.c_str() + p) {
+    const std::string_view ids = w.back();
+    const char* p = ids.data();
+    const char* e = p + ids.size();
+    while (p < e) {
+        int v = 0;
+        auto res = std::from_chars(p, e, v, 10);
+        if (res.ec != std::errc{} || res.ptr == p) {
             err = "bad token id list";
             return false;
         }
-        r.ids.push_back(static_cast<int>(v));
-        p = static_cast<size_t>(ee - ids.c_str());
-        if (p < ids.size() && ids[p] == ',') ++p;
+        r.ids.push_back(v);
+        p = res.ptr;
+        if (p < e && *p == ',') ++p;
     }
     return true;
+}
+
+inline bool parse_gen(std::string_view line, GenReq& r, std::string& err) {
+    return parse_gen_sv(line, false, false, r, err);
 }
 
 inline bool finite_row(const float* lg, int V) {
@@ -386,8 +446,9 @@ inline void emit_mem_stats(const Q4Engine& E, const ServeCfg& cfg) {
     bool v_loaded = false;
     uint64_t v_bytes = 0;
     query_vision_status(cfg, v_loaded, v_bytes);
-    const std::string s = E.format_mem_stats(v_bytes);
-    proto("%s", s.c_str());
+    char buf[512];
+    E.format_mem_stats(buf, sizeof(buf), v_bytes);
+    proto("%s", buf);
 }
 
 inline bool is_stop_tok(int t, const std::vector<int>& eos, const std::vector<int>& extra_stops) {
@@ -400,29 +461,15 @@ inline bool is_stop_tok(int t, const std::vector<int>& eos, const std::vector<in
 // The serve loop; the engine is initialised (model loaded) and idle.  Returns the process exit code.
 inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
+    struct UnsealOnExit {
+        bool active;
+        ~UnsealOnExit() { if (active && global_pool().active()) global_pool().unseal(); }
+    } unseal_guard{cfg.seal_on_ready};
     const int V = cfg.vocab, max_ctx = cfg.max_ctx;
-    std::string err;
+    const size_t line_cap = std::max<size_t>(131072u, static_cast<size_t>(max_ctx) * 8u + 4096u);
+    std::string err, perr;
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
-    const Q4Engine::KvStats kvs0 = E.kv_stats();
-    proto("INFO engine=qwen4-engine-serve-0 arch=qwen4exp_q4_lite backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d kv_pages=%u%s",
-          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks,
-          cfg.mtp ? "mtp" : "off",
-          cfg.vision && E.mm_enabled() ? 1 : 0, kvs0.max_pages, cfg.extra_info.c_str());
-    proto("READY %d stop", max_ctx);
-
-    LineInput in;
-    in.start();
-    std::string line;
-    bool mm_dirty = false;     // the device M-RoPE table holds a picture request's positions
-    std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
-    int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
-    bool has_lg = false;       // lg holds valid logits for the next token after fed
-    bool spec_prefill_ready = false;   // E.streams_dev() holds prefill_last_ids at prefill_last_off for harness DECODE spec
-    std::vector<int> prefill_last_ids;
-    int prefill_last_off = 0;
-    std::vector<float> lg;
-    std::vector<int> cnt;
     if (spec && cfg.lookup.enabled()) {
         spec->set_lookup(cfg.lookup, static_cast<size_t>(max_ctx) + 4096);
         std::string werr;
@@ -434,6 +481,44 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         std::fprintf(stderr, "q4-lite: dynamic MTP on (tree=%d, max_n=%d, expert_model=%s)\n",
                      cfg.dynamic_mtp.allow_branching ? 1 : 0, cfg.dynamic_mtp.max_n, cfg.dynamic_mtp.expert_model_mode.c_str());
     }
+
+    // Pre-allocate all steady-state serve loop & IPC buffers BEFORE sealing global_pool() + printing READY.
+    LineInput in;
+    in.start(line_cap);
+    std::string line;
+    line.reserve(line_cap);
+    HarnessCmd cmd;
+    cmd.ids.reserve(static_cast<size_t>(max_ctx) + 64);
+    cmd.stop_ids.reserve(64);
+    cmd.path.reserve(4096);
+    GenReq q, pq;
+    q.ids.reserve(static_cast<size_t>(max_ctx) + 64);
+    pq.ids.reserve(static_cast<size_t>(max_ctx) + 64);
+    std::vector<const float*> crow;
+    crow.reserve(static_cast<size_t>(std::max(1, cfg.chunk)));
+    std::random_device rd;
+    bool mm_dirty = false;     // the device M-RoPE table holds a picture request's positions
+    std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
+    tok.reserve(static_cast<size_t>(max_ctx) + 64);
+    int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
+    bool has_lg = false;       // lg holds valid logits for the next token after fed
+    bool spec_prefill_ready = false;   // E.streams_dev() holds prefill_last_ids at prefill_last_off for harness DECODE spec
+    std::vector<int> prefill_last_ids;
+    prefill_last_ids.reserve(static_cast<size_t>(std::max(1, cfg.chunk)));
+    int prefill_last_off = 0;
+    std::vector<float> lg;
+    lg.reserve(static_cast<size_t>(V));
+    std::vector<int> cnt;
+    cnt.reserve(static_cast<size_t>(max_ctx) + 64);
+
+    const Q4Engine::KvStats kvs0 = E.kv_stats();
+    proto("INFO engine=qwen4-engine-serve-0 arch=qwen4exp_q4_lite backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d kv_pages=%u%s",
+          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks,
+          cfg.mtp ? "mtp" : "off",
+          cfg.vision && E.mm_enabled() ? 1 : 0, kvs0.max_pages, cfg.extra_info.c_str());
+    if (cfg.seal_on_ready && global_pool().active()) global_pool().seal();
+    proto("READY %d stop", max_ctx);
+
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
     while (in.next(line)) {
         if (line == "QUIT") break;
@@ -441,8 +526,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
 
         // ---- Track 3 Harness IPC commands (non-GEN lines parsed via parse_harness_cmd)
         if (line.rfind("GEN ", 0) != 0) {
-            HarnessCmd cmd;
-            std::string perr;
+            perr.clear();
             if (!parse_harness_cmd(line, cmd, perr)) {
                 proto("ERR %s", perr.c_str());
                 continue;
@@ -530,10 +614,12 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             if (cmd.kind == HarnessCmdKind::Prefill) {
                 in.stop.store(false);
                 in.clear_slot_stop(0);
-                GenReq pq;
-                pq.ids = cmd.ids;
-                pq.images = cmd.images;
-                pq.has_image = !cmd.images.empty();
+                pq.reset();
+                pq.ids.assign(cmd.ids.begin(), cmd.ids.end());
+                if (!cmd.images.empty()) {
+                    pq.images = cmd.images;
+                    pq.has_image = true;
+                }
                 const double t_pic0 = now_s();
                 MmPrompt mp;
                 const int pr = pictures_prepare(E, cfg, pq, mp);
@@ -552,7 +638,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 prefill_last_ids.clear();
                 if (spec) spec->resume_at(cur_pos);
                 const double t0 = mm_req ? t_pic0 : now_s();
-                std::vector<const float*> crow;
+                crow.clear();
                 int done = 0;
                 bool cancelled = false;
                 lg.clear();
@@ -614,7 +700,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 dq.min_p = cmd.min_p;
                 dq.top_k = cmd.top_k;
                 dq.seed = cmd.seed;
-                std::mt19937_64 rng(dq.seed ? dq.seed : std::random_device{}());
+                std::mt19937_64 rng(dq.seed ? dq.seed : static_cast<uint64_t>(rd()));
                 const int room = std::max(0, max_ctx - E.slot_pos(0));
                 const int limit = std::min(dq.max_new, room);
                 const bool dev_pick = E.halo_mode() != 0 && dq.temperature <= 0.0f;
@@ -758,11 +844,11 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                     }
                     if (done_after) break;
                 }
-                if (need_save_xlast && std::string(finish) != "nonfinite" && std::string(finish) != "oom") {
+                if (need_save_xlast && std::strcmp(finish, "nonfinite") != 0 && std::strcmp(finish, "oom") != 0) {
                     if (!E.save_slot_xlast(0, 0, err)) { proto("ERR xlast: %s", err.c_str()); return 1; }
                 }
                 const double decode_ms = (now_s() - t1) * 1000.0;
-                if (std::string(finish) == "nonfinite") {
+                if (std::strcmp(finish, "nonfinite") == 0) {
                     tok.clear();
                     fed = 0;
                     has_lg = false;
@@ -774,8 +860,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             }
         }
 
-        GenReq q;
-        std::string perr;
+        perr.clear();
         if (!parse_gen(line, q, perr)) {
             proto("ERR %s", perr.c_str());
             continue;
@@ -799,7 +884,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         bool bad_id = false;
         for (int t : q.ids) bad_id = bad_id || t < 0 || t >= V;
         if (bad_id) { proto("ERR token id out of range (vocab %d)", V); continue; }
-        std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
+        std::mt19937_64 rng(q.seed ? q.seed : static_cast<uint64_t>(rd()));
         const int room = max_ctx - T0 - 1;
         const int limit = std::min(q.max_new, std::max(0, room));
         const double t_req = now_s();
@@ -827,7 +912,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         // (every 97th logit, as finite_row) instead of copying the 248,320 logits of every token to the host
         const bool dev_pick = E.halo_mode() != 0 && q.temperature <= 0.0f && !q.has_penalty();
         int dev_tok = -1;
-        std::vector<const float*> crow;
+        crow.clear();
         int done = start;
         bool cancelled = false;
         int last_off = 0, last_n = 0;   // the last prefill chunk: the drafter's rows need it once the first token is known
@@ -924,7 +1009,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             fed = E.pos();
         }
         const double decode_ms = (now_s() - t1) * 1000.0;
-        if (std::string(finish) == "nonfinite") {
+        if (std::strcmp(finish, "nonfinite") == 0) {
             tok.clear();
             fed = 0;
             E.reset();
@@ -936,9 +1021,14 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                   sstats.src_rounds[1], sstats.src_drafted[1], sstats.src_accepted[1], sstats.src_rounds[2], sstats.src_drafted[2], sstats.src_accepted[2], sstats.verify_ms,
                   sstats.mtp_ms, sstats.tree_rounds, sstats.branch_taken_rounds, sstats.plain_fallback_rounds, sstats.max_n_seen, sstats.expert_model_tier);
         if (have_stats && sstats.rounds > 0 && sstats.src_rounds[0] > 0) {   // MTP chain: acceptance per depth (accepted/tried over the MTP rounds, comma separated)
-            std::string d;
-            for (int j = 0; j < 16 && sstats.tried[j] > 0; ++j) d += (j ? "," : "") + std::to_string(sstats.accepted[j]) + "/" + std::to_string(sstats.tried[j]);
-            proto("SPEC2 depth=%s", d.c_str());
+            char dbuf[512];
+            size_t doff = 0;
+            dbuf[0] = '\0';
+            for (int j = 0; j < 16 && sstats.tried[j] > 0; ++j) {
+                const int w = std::snprintf(dbuf + doff, sizeof(dbuf) - doff, "%s%ld/%ld", j ? "," : "", sstats.accepted[j], sstats.tried[j]);
+                if (w > 0 && doff + static_cast<size_t>(w) < sizeof(dbuf)) doff += static_cast<size_t>(w);
+            }
+            proto("SPEC2 depth=%s", dbuf);
         }
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);

@@ -2530,7 +2530,8 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             if (!tp_done && st.ward.centroids && K::qsa_ward_lsa_enabled()) {
                 tp_done = K::qsa_block_select_ward_lsa(
                     st.ward, st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, sc.cap, q,
-                    sc.sel_ids + (size_t) t0 * sc.cap, stream, active);
+                    sc.sel_ids + (size_t) t0 * sc.cap, stream, active,
+                    sc.sel_scores, (uint64_t) sc.sel_batch * (uint64_t) sc.max_blocks * sizeof(float));
             }
             if (!tp_done && K::qsa_lsa_scan_enabled() && active >= K::qsa_lsa_min_blocks()) {
                 tp_done = K::qsa_block_select_lsa(
@@ -2714,7 +2715,8 @@ bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
             K::qsa_ward_cluster_dev_step(st.ix_pooled, d.steps, st.ward, stream);
             ward_sel_done = K::qsa_block_select_ward_lsa(
                 st.ward, st.ix_pooled, st.ix_dead, sc.qi, d.steps, 1, sc.max_blocks, sc.cap, q,
-                sc.sel_ids, stream, active_blocks_cap);
+                sc.sel_ids, stream, active_blocks_cap,
+                sc.sel_scores, (uint64_t) sc.sel_batch * (uint64_t) sc.max_blocks * sizeof(float));
         }
         if (!ward_sel_done) {
             K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, 1, sc.max_blocks, q, sc.sel_scores, stream, active_blocks_cap);

@@ -33,7 +33,17 @@ class Q4File {
 public:
     // Opens and validates: a 16 KiB-layout file whose manifest is a qwen4_moe one (or an MTP / shard sidecar).
     bool open(const std::string& path, std::string& err, bool keep_text = false);
-    void close() { rd_.close(); man_ = Manifest{}; path_.clear(); }
+    void close() { rd_.close(); man_ = Manifest{}; path_.clear(); path_.shrink_to_fit(); }
+    // Drops parsed manifest & Section 3 expert directory while keeping file handles open for read_at() fallback.
+    void release_manifest() {
+        rd_.release_manifest();
+        man_.trunk.clear();
+        man_.sec2.clear();
+        man_.chat_template.clear();
+        man_.chat_template.shrink_to_fit();
+        man_.tokenizer_json.clear();
+        man_.tokenizer_json.shrink_to_fit();
+    }
     const std::string& path() const noexcept { return path_; }
 
     const Manifest& man() const noexcept { return man_; }

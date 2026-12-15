@@ -372,6 +372,7 @@ struct Runtime {
 
     // kfd_elf.cpp
     bool load_module(FatbinModule* mod);
+    void preload_all_modules();
     const KernelInfo* resolve_kernel(const void* host_func);
     static void pack_kernargs(const KernelInfo& ki, dim3 grid, dim3 block, void** args, size_t shmem, uint8_t* dst);
     static HsaKernelDispatchPkt make_dispatch_pkt(const KernelInfo& ki, dim3 grid, dim3 block, size_t shmem, uint64_t karg_va);
@@ -396,5 +397,16 @@ inline hipError_t set_error(hipError_t e) noexcept {
 // Built-in AOT blit kernels (kfd_blit.cu)
 void launch_blit_memcpy(void* dst, const void* src, size_t bytes, hipStream_t stream);
 void launch_blit_memset(void* dst, int value, size_t bytes, hipStream_t stream);
+
+// Weak hooks into libq4_pool's post-seal host allocation guard (no-op when libq4_pool is not linked).
+extern "C" void q4_host_alloc_allow_push() noexcept __attribute__((weak));
+extern "C" void q4_host_alloc_allow_pop() noexcept __attribute__((weak));
+
+struct KfdAllowHostAlloc {
+    KfdAllowHostAlloc() noexcept { if (q4_host_alloc_allow_push) q4_host_alloc_allow_push(); }
+    ~KfdAllowHostAlloc() noexcept { if (q4_host_alloc_allow_pop) q4_host_alloc_allow_pop(); }
+    KfdAllowHostAlloc(const KfdAllowHostAlloc&) = delete;
+    KfdAllowHostAlloc& operator=(const KfdAllowHostAlloc&) = delete;
+};
 
 }  // namespace q4kfd

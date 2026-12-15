@@ -9,6 +9,7 @@
 #include "q4_router.hpp"
 #include "q4_spec.hpp"
 #include "q4_halo.hpp"
+#include "q4/fixed_containers.hpp"
 #include "q4/kfd_replay.hpp"
 #include "q4/mem_pool.hpp"
 #include "q4/runtime_config.hpp"
@@ -74,10 +75,12 @@ struct MoeScratch {
     int tc_min_n = 64, tc_mode = 0;
     unsigned tc_mask = 0;     // the expert codes of the model
     // Per-layer exact GU/DN code masks & per-code expert counts (host-only, populated once experts are loaded)
-    std::vector<unsigned> layer_gu_mask;
-    std::vector<unsigned> layer_dn_mask;
-    std::vector<std::array<int, 9>> layer_gu_cnt;
-    std::vector<std::array<int, 9>> layer_dn_cnt;
+    static constexpr int kMaxMoeLayers = 64;
+    unsigned layer_gu_mask[kMaxMoeLayers] = {};
+    unsigned layer_dn_mask[kMaxMoeLayers] = {};
+    int layer_gu_cnt[kMaxMoeLayers][9] = {};
+    int layer_dn_cnt[kMaxMoeLayers][9] = {};
+    int layer_codes_n = 0;
     // STRATA_HALO_Q4 fast form (STRATA_HALO_Q4_ACTQ8, default on there): the per-pair kernels of 1..q8_max tokens run on Q8_1 activations (v_dot4: xr and the expert activations quantised)
     gpu::Q8Blk* q8x = nullptr;   // [q8_max][D / 64]
     gpu::Q8Blk* q8a = nullptr;   // [q8_max * top_k][I_moe / 64]
@@ -88,13 +91,13 @@ bool tc_codes_ok(const GpuModel& m, MoeScratch& ms) {
     unsigned mask = 0;
     for (int code = 0; code < 16; ++code) if (m.has_code[code]) mask |= 1u << code;
     ms.tc_mask = mask;
-    if (mask != 0 && ms.layer_gu_mask.empty() && !m.experts.empty()) {
+    if (mask != 0 && ms.layer_codes_n == 0 && !m.experts.empty()) {
         const int nl = m.cfg.n_layers, ne = m.cfg.n_exp;
-        if (static_cast<int>(m.experts.size()) >= nl * ne) {
-            ms.layer_gu_mask.assign(nl, 0u);
-            ms.layer_dn_mask.assign(nl, 0u);
-            ms.layer_gu_cnt.assign(nl, std::array<int, 9>{});
-            ms.layer_dn_cnt.assign(nl, std::array<int, 9>{});
+        if (nl > 0 && nl <= MoeScratch::kMaxMoeLayers && static_cast<int>(m.experts.size()) >= nl * ne) {
+            std::memset(ms.layer_gu_mask, 0, sizeof(ms.layer_gu_mask));
+            std::memset(ms.layer_dn_mask, 0, sizeof(ms.layer_dn_mask));
+            std::memset(ms.layer_gu_cnt, 0, sizeof(ms.layer_gu_cnt));
+            std::memset(ms.layer_dn_cnt, 0, sizeof(ms.layer_dn_cnt));
             for (int il = 0; il < nl; ++il) {
                 for (int e = 0; e < ne; ++e) {
                     const auto& d = m.experts[static_cast<size_t>(il) * ne + e];
@@ -108,6 +111,7 @@ bool tc_codes_ok(const GpuModel& m, MoeScratch& ms) {
                     }
                 }
             }
+            ms.layer_codes_n = nl;
         }
     }
     return mask != 0 && (mask & ~((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8))) == 0;
@@ -221,7 +225,6 @@ struct Q4Engine::Impl {
     strata::kernels::PleTable* ple = nullptr;
     PleHash hash;
     int32_t ple_ctx[2];
-    std::vector<int32_t> ids_hist;     // all tokens fed so far (PLE needs only the last two; kept for debugging)
     // device buffers
     int* d_ids = nullptr;
     float *h = nullptr, *hn = nullptr, *u = nullptr, *x = nullptr, *y = nullptr, *t = nullptr, *raw = nullptr;
@@ -240,7 +243,7 @@ struct Q4Engine::Impl {
     int32_t ple_ctx_save[2] = {0, 0};
     int spec_pos0 = 0, spec_n = 0;
     bool spec_open = false;
-    std::vector<int> spec_ids;
+    FixedVec<int, 64> spec_ids;
     // graph-based speculative windows (spec_launch): one verify graph and one commit graph per window size n = 2..64
     int* d_keep = nullptr;             // device: the accepted count of the last window
     int* d_p0 = nullptr;               // device: the position of the window's first token
@@ -289,19 +292,24 @@ struct Q4Engine::Impl {
     size_t embrow_bytes = 0;
     MoeScratch moe;
     int32_t* d_mrope = nullptr;                 // --vision: the device table [max_ctx][3] of M-RoPE (t, h, w) per cell (mrope.hpp)
+    std::vector<int32_t> h_mrope;               // pre-allocated host staging for set_mm_positions()
     const float* const* embd_rows = nullptr;    // set_embd_rows: picture rows of the next forward() (null entries = the token's own embedding)
     unsigned int* rctr = nullptr;   // the fused router's ticket counter
     bool graphs = true, graph_ready = false, gdn_pos_dirty = false, has_ple = false;
-    std::vector<cudaGraphExec_t> gexec;   // decode graphs: one per segment between two eager points (slot 0; the graphs capture the slot's state pointers, so every slot has its own set)
+    FixedVec<cudaGraphExec_t, 32> gexec;   // decode graphs: one per segment between two eager points (slot 0; the graphs capture the slot's state pointers, so every slot has its own set)
     // PR 3.2 (STRATA_QSA_LSA_SCAN): 1.125 * 2^e active-block bucketed decode graphs (zero overhead when off)
-    std::map<int64_t, std::vector<cudaGraphExec_t>> gexec_buckets;
+    struct GexecBucket {
+        int64_t key = -1;
+        FixedVec<cudaGraphExec_t, 32> segs;
+    };
+    FixedVec<GexecBucket, 32> gexec_buckets;
     // --parallel: batch slots.  Slot 0's state lives in pos_ / ple_ctx / ple_hist; select_slot swaps the current slot's values into slots[cur] and loads the new one's.
     struct SlotSt {
         int pos = 0;
         int32_t ctx[2] = {0, 0};
         float* hist = nullptr;
-        std::vector<cudaGraphExec_t> gexec;
-        std::map<int64_t, std::vector<cudaGraphExec_t>> gexec_buckets;
+        FixedVec<cudaGraphExec_t, 32> gexec;
+        FixedVec<GexecBucket, 32> gexec_buckets;
         std::vector<float> xlast;
         bool has_xlast = false;
         uint64_t prefix_hash = kFnv1aOffsetBasis;
@@ -311,11 +319,24 @@ struct Q4Engine::Impl {
     int nslots = 1, cur = 0;
     std::vector<SlotSt> slots;
     AlignedBuffer snap_buf;
-    std::vector<cudaGraphExec_t>& gx() { return cur == 0 ? gexec : slots[cur].gexec; }
-    std::vector<cudaGraphExec_t>& gx_bucket(int64_t b) { return cur == 0 ? gexec_buckets[b] : slots[cur].gexec_buckets[b]; }
+    FixedVec<cudaGraphExec_t, 32>& gx() { return cur == 0 ? gexec : slots[cur].gexec; }
+    FixedVec<cudaGraphExec_t, 32>& gx_bucket(int64_t b) {
+        auto& buckets = (cur == 0) ? gexec_buckets : slots[cur].gexec_buckets;
+        for (size_t i = 0; i < buckets.size(); ++i) {
+            if (buckets[i].key == b) return buckets[i].segs;
+        }
+        if (buckets.full()) {
+            // Evict oldest bucket (destroy its graphs) to stay within fixed capacity.
+            for (cudaGraphExec_t g : buckets[0].segs) if (g) cudaGraphExecDestroy(g);
+            for (size_t i = 1; i < buckets.size(); ++i) buckets[i - 1] = buckets[i];
+            buckets.pop_back();
+        }
+        buckets.push_back(GexecBucket{b, {}});
+        return buckets.back().segs;
+    }
     // forward_batch: one token per row, row r = slot bslot[r] at position bpos[r]
     bool batch = false;
-    std::vector<int> bslot, bpos;
+    FixedVec<int, 256> bslot, bpos;
     // Direct /dev/kfd parameterized AQL batch-graph cache (B=2..16): captures once per slot tuple / regime,
     // patches the 30 attn pos[0..B-1] subfields in-place (~150 ns), and replays with 1 doorbell per segment.
     struct BatchGraphKey {
@@ -338,10 +359,10 @@ struct Q4Engine::Impl {
         int32_t pre_pos_bid = -1;
         int32_t post_pos_bid = -1;
     };
-    std::vector<BatchGraphEntry> batch_graphs;
+    FixedVec<BatchGraphEntry, 8> batch_graphs;
     // forward_segments: the joint read of several prompts; segment j = n[j] consecutive tokens of slot sg_slot[j] from position sg_pos[j], starting at row sg_row0[j].  sg_lrow = the rows whose logits are wanted
     bool seg = false;
-    std::vector<int> sg_slot, sg_row0, sg_n, sg_pos, sg_lrow;
+    FixedVec<int, 256> sg_slot, sg_row0, sg_n, sg_pos, sg_lrow;
     std::vector<float> ple_host;
     std::vector<uint32_t> ple_rows;
     // the PLE & embed_tokens rows of the NEXT prefill chunk, gathered on the host while the GPU runs this one (hint_next)
@@ -643,7 +664,10 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         }
         std::memset(I.h_tree_meta, 0, sizeof(Impl::Tree16MetaPod));
         std::memset(I.h_commit_ridx, 0, ridx_bytes);
-        I.spec_ids.reserve(16);
+        I.spec_ids.clear();
+        I.hint.reserve(M);
+        I.pre_ids.reserve(M);
+        I.emb_pre_ids.reserve(M);
     }
     if (I.halo) {
         if (!dalloc(&I.d_fin, 8, "halo finite flag", err)) return false;
@@ -747,7 +771,7 @@ void Q4Engine::destroy() {
     if (g_ple_calls > 0 && std::getenv("STRATA_Q4_TIMING")) { std::fprintf(stderr, "q4lite timing: PLE gather (host) %.1f us per single-token forward over %ld calls\n", 1000.0 * g_ple_ms / g_ple_calls, g_ple_calls); g_ple_calls = 0; g_ple_ms = 0; }
     for (cudaGraphExec_t g : I.gexec) if (g) cudaGraphExecDestroy(g);
     I.gexec.clear();
-    for (auto& kv : I.gexec_buckets) for (cudaGraphExec_t g : kv.second) if (g) cudaGraphExecDestroy(g);
+    for (auto& bk : I.gexec_buckets) for (cudaGraphExec_t g : bk.segs) if (g) cudaGraphExecDestroy(g);
     I.gexec_buckets.clear();
     for (auto& bg : I.batch_graphs) {
         if (bg.pre_exec) cudaGraphExecDestroy(bg.pre_exec);
@@ -757,7 +781,7 @@ void Q4Engine::destroy() {
     for (size_t k = 1; k < I.slots.size(); ++k) {
         for (cudaGraphExec_t g : I.slots[k].gexec) if (g) cudaGraphExecDestroy(g);
         I.slots[k].gexec.clear();
-        for (auto& kv : I.slots[k].gexec_buckets) for (cudaGraphExec_t g : kv.second) if (g) cudaGraphExecDestroy(g);
+        for (auto& bk : I.slots[k].gexec_buckets) for (cudaGraphExec_t g : bk.segs) if (g) cudaGraphExecDestroy(g);
         I.slots[k].gexec_buckets.clear();
         if (I.slots[k].hist && I.slots[k].hist != I.ple_hist) dfree_scratch(I.slots[k].hist, I.scratch_from_pool);
     }
@@ -819,6 +843,8 @@ void Q4Engine::destroy() {
     if (I.moe.q8x) { dfree_scratch(I.moe.q8x, fp_pool); I.moe.q8x = nullptr; }
     if (I.moe.q8a) { dfree_scratch(I.moe.q8a, fp_pool); I.moe.q8a = nullptr; }
     I.moe.q8_max = 0;
+    I.moe.layer_codes_n = 0;
+    I.h_mrope.clear();
     if (I.d_fin) { dfree_scratch(I.d_fin, fp_pool); I.d_fin = nullptr; }
     if (I.d_ple_seed_idx) { dfree_scratch(I.d_ple_seed_idx, fp_pool); I.d_ple_seed_idx = nullptr; }
     I.h_ple_seed_idx.clear();
@@ -877,7 +903,6 @@ void Q4Engine::set_graphs(bool on) { if (p_) p_->graphs = on && p_->graphs; }
 void Q4Engine::reset() {
     Impl& I = *p_;
     pos_ = 0;
-    I.ids_hist.clear();
     I.ple_ctx[0] = I.ple_ctx[1] = m_ ? m_->cfg.eos_id : 248044;
     I.pre_valid = false;
     I.emb_pre_valid = false;
@@ -903,6 +928,7 @@ bool Q4Engine::enable_mm(std::string& err) {
     if (I.d_mrope) return true;
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
     const size_t n = static_cast<size_t>(opt.max_ctx) * 3;
+    I.h_mrope.resize(n);
     I.mrope_from_pool = global_pool().active();
     if (!dalloc(&I.d_mrope, n, "mrope table", err)) { I.d_mrope = nullptr; I.mrope_from_pool = false; return false; }
     if (!set_mm_positions(nullptr, 0, err)) { dfree_scratch(I.d_mrope, I.mrope_from_pool); I.d_mrope = nullptr; I.mrope_from_pool = false; return false; }
@@ -915,12 +941,14 @@ bool Q4Engine::set_mm_positions(const int32_t* tab, int cells, std::string& err)
     Impl& I = *p_;
     const int total = opt.max_ctx;
     if (cells < 0 || cells > total) { err = "set_mm_positions: too many cells"; return false; }
-    std::vector<int32_t> h(static_cast<size_t>(total) * 3);
+    const size_t n = static_cast<size_t>(total) * 3;
+    if (I.h_mrope.size() < n) I.h_mrope.resize(n);
+    int32_t* h = I.h_mrope.data();
     for (int c = 0; c < total; ++c) {
         for (int a = 0; a < 3; ++a) h[static_cast<size_t>(c) * 3 + a] = (tab && c < cells) ? tab[static_cast<size_t>(c) * 3 + a] : c;   // cells past the table: text (identity)
     }
     if (!cu_ok(cudaStreamSynchronize(I.s), "mrope sync", err)) return false;
-    return cu_ok(cudaMemcpy(I.d_mrope, h.data(), h.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "mrope upload", err);
+    return cu_ok(cudaMemcpy(I.d_mrope, h, n * sizeof(int32_t), cudaMemcpyHostToDevice), "mrope upload", err);
 }
 
 void Q4Engine::set_embd_rows(const float* const* rows) { if (p_) p_->embd_rows = rows; }
@@ -1203,11 +1231,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         {
             if (try_moe_v3) {
                 const int lb = il * c.n_exp;
-                const bool have_layer_codes = static_cast<int>(I.moe.layer_gu_mask.size()) > il;
+                const bool have_layer_codes = I.moe.layer_codes_n > il;
                 const unsigned gu_m = have_layer_codes ? I.moe.layer_gu_mask[il] : I.moe.tc_mask;
                 const unsigned dn_m = have_layer_codes ? I.moe.layer_dn_mask[il] : I.moe.tc_mask;
-                const int* gu_cnt = have_layer_codes ? I.moe.layer_gu_cnt[il].data() : nullptr;
-                const int* dn_cnt = have_layer_codes ? I.moe.layer_dn_cnt[il].data() : nullptr;
+                const int* gu_cnt = have_layer_codes ? I.moe.layer_gu_cnt[il] : nullptr;
+                const int* dn_cnt = have_layer_codes ? I.moe.layer_dn_cnt[il] : nullptr;
                 used_moe_v3_bf16 = gpu::grouped_tc_moe_v3_bf16(
                     I.moe.gw, m_->d_sec4, m_->d_experts, lb, m_->d_slab_ptrs,
                     I.ridx, N, c.top_k, D, c.I_moe, I.xr,
@@ -1666,8 +1694,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (attn_in_graph && !I.mix->set_decode_pos(pos_, s, err)) return false;
         int seg = 0;
         bool ok = true;
-        auto run_seg = [&](const std::function<bool(cudaStream_t)>& body) -> bool {
-            std::vector<cudaGraphExec_t>& gxv = use_lsa_buckets ? I.gx_bucket(lsa_bucket_blocks) : I.gx();
+        auto run_seg = [&](auto&& body) -> bool {
+            FixedVec<cudaGraphExec_t, 32>& gxv = use_lsa_buckets ? I.gx_bucket(lsa_bucket_blocks) : I.gx();
             if (static_cast<int>(gxv.size()) <= seg) gxv.resize(seg + 1, nullptr);
             if (!gxv[seg]) {
                 if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "graph begin", err)) return false;
@@ -1700,20 +1728,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             const bool carry = carry_sub1;
             const bool first_here = first;
             int stop_attn = -1;   // the attention layer that ends this segment
-            int layers_buf[128];
-            std::vector<int> layers_vec;
-            int n_layers_here = 0;
+            FixedVec<int, 128> layers_here;
             for (int l = il; l < c.n_layers; ++l) {
-                if (n_layers_here < 128) layers_buf[n_layers_here++] = l;
-                else {
-                    if (layers_vec.empty()) layers_vec.assign(layers_buf, layers_buf + n_layers_here);
-                    layers_vec.push_back(l);
-                    ++n_layers_here;
-                }
+                layers_here.push_back(l);
                 if (!attn_in_graph && m_->layers[l].is_full && !(l == il && carry)) { stop_attn = l; break; }
                 if (l + 1 < c.n_layers && m_->layers[l + 1].ple.present && I.ple) break;   // the next layer needs a PLE gather first
             }
-            const int* layers_here = layers_vec.empty() ? layers_buf : layers_vec.data();
+            const int n_layers_here = static_cast<int>(layers_here.size());
             ok = run_seg([&](cudaStream_t st) -> bool {
                 if (first_here) f_embed(st);
                 if (is_ple) f_ple(il0, st);
@@ -1803,11 +1824,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (e.key == bkey) { ent = &e; break; }
         }
         if (!ent) {
-            if (I.batch_graphs.size() >= 8) {
+            if (I.batch_graphs.full()) {
                 auto& old = I.batch_graphs.front();
                 if (old.pre_exec) cudaGraphExecDestroy(old.pre_exec);
                 if (old.post_exec) cudaGraphExecDestroy(old.post_exec);
-                I.batch_graphs.erase(I.batch_graphs.begin());
+                for (size_t i = 1; i < I.batch_graphs.size(); ++i) I.batch_graphs[i - 1] = I.batch_graphs[i];
+                I.batch_graphs.pop_back();
             }
             I.batch_graphs.push_back(Impl::BatchGraphEntry{bkey, 0, nullptr, nullptr, -1, -1});
             ent = &I.batch_graphs.back();
@@ -1848,7 +1870,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     if (!fuse_moe_inj) f_inject(st);
                     return true;
                 };
-                auto capture_bgraph = [&](cudaGraphExec_t& ge, const std::function<bool(cudaStream_t)>& body) -> bool {
+                auto capture_bgraph = [&](cudaGraphExec_t& ge, auto&& body) -> bool {
                     if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "batch graph begin", err)) return false;
                     const bool bok = body(s);
                     cudaGraph_t g = nullptr;
@@ -2989,11 +3011,12 @@ Q4Engine::KvStats Q4Engine::kv_stats() const {
     return out;
 }
 
-std::string Q4Engine::format_mem_stats(uint64_t vision_bytes) const {
+size_t Q4Engine::format_mem_stats(char* buf, size_t cap, uint64_t vision_bytes) const {
+    if (!buf || cap == 0) return 0;
     const KvStats ks = kv_stats();
     if (global_pool().active()) {
         global_pool().set_kv_page_counts(static_cast<int>(ks.used_pages), static_cast<int>(ks.free_pages));
-        return global_pool().format_mem_stats();
+        return global_pool().format_mem_stats(buf, cap);
     }
     uint64_t weights_b = 0;
     if (m_) {
@@ -3023,18 +3046,26 @@ std::string Q4Engine::format_mem_stats(uint64_t vision_bytes) const {
         std::fclose(f);
     }
 #endif
+    const int n = std::snprintf(
+        buf, cap,
+        "MEM total_mib=%llu used_mib=%llu weights_mib=%llu kv_used_pages=%u kv_free_pages=%u "
+        "gdn_mib=%llu scratch_mib=%llu vision_mib=%llu untracked_allocs=0 host_untracked_allocs=%llu",
+        static_cast<unsigned long long>(total_b >> 20),
+        static_cast<unsigned long long>(used_b >> 20),
+        static_cast<unsigned long long>(weights_b >> 20),
+        ks.used_pages,
+        ks.free_pages,
+        static_cast<unsigned long long>(gdn_b >> 20),
+        static_cast<unsigned long long>(scratch_b >> 20),
+        static_cast<unsigned long long>(vision_bytes >> 20),
+        static_cast<unsigned long long>(host_untracked_allocs()));
+    if (n <= 0) { buf[0] = '\0'; return 0; }
+    return static_cast<size_t>(n) >= cap ? cap - 1 : static_cast<size_t>(n);
+}
+
+std::string Q4Engine::format_mem_stats(uint64_t vision_bytes) const {
     char buf[512];
-    std::snprintf(buf, sizeof(buf),
-                  "MEM total_mib=%llu used_mib=%llu weights_mib=%llu kv_used_pages=%u kv_free_pages=%u "
-                  "gdn_mib=%llu scratch_mib=%llu vision_mib=%llu untracked_allocs=0",
-                  static_cast<unsigned long long>(total_b >> 20),
-                  static_cast<unsigned long long>(used_b >> 20),
-                  static_cast<unsigned long long>(weights_b >> 20),
-                  ks.used_pages,
-                  ks.free_pages,
-                  static_cast<unsigned long long>(gdn_b >> 20),
-                  static_cast<unsigned long long>(scratch_b >> 20),
-                  static_cast<unsigned long long>(vision_bytes >> 20));
+    format_mem_stats(buf, sizeof(buf), vision_bytes);
     return std::string(buf);
 }
 

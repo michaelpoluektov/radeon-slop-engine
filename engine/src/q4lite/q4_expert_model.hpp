@@ -301,6 +301,12 @@ public:
         round_cold_misses_ = 0;
     }
 
+    // Detaches the Q4File pointer once embed_disk or h_embed covers all cold misses so Q4File can be closed before seal().
+    void detach_file() noexcept {
+        file_ = nullptr;
+        has_embed_file_off_ = false;
+    }
+
     // Resets per-sequence online routing history (call on new request / slot reset).
     // Preserves static Section 2 weights and sequence-independent token lookahead cache.
     void reset_sequence() noexcept {

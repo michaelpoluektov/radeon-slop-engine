@@ -74,6 +74,7 @@ public:
 
     bool open(const std::string& path, std::string& err);
     void close();
+    void release_manifest();
     bool is_open() const noexcept { return fp_ != nullptr; }
 
     const StrataHeader& header() const noexcept { return hdr_; }

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "ling32_vision_gpu.hpp"
+#include "q4/mem_pool.hpp"
 #include "strata/ling32/ling32_vision.hpp"
 
 #include <algorithm>
@@ -79,6 +80,7 @@ public:
 
     // ids: the prompt with one <|image_pad|> per picture (or already expanded runs); files: the pictures in prompt order.  cells: rows of the M-RoPE table (the context size)
     bool build(const std::vector<int>& ids_in, const std::vector<std::string>& files, int cells, int D, MmPrompt& mp, std::string& err) {
+        ScopedAllowHostAlloc vision_host_allow;
         struct AutoUnload {
             Q4Vision* self;
             bool enabled;
@@ -148,6 +150,7 @@ public:
     }
     // one picture, no prompt: the rows the tower produces (tests / the cosine gate)
     bool encode_file(const std::string& file, std::vector<float>& out, int& gh, int& gw, std::string& err) {
+        ScopedAllowHostAlloc vision_host_allow;
         struct AutoUnload {
             Q4Vision* self;
             bool enabled;

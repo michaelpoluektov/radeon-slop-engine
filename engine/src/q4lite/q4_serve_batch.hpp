@@ -26,11 +26,12 @@ namespace strata::q4lite {
 
 inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
+    struct UnsealOnExit {
+        bool active;
+        ~UnsealOnExit() { if (active && global_pool().active()) global_pool().unseal(); }
+    } unseal_guard{cfg.seal_on_ready};
     const int V = cfg.vocab, max_ctx = cfg.max_ctx, S = E.slots();
-    const Q4Engine::KvStats kvs0 = E.kv_stats();
-    proto("INFO engine=qwen4-engine-serve-0 arch=qwen4exp_q4_lite backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d image_solo=1 loop=0 batch_slots=%d kv_pages=%u%s",
-          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, S, kvs0.max_pages, cfg.extra_info.c_str());
-    proto("READY %d stop", max_ctx);
+    const size_t line_cap = std::max<size_t>(131072u, static_cast<size_t>(max_ctx) * 8u + 4096u);
 
     bool mm_dirty = false;   // the engine's M-RoPE table holds a picture request's positions (picture requests run alone, as the single request)
     enum class St { Idle, Prefill, Decode, HPrefill, HDecode };
@@ -56,23 +57,72 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         bool h_mm_req = false;
     };
     std::vector<Sl> sl(S);
-    std::deque<int> adm;            // slots being read, oldest first
+    for (int k = 0; k < S; ++k) {
+        sl[k].q.ids.reserve(static_cast<size_t>(max_ctx) + 64);
+        sl[k].tok.reserve(static_cast<size_t>(max_ctx) + 64);
+        sl[k].lg.reserve(static_cast<size_t>(V));
+        sl[k].stop_ids.reserve(64);
+    }
+    FixedVec<int, 64> adm;            // slots being read, oldest first (0 heap allocs)
+    auto adm_erase = [&](int k) {
+        for (size_t i = 0; i < adm.size(); ++i) {
+            if (adm[i] == k) {
+                for (size_t j = i + 1; j < adm.size(); ++j) adm[j - 1] = adm[j];
+                adm.pop_back();
+                return;
+            }
+        }
+    };
     LineInput in;
-    in.start();
-    std::string line, err;
+    in.start(line_cap);
+    std::string line, err, perr;
+    line.reserve(line_cap);
+    HarnessCmd cmd;
+    cmd.ids.reserve(static_cast<size_t>(max_ctx) + 64);
+    cmd.stop_ids.reserve(64);
+    cmd.path.reserve(4096);
+    GenReq scratch_q;
+    scratch_q.ids.reserve(static_cast<size_t>(max_ctx) + 64);
     std::vector<int> cnt;
+    cnt.reserve(static_cast<size_t>(max_ctx) + 64);
+    std::vector<float> solo_lg;
+    solo_lg.reserve(static_cast<size_t>(V));
+    std::vector<const float*> solo_crow;
+    solo_crow.reserve(static_cast<size_t>(std::max(1, cfg.chunk)));
+    std::vector<int> rows, ids, am, jk, jn, jw, jids;
+    rows.reserve(static_cast<size_t>(S));
+    ids.reserve(static_cast<size_t>(S));
+    am.reserve(static_cast<size_t>(S));
+    jk.reserve(static_cast<size_t>(S));
+    jn.reserve(static_cast<size_t>(S));
+    jw.reserve(static_cast<size_t>(S));
+    jids.reserve(static_cast<size_t>(std::max(1, cfg.chunk)) + 64);
+    std::vector<float> lgall, jl;
+    if (S <= 4) {
+        lgall.reserve(static_cast<size_t>(S) * static_cast<size_t>(V));
+        jl.reserve(static_cast<size_t>(S) * static_cast<size_t>(V));
+    }
+    std::vector<const float*> hcrow;
+    hcrow.reserve(static_cast<size_t>(std::max(1, cfg.chunk)));
+    std::random_device rd;
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
+    if (spec && cfg.lookup.enabled()) {
+        spec->set_lookup(cfg.lookup, static_cast<size_t>(max_ctx) + 4096);
+    }
+    if (spec && cfg.dynamic_mtp.enabled) {
+        spec->set_dynamic(cfg.dynamic_mtp);
+    }
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
     auto any_decode = [&]() { for (const Sl& s : sl) if (s.st == St::Decode || s.st == St::HDecode) return true; return false; };
     auto any_busy = [&]() { for (const Sl& s : sl) if (s.st != St::Idle) return true; return false; };
 
     // ---- the single request (GEN): slot 0, the engine's graph decode, MTP when loaded (the loop of q4_serve.hpp, on slot 0's conversation)
     auto solo = [&](const std::string& gline) -> int {
-        GenReq q;
-        std::string perr;
+        perr.clear();
         in.stop.store(false);
-        if (!parse_gen(gline, q, perr)) { proto("ERR %s", perr.c_str()); return 0; }
+        if (!parse_gen(gline, scratch_q, perr)) { proto("ERR %s", perr.c_str()); return 0; }
+        GenReq& q = scratch_q;
         const double t_pic0 = now_s();
         MmPrompt mp;
         const int pr = pictures_prepare(E, cfg, q, mp);   // pictures: encoded here, the run expanded, the M-RoPE table built (a single request only: the table is the engine's one)
@@ -85,7 +135,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         Sl& s = sl[0];
         E.select_slot(0);
         { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { s.tok.clear(); s.fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
-        std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
+        std::mt19937_64 rng(q.seed ? q.seed : static_cast<uint64_t>(rd()));
         const int limit = std::min(q.max_new, std::max(0, max_ctx - T0 - 1));
         int common = 0;
         {
@@ -101,8 +151,10 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         const double t0 = mm_req ? t_pic0 : now_s();   // the prompt time of a picture request includes encoding the pictures
         int done = start, last_off = 0, last_n = 0;
         bool cancelled = false;
-        std::vector<float> lg;
-        std::vector<const float*> crow;
+        solo_lg.clear();
+        solo_crow.clear();
+        std::vector<float>& lg = solo_lg;
+        std::vector<const float*>& crow = solo_crow;
         while (done < T0) {
             const int n = std::min(cfg.chunk, T0 - done);
             const bool last = done + n >= T0;
@@ -165,7 +217,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             s.fed = E.pos();
         }
         const double decode_ms = (now_s() - t1) * 1000.0;
-        if (std::string(finish) == "nonfinite") { s.tok.clear(); s.fed = 0; E.reset(); if (spec) spec->reset(); }
+        if (std::strcmp(finish, "nonfinite") == 0) { s.tok.clear(); s.fed = 0; E.reset(); if (spec) spec->reset(); }
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);
@@ -175,13 +227,14 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     // ---- BGEN: take a free slot, set the request up (prefix reuse), queue it for its prompt chunks
     std::function<bool(int, bool)> finish_admission;   // (declared first: a BGEN whose prompt a BCO already read finishes at once)
     auto admit = [&](const std::string& bline, bool co) {
-        const size_t p1 = bline.find(' ');
-        const size_t p2 = p1 == std::string::npos ? p1 : bline.find(' ', p1 + 1);
-        if (p2 == std::string::npos) { proto(co ? "ERR expected: BCO <slot> <ids>" : "ERR expected: BGEN <slot> <max_new> [key=value ...] <ids>"); return; }
-        const int k = std::atoi(bline.substr(p1 + 1, p2 - p1 - 1).c_str());
-        GenReq q;
-        std::string perr;
-        if (!parse_gen((co ? "GEN 1" : "GEN") + bline.substr(p2), q, perr)) { proto("ERR %s", perr.c_str()); return; }
+        const std::string_view bsv(bline);
+        const size_t p1 = bsv.find(' ');
+        const size_t p2 = p1 == std::string_view::npos ? p1 : bsv.find(' ', p1 + 1);
+        if (p2 == std::string_view::npos) { proto(co ? "ERR expected: BCO <slot> <ids>" : "ERR expected: BGEN <slot> <max_new> [key=value ...] <ids>"); return; }
+        const int k = harness_detail::parse_int_loose(bsv.substr(p1 + 1, p2 - p1 - 1));
+        perr.clear();
+        if (!parse_gen_sv(bsv.substr(p2 + 1), co, true, scratch_q, perr)) { proto("ERR %s", perr.c_str()); return; }
+        const GenReq& q = scratch_q;
         if (k < 0 || k >= S || sl[k].st != St::Idle) { proto(co ? "ERR BCO: no such free slot" : "ERR BGEN: no such free slot"); return; }
         if (q.has_image) { proto("ERR image: a picture request runs as a single request (GEN) while no other request is running"); return; }
         if (mm_dirty) {   // the last single request was a picture: the identity table back, and slot 0 starts over (its cells were rotated by the picture's positions)
@@ -206,8 +259,21 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         // the slot already holds exactly this prompt (a BCO read it, the logits of its last token are kept)
         const bool same = s.colg_ok && s.fed == T0 && static_cast<int>(s.tok.size()) == T0 && common == T0 && E.slot_pos(k) == T0 && s.colg.size() >= static_cast<size_t>(V);
         if (co && same) { proto("BCOK %d %d", k, T0); return; }
-        s.q = q;
-        s.rng.seed(q.seed ? q.seed : std::random_device{}());
+        s.q.reset();
+        s.q.max_new = q.max_new;
+        s.q.temperature = q.temperature;
+        s.q.top_p = q.top_p;
+        s.q.min_p = q.min_p;
+        s.q.top_k = q.top_k;
+        s.q.seed = q.seed;
+        s.q.pen_repeat = q.pen_repeat;
+        s.q.pen_freq = q.pen_freq;
+        s.q.pen_present = q.pen_present;
+        s.q.pen_last_n = q.pen_last_n;
+        s.q.pen_from = q.pen_from;
+        s.q.has_image = q.has_image;
+        s.q.ids.assign(q.ids.begin(), q.ids.end());
+        s.rng.seed(q.seed ? q.seed : static_cast<uint64_t>(rd()));
         s.T0 = T0;
         s.limit = std::min(q.max_new, std::max(0, max_ctx - T0 - 1));
         s.made = 0;
@@ -218,7 +284,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (same) {   // nothing to read: the first token comes from the kept logits
             s.start = T0 - 1;
             s.done = T0;
-            s.lg = std::move(s.colg);
+            s.lg.assign(s.colg.begin(), s.colg.end());
             s.colg_ok = false;
             s.st = St::Prefill;
             adm.push_back(k);
@@ -230,7 +296,6 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         }
         s.colg_ok = false;
         s.colg.clear();
-        s.colg.shrink_to_fit();
         int start = 0;
         if (s.fed > 0 && E.slot_pos(k) == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
         E.select_slot(k);
@@ -248,7 +313,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     // the end of an admission: the first token from the prompt's logits, then DONE and BADM
     finish_admission = [&](int k, bool cancelled) -> bool {
         Sl& s = sl[k];
-        adm.erase(std::find(adm.begin(), adm.end(), k));
+        adm_erase(k);
         const char* finish = "length";
         int made = 0;
         if (cancelled) {
@@ -275,7 +340,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             else if (in.stop.load()) finish = "cancel";
             else { goes_on = true; s.pending = next; }
         }
-        if (std::string(finish) == "nonfinite") { s.tok.clear(); s.fed = 0; E.select_slot(k); E.reset(); }
+        if (std::strcmp(finish, "nonfinite") == 0) { s.tok.clear(); s.fed = 0; E.select_slot(k); E.reset(); }
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=0.00 prefill_tps=%.1f", cfg.h2d_mb_per_tok,
               s.T0 - s.start > 0 ? (s.T0 - s.start) / std::max(1e-9, s.prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f 0.0 %s 0 0 %d 0 0", made, s.T0, s.prompt_ms, finish, s.start);
@@ -288,7 +353,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     auto end_slot = [&](int k, const char* finish) {
         Sl& s = sl[k];
         proto("BDONE %d %d %s %.1f", k, s.made, finish, (now_s() - s.t_dec0) * 1000.0);
-        if (std::string(finish) == "nonfinite") { s.tok.clear(); s.fed = 0; E.select_slot(k); E.reset(); }
+        if (std::strcmp(finish, "nonfinite") == 0) { s.tok.clear(); s.fed = 0; E.select_slot(k); E.reset(); }
         s.st = St::Idle;
     };
 
@@ -321,8 +386,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         }
 
         // ---- Track 3 Harness IPC protocol commands
-        HarnessCmd cmd;
-        std::string perr;
+        perr.clear();
         if (!parse_harness_cmd(l, cmd, perr)) {
             proto("ERR %s", perr.c_str());
             return 0;
@@ -353,9 +417,9 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             uint32_t shared = 0;
             std::string ferr;
             if (!E.fork_slot(src, dst, shared, ferr)) { emit_cmd_err("SLOT_FORK", ferr); return 0; }
-            sl[dst].tok = sl[src].tok;
+            sl[dst].tok.assign(sl[src].tok.begin(), sl[src].tok.end());
             sl[dst].fed = E.slot_pos(dst);
-            sl[dst].lg = sl[src].lg;
+            sl[dst].lg.assign(sl[src].lg.begin(), sl[src].lg.end());
             sl[dst].has_lg = sl[src].has_lg;
             sl[dst].colg_ok = false;
             sl[dst].colg.clear();
@@ -444,14 +508,16 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             return 0;
         }
         if (cmd.kind == HarnessCmdKind::Prefill) {
-            GenReq pq;
-            pq.ids = std::move(cmd.ids);
-            pq.images = std::move(cmd.images);
-            pq.has_image = !pq.images.empty();
-            if (pq.has_image && any_busy()) { proto("ERR image: batch slots busy"); return 0; }
+            scratch_q.reset();
+            scratch_q.ids.assign(cmd.ids.begin(), cmd.ids.end());
+            if (!cmd.images.empty()) {
+                scratch_q.images = cmd.images;
+                scratch_q.has_image = true;
+            }
+            if (scratch_q.has_image && any_busy()) { proto("ERR image: batch slots busy"); return 0; }
             const double t_pic0 = now_s();
             MmPrompt mp;
-            const int pr = pictures_prepare(E, cfg, pq, mp);
+            const int pr = pictures_prepare(E, cfg, scratch_q, mp);
             if (pr < 0) return 0;
             const bool mm_req = pr > 0;
             if (mm_req) {
@@ -468,16 +534,19 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                 E.reset_slot(0);
                 sl[0].tok.clear(); sl[0].fed = 0; sl[0].has_lg = false; sl[0].colg_ok = false;
             }
-            const int N = static_cast<int>(pq.ids.size());
+            const int N = static_cast<int>(scratch_q.ids.size());
             if (N == 0) { proto("ERR PREFILL: empty prompt"); return 0; }
-            for (int t : pq.ids) if (t < 0 || t >= V) { proto("ERR PREFILL: token id out of range (vocab %d)", V); return 0; }
+            for (int t : scratch_q.ids) if (t < 0 || t >= V) { proto("ERR PREFILL: token id out of range (vocab %d)", V); return 0; }
             const int cur_pos = E.slot_pos(k);
             if (cur_pos + N > max_ctx) { proto("ERR PREFILL: prompt exceeds context (%d + %d > %d)", cur_pos, N, max_ctx); return 0; }
             std::string kerr;
             if (!E.ensure_slot_kv(k, cur_pos, N, kerr)) { emit_cmd_err("PREFILL", kerr); return 0; }
             in.clear_slot_stop(k);
             in.stop.store(false);
-            s.q = std::move(pq);
+            s.q.reset();
+            s.q.ids.assign(scratch_q.ids.begin(), scratch_q.ids.end());
+            s.q.has_image = scratch_q.has_image;
+            if (mm_req) s.q.images = std::move(scratch_q.images);
             s.T0 = N;
             s.goal = N;
             s.start = 0;
@@ -488,7 +557,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             s.has_lg = false;
             s.colg_ok = false;
             s.h_mm_req = mm_req;
-            s.h_mp = std::move(mp);
+            if (mm_req) s.h_mp = std::move(mp);
             s.lg.clear();
             s.st = St::HPrefill;
             if (k == 0 && spec) spec->reset();
@@ -504,15 +573,15 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             }
             in.clear_slot_stop(k);
             in.stop.store(false);
-            s.q = GenReq{};
+            s.q.reset();
             s.q.max_new = cmd.max_new;
             s.q.temperature = cmd.temperature;
             s.q.top_p = cmd.top_p;
             s.q.min_p = cmd.min_p;
             s.q.top_k = cmd.top_k;
             s.q.seed = cmd.seed;
-            s.rng.seed(cmd.seed ? cmd.seed : std::random_device{}());
-            s.stop_ids = std::move(cmd.stop_ids);
+            s.rng.seed(cmd.seed ? cmd.seed : static_cast<uint64_t>(rd()));
+            s.stop_ids.assign(cmd.stop_ids.begin(), cmd.stop_ids.end());
             s.t_dec0 = now_s();
             s.stop_req = false;
             s.final_commit = false;
@@ -556,9 +625,12 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         return 0;
     };
 
-    std::vector<int> rows, ids, am, jk, jn, jw, jids;
-    std::vector<float> lgall, jl;
-    std::vector<const float*> hcrow;
+    const Q4Engine::KvStats kvs0 = E.kv_stats();
+    proto("INFO engine=qwen4-engine-serve-0 arch=qwen4exp_q4_lite backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d image_solo=1 loop=0 batch_slots=%d kv_pages=%u%s",
+          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, S, kvs0.max_pages, cfg.extra_info.c_str());
+    if (cfg.seal_on_ready && global_pool().active()) global_pool().seal();
+    proto("READY %d stop", max_ctx);
+
     for (;;) {
         // ---- lines: block when there is nothing to run, otherwise take what has arrived
         if (!any_busy()) {
@@ -586,8 +658,19 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (!any_adm_mm && (adm.size() > 1 || (adm.size() == 1 && sl[adm.front()].co))) {
             // several prompts at once (BGEN / BCO / PREFILL lines that arrived together): ONE pass over the rows of all of them, so every routed expert and dense weight is read once for all the prompts.
             // The pass holds at most one chunk of rows; the shortest remainders are served in full, the longer ones share what is left.
-            std::vector<int> order(adm.begin(), adm.end());
-            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sl[a].goal - sl[a].done < sl[b].goal - sl[b].done; });
+            FixedVec<int, 64> order;
+            for (int ak : adm) order.push_back(ak);
+            // Stable insertion sort (0 heap allocations vs std::stable_sort's temporary buffer).
+            for (size_t i = 1; i < order.size(); ++i) {
+                const int key = order[i];
+                const int key_rem = sl[key].goal - sl[key].done;
+                size_t j = i;
+                while (j > 0 && (sl[order[j - 1]].goal - sl[order[j - 1]].done) > key_rem) {
+                    order[j] = order[j - 1];
+                    --j;
+                }
+                order[j] = key;
+            }
             int left = pass, cnt_rem = static_cast<int>(order.size());
             jk.clear(); jn.clear(); jw.clear(); jids.clear();
             for (int k : order) {
@@ -624,12 +707,12 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                         if (!E.save_slot_xlast(k, lr_idx, err)) { proto("ERR xlast: %s", err.c_str()); return 1; }
                         s.has_lg = true;
                         s.st = St::Idle;
-                        adm.erase(std::find(adm.begin(), adm.end(), k));
+                        adm_erase(k);
                         proto("PREFILLED %d %d %.1f %.1f", k, s.fed, s.prompt_ms, s.T0 / std::max(1e-9, s.prompt_ms / 1000.0));
                         if (E.opt.profile) std::fprintf(stderr, "PROFILE slot=%d N=%d pos=%d:\n%s", k, s.T0, s.fed, E.profile_report(true).c_str());
                     } else if (s.stop_req || in.slot_stopped(k)) {
                         s.st = St::Idle;
-                        adm.erase(std::find(adm.begin(), adm.end(), k));
+                        adm_erase(k);
                         proto("DONE %d 0 %.1f cancel", k, s.prompt_ms);
                     }
                     continue;
@@ -640,7 +723,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                     s.colg_ok = true;
                     s.co = false;
                     s.st = St::Idle;
-                    adm.erase(std::find(adm.begin(), adm.end(), k));
+                    adm_erase(k);
                     proto("BCOK %d %d", k, s.T0);
                     if (!s.held.empty()) { std::string h = std::move(s.held); s.held.clear(); admit(h, false); }
                     continue;
@@ -667,7 +750,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                     proto("ERR %s", err.c_str());
                     s.st = St::Idle;
                     s.h_mm_req = false;
-                    adm.erase(std::find(adm.begin(), adm.end(), k));
+                    adm_erase(k);
                 } else {
                     proto("ERR forward: %s", err.c_str());
                     return 1;
@@ -686,14 +769,14 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                 if (last) {
                     s.st = St::Idle;
                     s.h_mm_req = false;
-                    adm.erase(std::find(adm.begin(), adm.end(), k));
+                    adm_erase(k);
                     proto("PREFILLED %d %d %.1f %.1f", k, s.fed, s.prompt_ms, s.T0 / std::max(1e-9, s.prompt_ms / 1000.0));
                     if (E.opt.profile) std::fprintf(stderr, "PROFILE slot=%d N=%d pos=%d:\n%s", k, s.T0, s.fed, E.profile_report(true).c_str());
                 } else if (s.stop_req || in.slot_stopped(k)) {
                     in.stop.store(false);
                     s.st = St::Idle;
                     s.h_mm_req = false;
-                    adm.erase(std::find(adm.begin(), adm.end(), k));
+                    adm_erase(k);
                     proto("DONE %d 0 %.1f cancel", k, s.prompt_ms);
                 }
             } else {

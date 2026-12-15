@@ -109,6 +109,7 @@ hipError_t hipLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void**
 
     const bool in_conc = rt.concurrent_enabled && (s->concurrent_depth > 0);
     if (s->capture_graph) {
+        q4kfd::KfdAllowHostAlloc allow_guard;
         q4kfd::GraphNode nd;
         nd.kind = q4kfd::GraphNode::Kernel;
         nd.kinfo = ki;
@@ -271,8 +272,11 @@ hipError_t hipMalloc(void** ptr, size_t size) {
         !rt.kfd_alloc(size, gtt_fl, true, al)) {
         return q4kfd::set_error(hipErrorOutOfMemory);
     }
-    rt.user_allocs[al.va] = al;
-    rt.register_va_range(al);
+    {
+        q4kfd::KfdAllowHostAlloc allow_guard;
+        rt.user_allocs[al.va] = al;
+        rt.register_va_range(al);
+    }
     *ptr = al.va;
     return hipSuccess;
 }
@@ -316,8 +320,11 @@ hipError_t hipHostMalloc(void** ptr, size_t size, unsigned int flags) {
             return q4kfd::set_error(hipErrorOutOfMemory);
         }
     }
-    rt.user_allocs[al.va] = al;
-    rt.register_va_range(al);
+    {
+        q4kfd::KfdAllowHostAlloc allow_guard;
+        rt.user_allocs[al.va] = al;
+        rt.register_va_range(al);
+    }
     *ptr = al.va;
     return hipSuccess;
 }
@@ -371,6 +378,7 @@ hipError_t hipMemcpyAsync(void* dst, const void* src, size_t size, hipMemcpyKind
             use_gpu_blit = true;
         } else if (s->capture_graph) {
             // Unpinned host copy inside stream capture: record hybrid HostCopy node.
+            q4kfd::KfdAllowHostAlloc allow_guard;
             q4kfd::GraphNode nd;
             nd.kind = q4kfd::GraphNode::HostCopy;
             nd.dst = dst;
@@ -550,6 +558,7 @@ hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t ev_h, unsigned int)
 
     // Fork-join graph capture propagation (e.g., I.s -> ev_fork -> I.s2 -> ev_join -> I.s in q4_engine.cu).
     if (ev->capture_graph != nullptr) {
+        q4kfd::KfdAllowHostAlloc allow_guard;
         q4kfd::Graph* g = ev->capture_graph;
         if (s->capture_graph == nullptr) {
             s->capture_graph = g;
@@ -602,6 +611,7 @@ hipError_t hipEventRecord(hipEvent_t ev_h, hipStream_t stream) {
     if (!ev || !s) return q4kfd::set_error(hipErrorInvalidValue);
 
     if (s->capture_graph != nullptr) {
+        q4kfd::KfdAllowHostAlloc allow_guard;
         q4kfd::Graph* g = s->capture_graph;
         ev->capture_graph = g;
         ev->capture_stream = s;

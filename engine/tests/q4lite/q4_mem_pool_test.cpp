@@ -1,5 +1,7 @@
 // q4_mem_pool_test: lean unit test for StaticPool hard-bounded UMA cap, NonCoherent weights,
-// exact per-arena accounting, VisionTransient reset, seal() guard, and MEM_STATS format.
+// exact per-arena accounting, VisionTransient reset, seal() guard, MEM_STATS format,
+// FixedVec/FixedRing zero-heap containers, and post-seal host allocation guard.
+#include "q4/fixed_containers.hpp"
 #include "q4/mem_pool.hpp"
 
 #include <cuda_runtime.h>
@@ -93,15 +95,18 @@ int main() {
     CHECK(pool.stats().used_bytes == 44 * kMiB);
     CHECK(pool.remaining_bytes() == 20 * kMiB);
 
-    // 5. format_mem_stats exact format check
+    // 5. format_mem_stats exact format check (both std::string and zero-alloc stack buffer overloads)
     const std::string line = pool.format_mem_stats();
     const std::string expected =
         "MEM total_mib=64 used_mib=44 weights_mib=16 kv_used_pages=12 kv_free_pages=52 "
-        "gdn_mib=4 scratch_mib=8 vision_mib=0 untracked_allocs=0";
+        "gdn_mib=4 scratch_mib=8 vision_mib=0 untracked_allocs=0 host_untracked_allocs=0";
     if (line != expected) {
         std::printf("FAIL format_mem_stats:\n  got:  %s\n  want: %s\n", line.c_str(), expected.c_str());
         ++g_bad;
     }
+    char sbuf[384] = {};
+    const size_t slen = pool.format_mem_stats(sbuf, sizeof(sbuf));
+    CHECK(slen == expected.size() && std::strcmp(sbuf, expected.c_str()) == 0);
 
     // 6. Non-strict seal(): VisionTransient allowed without incrementing untracked_allocs; others increment
     pool.seal();
@@ -142,6 +147,39 @@ int main() {
     CHECK(pool.stats().used_bytes == 0);
 
     pool.destroy();
+
+    // 8. FixedVec / FixedRing + post-seal host allocation guard (0 allocs under sealed guard)
+    {
+        reset_host_untracked_allocs();
+        host_alloc_guard_set_sealed(true);
+        CHECK(host_alloc_guard_sealed());
+        FixedVec<int, 8> fv;
+        for (int i = 0; i < 8; ++i) CHECK(fv.try_push_back(i * 3));
+        CHECK(!fv.try_push_back(99));
+        CHECK(fv.size() == 8 && fv.front() == 0 && fv.back() == 21);
+        FixedRing<int, 8> fr;
+        for (int i = 0; i < 8; ++i) CHECK(fr.try_push_back(i + 10));
+        CHECK(!fr.try_push_back(99));
+        CHECK(fr.front() == 10 && fr.back() == 17);
+        fr.pop_front();
+        CHECK(fr.try_push_back(42) && fr.front() == 11 && fr.back() == 42);
+        char mbuf[384] = {};
+        (void)global_pool().format_mem_stats(mbuf, sizeof(mbuf));
+        CHECK(host_untracked_allocs() == 0);
+        {
+            ScopedAllowHostAlloc allow;
+            void* p = ::operator new(64);
+            ::operator delete(p);
+        }
+        CHECK(host_untracked_allocs() == 0);
+        void* p_unallowed = ::operator new(128);
+        ::operator delete(p_unallowed);
+        CHECK(host_untracked_allocs() == 1);
+        CHECK(host_untracked_bytes() >= 128);
+        host_alloc_guard_set_sealed(false);
+        reset_host_untracked_allocs();
+    }
+
     if (g_bad == 0) std::printf("q4_mem_pool_test: ok (%s)\n", line.c_str());
     return g_bad == 0 ? 0 : 1;
 }

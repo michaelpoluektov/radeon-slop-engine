@@ -444,6 +444,26 @@ bool Runtime::load_module(FatbinModule* mod) {
     return true;
 }
 
+void Runtime::preload_all_modules() {
+    if (!ensure_init()) return;
+    resolved_kernels.reserve(func_map.size() + 16);
+    for (FatbinModule* mod : modules) {
+        if (mod && !mod->loaded) {
+            (void)load_module(mod);
+        }
+    }
+    for (const auto& kv : func_map) {
+        if (resolved_kernels.find(kv.first) != resolved_kernels.end()) continue;
+        FatbinModule* mod = kv.second.first;
+        if (!mod || !mod->loaded) continue;
+        auto kit = mod->kernels.find(kv.second.second);
+        if (kit != mod->kernels.end()) {
+            resolved_kernels[kv.first] = &kit->second;
+        }
+    }
+    (void)malloc_trim(0);
+}
+
 const KernelInfo* Runtime::resolve_kernel(const void* host_func) {
     auto cit = resolved_kernels.find(host_func);
     if (cit != resolved_kernels.end()) return cit->second;
@@ -497,3 +517,9 @@ HsaKernelDispatchPkt Runtime::make_dispatch_pkt(const KernelInfo& ki, dim3 grid,
 }
 
 }  // namespace q4kfd
+
+extern "C" void q4_kfd_preload_all_modules(void) {
+    auto& rt = q4kfd::Runtime::get();
+    std::lock_guard<std::mutex> lk(rt.mu);
+    rt.preload_all_modules();
+}

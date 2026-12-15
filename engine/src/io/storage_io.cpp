@@ -700,4 +700,10 @@ bool DirectIO::commit_atomic(int fd, const std::string& tmp_path, const std::str
     return true;
 }
 
+void DirectIO::warm_pool(int n_threads) {
+    const int T = std::clamp(n_threads <= 0 ? kDefaultIoThreads : n_threads, 1, DirectIoThreadPool::kMaxPoolThreads);
+    if (T <= 1) return;
+    run_workers(T, [](int, int) {});
+}
+
 }  // namespace strata::q4lite
