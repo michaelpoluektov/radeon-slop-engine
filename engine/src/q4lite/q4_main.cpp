@@ -499,6 +499,7 @@ int main(int argc, char** argv) {
         }
         std::string how = "expert id order";
         if (o.expert_order != "id" && !expert_hot_order(f, plan.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
+        emit_load_progress("experts", load_trunk_est);
         if (!model.load_experts(f, plan, err)) { std::fprintf(stderr, "load experts: %s\n", err.c_str()); return 1; }
         emit_load_progress("experts", load_trunk_est + load_exp_est);
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -115,10 +116,115 @@ bool fsync_retry(int fd, int& eno_out) {
     }
 }
 
+// Persistent 3-worker pool for the default 4-thread DirectIO path (caller = tid 0, workers = tid 1..3).
+// Eliminates hundreds of per-chunk std::thread spawns and 16 MiB stack mmap/munmap pairs during weight load
+// and KV/GDN checkpoint I/O with zero dynamic allocation per call.
+class DirectIoThreadPool {
+public:
+    static constexpr int kMaxPoolThreads = kDefaultIoThreads;
+    static constexpr int kBgWorkers = kMaxPoolThreads - 1;
+
+    static DirectIoThreadPool& instance() {
+        static DirectIoThreadPool pool;
+        return pool;
+    }
+
+    bool try_run(int n_threads, void (*trampoline)(void*, int, int), void* ctx) {
+        if (n_threads <= 1 || n_threads > kMaxPoolThreads) return false;
+        std::unique_lock<std::mutex> run_lk(run_mu_, std::try_to_lock);
+        if (!run_lk.owns_lock()) return false;
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stopping_) return false;
+            if (!started_) {
+                started_ = true;
+                for (int i = 0; i < kBgWorkers; ++i) {
+                    workers_[i] = std::thread([this, tid = i + 1]() { worker_loop(tid); });
+                }
+            }
+            cur_fn_ = trampoline;
+            cur_ctx_ = ctx;
+            cur_nt_ = n_threads;
+            remaining_ = n_threads - 1;
+            ++gen_;
+        }
+        cv_start_.notify_all();
+
+        trampoline(ctx, 0, n_threads);
+
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&]() { return remaining_ == 0; });
+        cur_nt_ = 0;
+        cur_fn_ = nullptr;
+        cur_ctx_ = nullptr;
+        return true;
+    }
+
+    ~DirectIoThreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stopping_ = true;
+            cur_nt_ = 0;
+            ++gen_;
+        }
+        cv_start_.notify_all();
+        for (int i = 0; i < kBgWorkers; ++i) {
+            if (workers_[i].joinable()) workers_[i].join();
+        }
+    }
+
+private:
+    DirectIoThreadPool() = default;
+
+    void worker_loop(int tid) {
+        uint64_t seen = 0;
+        for (;;) {
+            void (*fn)(void*, int, int) = nullptr;
+            void* ctx = nullptr;
+            int nt = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_start_.wait(lk, [&]() { return stopping_ || gen_ != seen; });
+                if (stopping_) return;
+                seen = gen_;
+                if (tid >= cur_nt_) continue;
+                fn = cur_fn_;
+                ctx = cur_ctx_;
+                nt = cur_nt_;
+            }
+            fn(ctx, tid, nt);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--remaining_ == 0) cv_done_.notify_one();
+            }
+        }
+    }
+
+    std::mutex run_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    std::thread workers_[kBgWorkers];
+    bool started_ = false;
+    bool stopping_ = false;
+    uint64_t gen_ = 0;
+    void (*cur_fn_)(void*, int, int) = nullptr;
+    void* cur_ctx_ = nullptr;
+    int cur_nt_ = 0;
+    int remaining_ = 0;
+};
+
 template <typename Fn>
 void run_workers(int n_threads, Fn&& fn) {
     if (n_threads <= 1) {
         fn(0, 1);
+        return;
+    }
+    auto* fn_ptr = &fn;
+    using FnPtr = decltype(fn_ptr);
+    auto trampoline = [](void* ctx, int tid, int nt) { (*static_cast<FnPtr>(ctx))(tid, nt); };
+    if (DirectIoThreadPool::instance().try_run(n_threads, trampoline, const_cast<void*>(static_cast<const void*>(fn_ptr)))) {
         return;
     }
     std::vector<std::thread> workers;

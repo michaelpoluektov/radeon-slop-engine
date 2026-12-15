@@ -290,7 +290,7 @@ void* StaticPool::alloc(ArenaKind kind, size_t bytes, size_t align, const char* 
             return nullptr;
         }
 
-        if (kind == ArenaKind::WeightsNonCoherent && impl->opt.use_noncoherent_weights) {
+        auto try_noncoherent_host = [&]() -> bool {
 #if defined(STRATA_USE_HIP)
             unsigned int flags = hipHostMallocMapped;
 #ifdef hipHostMallocNonCoherent
@@ -302,32 +302,48 @@ void* StaticPool::alloc(ArenaKind kind, size_t bytes, size_t align, const char* 
                 if (he == hipSuccess && dev_p != nullptr) {
                     host_p = raw;
                     backing = Backing::HipHostMapped;
-                } else {
-                    (void)hipGetLastError();
-                    (void)cudaFreeHost(raw);
-                    raw = nullptr;
-                    dev_p = nullptr;
+                    return true;
                 }
+                (void)hipGetLastError();
+                (void)cudaFreeHost(raw);
+                raw = nullptr;
+                dev_p = nullptr;
             } else {
                 (void)hipGetLastError();
                 raw = nullptr;
             }
 #endif
+            return false;
+        };
+
+        // Allocate CPU-mapped USERPTR non-coherent memory only when the caller requests a host pointer.
+        // Device-only WeightsNonCoherent allocations (host_ptr_out == nullptr, e.g. 11.34 GiB Section 4
+        // experts) prefer cudaMalloc (non-coherent GTT on UMA), avoiding synchronous THP compaction stalls
+        // in madvise(MADV_POPULATE_WRITE) while preserving full GPU bandwidth.
+        if (kind == ArenaKind::WeightsNonCoherent && impl->opt.use_noncoherent_weights && host_ptr_out != nullptr) {
+            (void)try_noncoherent_host();
         }
 
         if (backing == Backing::None) {
             const cudaError_t ce = cudaMalloc(&raw, charge_bytes);
-            if (ce != cudaSuccess || raw == nullptr) {
+            if (ce == cudaSuccess && raw != nullptr) {
+                dev_p = raw;
+                host_p = nullptr;
+                backing = Backing::HipDevice;
+            } else {
                 (void)cudaGetLastError();
-                char buf[256];
-                std::snprintf(buf, sizeof(buf), "OOM_POOL: cudaMalloc failed for %s (%zu MiB): %s",
-                              tag ? tag : "unnamed", charge_bytes >> 20, cudaGetErrorString(ce));
-                err = buf;
-                return nullptr;
+                raw = nullptr;
+                if (kind == ArenaKind::WeightsNonCoherent && impl->opt.use_noncoherent_weights &&
+                    host_ptr_out == nullptr && try_noncoherent_host()) {
+                    // Fallback succeeded via non-coherent USERPTR if device/GTT allocation was refused.
+                } else {
+                    char buf[256];
+                    std::snprintf(buf, sizeof(buf), "OOM_POOL: cudaMalloc failed for %s (%zu MiB): %s",
+                                  tag ? tag : "unnamed", charge_bytes >> 20, cudaGetErrorString(ce));
+                    err = buf;
+                    return nullptr;
+                }
             }
-            dev_p = raw;
-            host_p = nullptr;
-            backing = Backing::HipDevice;
         }
 
         // Apply alignment adjustment if driver alignment < requested align.

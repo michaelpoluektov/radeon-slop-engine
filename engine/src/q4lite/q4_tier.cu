@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 
@@ -149,12 +150,17 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     }
     if (vram_bytes) {
         if (use_pool) {
+            // Default device-only WeightsNonCoherent (non-coherent GTT on UMA) avoids the multi-second
+            // synchronous THP compaction stall in madvise(MADV_POPULATE_WRITE) for 11.34 GiB Section 4.
+            // STRATA_Q4_EXPERTS_USERPTR=1 restores legacy CPU-mapped USERPTR allocation for A/B checks.
+            const char* eu = std::getenv("STRATA_Q4_EXPERTS_USERPTR");
+            const bool want_host_map = (eu && eu[0] == '1');
             void* sh = nullptr;
             void* sd = global_pool().alloc(ArenaKind::WeightsNonCoherent, static_cast<size_t>(vram_bytes), kAlign,
-                                           "q4_experts", err, &sh);
+                                           "q4_experts", err, want_host_map ? &sh : nullptr);
             if (!sd) return false;
             sec4_ = static_cast<uint8_t*>(sd);
-            sec4_host_ = static_cast<uint8_t*>(sh);
+            sec4_host_ = want_host_map ? static_cast<uint8_t*>(sh) : nullptr;
             sec4_from_pool_ = true;
         } else {
             e = cudaMalloc(reinterpret_cast<void**>(&sec4_), static_cast<size_t>(vram_bytes));
@@ -219,9 +225,9 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
         }
     }
 
-    // ---- read Section 4 in file order: directly into mapped WeightsNonCoherent (zero H2D bounce), or through a 64 MiB staging buffer
+    // ---- read Section 4 in file order: directly into mapped WeightsNonCoherent (zero H2D bounce), or through a 64 MiB double-buffered staging window
     const uint64_t base = f.section_offset(4);
-    const uint64_t prog_step = 256ull << 20;   // ~1 update per layer (~290 MiB/layer on 35B MoE)
+    const uint64_t prog_step = 128ull << 20;   // smooth ~40-50 ms progress ticks across 11.34 GiB Section 4
     uint64_t loaded_exp = 0, last_reported = 0;
     auto tick_progress = [&](uint64_t added) {
         if (!plan.on_progress) return;
@@ -260,24 +266,67 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     } else {
         void* st = nullptr;
         bool stage_from_pool = false;
+        size_t stage_bytes = kStage;
         if (use_pool) {
-            st = global_pool().alloc(ArenaKind::HostControl, kStage, kAlign, "q4_exp_stage", err);
+            const uint64_t rem = global_pool().remaining_bytes();
+            if (rem < stage_bytes) {
+                stage_bytes = static_cast<size_t>(rem & ~uint64_t(4095));
+                if (stage_bytes < (4ull << 20)) stage_bytes = kStage;
+            }
+            st = global_pool().alloc(ArenaKind::HostControl, stage_bytes, 4096, "q4_exp_stage", err);
             if (!st) return false;
             stage_from_pool = true;
         } else {
-            e = cudaMallocHost(&st, kStage);
+            e = cudaMallocHost(&st, stage_bytes);
             if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (stage)"); return false; }
         }
         uint8_t* stage = static_cast<uint8_t*>(st);
+        const bool want_async = (!sec4_host_ && vram_bytes > 0 && stage_bytes >= (8ull << 20));
+        cudaEvent_t ev[2] = {nullptr, nullptr};
+        bool ev_armed[2] = {false, false};
+        if (want_async) {
+            if (cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) != cudaSuccess) {
+                if (ev[0]) (void) cudaEventDestroy(ev[0]);
+                if (ev[1]) (void) cudaEventDestroy(ev[1]);
+                ev[0] = ev[1] = nullptr;
+            }
+        }
+        const bool use_async = want_async && ev[0] != nullptr && ev[1] != nullptr;
+        const size_t half_bytes = (stage_bytes / 2) & ~size_t(4095);
+        uint8_t* bufs[2] = {stage, use_async ? (stage + half_bytes) : stage};
+        const size_t win_cap = use_async ? half_bytes : stage_bytes;
+        int cur = 0;
         size_t i = 0;
         while (i < n && ok) {
+            if (use_async && ev_armed[cur]) {
+                e = cudaEventSynchronize(ev[cur]);
+                if (e != cudaSuccess) { err = cuda_err(e, "cudaEventSynchronize (experts)"); ok = false; break; }
+                ev_armed[cur] = false;
+            }
+            uint8_t* cur_buf = use_async ? bufs[cur] : stage;
             const uint64_t w0 = file_off[by_file[i]];
             size_t j = i;
             uint64_t w1 = w0;
-            while (j < n && file_off[by_file[j]] == w1 && w1 + experts[by_file[j]].body_bytes - w0 <= kStage) { w1 += experts[by_file[j]].body_bytes; ++j; }
+            while (j < n && file_off[by_file[j]] == w1 && w1 + experts[by_file[j]].body_bytes - w0 <= win_cap) {
+                w1 += experts[by_file[j]].body_bytes;
+                ++j;
+            }
+            bool full_stage_fallback = false;
+            if (j == i && use_async && experts[by_file[i]].body_bytes <= stage_bytes) {
+                // Single slab larger than half_bytes but <= stage_bytes: drain both halves and use full stage.
+                e = cudaStreamSynchronize(nullptr);
+                if (e != cudaSuccess) { err = cuda_err(e, "cudaStreamSynchronize (experts)"); ok = false; break; }
+                ev_armed[0] = ev_armed[1] = false;
+                cur_buf = stage;
+                w1 = w0 + experts[by_file[i]].body_bytes;
+                j = i + 1;
+                full_stage_fallback = true;
+            }
             if (j == i) { err = "slab larger than the staging window"; ok = false; break; }
-            if (!f.reader().read_at(base + w0, stage, static_cast<size_t>(w1 - w0), err)) { ok = false; break; }
+            if (!f.reader().read_at(base + w0, cur_buf, static_cast<size_t>(w1 - w0), err)) { ok = false; break; }
             // consecutive VRAM slabs of the window are one contiguous copy
+            bool issued_async = false;
             size_t a = i;
             while (a < j) {
                 const uint32_t k = by_file[a];
@@ -286,19 +335,38 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
                     uint64_t len = experts[k].body_bytes;
                     while (b < j && expert_in_vram[by_file[b]]) { len += experts[by_file[b]].body_bytes; ++b; }
                     if (sec4_host_) {
-                        std::memcpy(sec4_host_ + pos[k], stage + (file_off[k] - w0), static_cast<size_t>(len));
+                        std::memcpy(sec4_host_ + pos[k], cur_buf + (file_off[k] - w0), static_cast<size_t>(len));
+                    } else if (use_async && !full_stage_fallback) {
+                        e = cudaMemcpyAsync(sec4_ + pos[k], cur_buf + (file_off[k] - w0), static_cast<size_t>(len),
+                                            cudaMemcpyHostToDevice, nullptr);
+                        if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpyAsync H2D (experts)"); ok = false; break; }
+                        issued_async = true;
                     } else {
-                        e = cudaMemcpy(sec4_ + pos[k], stage + (file_off[k] - w0), static_cast<size_t>(len), cudaMemcpyHostToDevice);
+                        e = cudaMemcpy(sec4_ + pos[k], cur_buf + (file_off[k] - w0), static_cast<size_t>(len),
+                                       cudaMemcpyHostToDevice);
                         if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (experts)"); ok = false; break; }
                     }
                     a = b;
                 } else {
-                    std::memcpy(h_sec4_ + pos[k], stage + (file_off[k] - w0), experts[k].body_bytes);
+                    std::memcpy(h_sec4_ + pos[k], cur_buf + (file_off[k] - w0), experts[k].body_bytes);
                     ++a;
                 }
             }
+            if (!ok) break;
+            if (use_async && issued_async) {
+                e = cudaEventRecord(ev[cur], nullptr);
+                if (e != cudaSuccess) { err = cuda_err(e, "cudaEventRecord (experts)"); ok = false; break; }
+                ev_armed[cur] = true;
+                cur ^= 1;
+            }
             tick_progress(w1 - w0);
             i = j;
+        }
+        if (use_async) {
+            const cudaError_t se = cudaStreamSynchronize(nullptr);
+            if (ok && se != cudaSuccess) { err = cuda_err(se, "cudaStreamSynchronize (experts)"); ok = false; }
+            (void) cudaEventDestroy(ev[0]);
+            (void) cudaEventDestroy(ev[1]);
         }
         if (stage_from_pool) {
             if (global_pool().active()) global_pool().free_slice(ArenaKind::HostControl, st);
