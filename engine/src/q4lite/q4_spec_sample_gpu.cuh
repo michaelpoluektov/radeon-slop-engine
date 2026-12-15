@@ -104,6 +104,41 @@ __device__ __forceinline__ bool spec_better(float av, int ai, float bv, int bi) 
     return av > bv || (av == bv && ai < bi);
 }
 
+// Strict order-preserving IEEE-754 float -> uint32 mapping matching spec_better's float comparison.
+// Canonicalizes -0.0f == +0.0f and maps NaN to 0 (below -inf) so NaNs never beat valid logits.
+__device__ __forceinline__ uint32_t float_to_ordered_u32(float x) {
+    if (isnan(x)) return 0u;
+    if (x == 0.0f) x = 0.0f;
+    const uint32_t u = __float_as_uint(x);
+    const uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+__device__ __forceinline__ float spec_neg_inf() {
+    return __uint_as_float(0xFF800000u);
+}
+
+// Parallel bitonic sort in LDS (sort_n in {32, 64, 128, 256}), descending by spec_better.
+// All 256 CTA threads execute every __syncthreads() unconditionally.
+__device__ __forceinline__ void bitonic_sort_desc_lds(float* s_v, int32_t* s_i, int sort_n, int tid) {
+    for (int sz = 2; sz <= sort_n; sz <<= 1) {
+        for (int stride = sz >> 1; stride > 0; stride >>= 1) {
+            const int partner = tid ^ stride;
+            if (tid < sort_n && partner > tid) {
+                const bool desc = ((tid & sz) == 0);
+                const float va = s_v[tid], vb = s_v[partner];
+                const int32_t ia = s_i[tid], ib = s_i[partner];
+                const bool do_swap = desc ? spec_better(vb, ib, va, ia) : spec_better(va, ia, vb, ib);
+                if (do_swap) {
+                    s_v[tid] = vb; s_i[tid] = ib;
+                    s_v[partner] = va; s_i[partner] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
 __device__ __forceinline__ float spec_apply_tok_pen(float x, int tok, const SpecPenEntry* __restrict__ pen, int n_pen,
                                                     const int32_t* __restrict__ win, int row, int drop_old,
                                                     const int32_t* __restrict__ drop_toks,
@@ -129,237 +164,6 @@ __device__ __forceinline__ float spec_apply_tok_pen(float x, int tok, const Spec
     x -= pen_freq * static_cast<float>(cnt) + pen_present;
     return x;
 }
-
-// Stage 1: grid (kNb, N), block 256.  Block (b, row) extracts exact Top-K (K <= 64) over its contiguous V-slice.
-static __global__ void __launch_bounds__(256) k_spec_block_topk(const float* __restrict__ logits, int V, int K, int per_blk,
-                                                         const SpecPenEntry* __restrict__ pen, int n_pen,
-                                                         const int32_t* __restrict__ win, int drop_old,
-                                                         float pen_repeat, float pen_freq, float pen_present, bool has_pen,
-                                                         float* __restrict__ out_v, int32_t* __restrict__ out_i) {
-    __shared__ float s_v[256];
-    __shared__ int32_t s_i[256];
-    const int b = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
-    const int lo = b * per_blk, hi = min(V, lo + per_blk);
-    const float* lg = logits + static_cast<size_t>(row) * V;
-    const int32_t* drop_toks = win + SpecGpuSamplerWs::kMaxN;
-
-    constexpr int kMaxPerThr = 24;
-    float lv[kMaxPerThr];
-    int32_t li[kMaxPerThr];
-    int ln = 0;
-    for (int idx = lo + tid; idx < hi && ln < kMaxPerThr; idx += 256) {
-        float x = lg[idx];
-        if (has_pen) x = spec_apply_tok_pen(x, idx, pen, n_pen, win, row, drop_old, drop_toks, pen_repeat, pen_freq, pen_present);
-        lv[ln] = x;
-        li[ln] = idx;
-        ++ln;
-    }
-    const bool fits_reg = (hi - lo) <= 256 * kMaxPerThr;
-
-    const size_t base = (static_cast<size_t>(row) * gridDim.x + b) * SpecGpuSamplerWs::kMaxK;
-    for (int k = 0; k < K; ++k) {
-        float bv = -3.402823466e+38f;
-        int32_t bi = 0x7fffffff;
-        int best_slot = -1;
-        if (fits_reg) {
-            for (int m = 0; m < ln; ++m) {
-                if (li[m] >= 0 && spec_better(lv[m], li[m], bv, bi)) { bv = lv[m]; bi = li[m]; best_slot = m; }
-            }
-        } else {
-            for (int idx = lo + tid; idx < hi; idx += 256) {
-                float x = lg[idx];
-                if (has_pen) x = spec_apply_tok_pen(x, idx, pen, n_pen, win, row, drop_old, drop_toks, pen_repeat, pen_freq, pen_present);
-                bool used = false;
-                for (int prev = 0; prev < k; ++prev) if (out_i[base + prev] == idx) { used = true; break; }
-                if (!used && spec_better(x, idx, bv, bi)) { bv = x; bi = idx; }
-            }
-        }
-        float wv = bv;
-        int32_t wi = bi;
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
-            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
-            if (spec_better(ov, oi, wv, wi)) { wv = ov; wi = oi; }
-        }
-        if ((tid & 31) == 0) { s_v[tid >> 5] = wv; s_i[tid >> 5] = wi; }
-        __syncthreads();
-        if (tid < 32) {
-            float gv = (tid < 8) ? s_v[tid] : -3.402823466e+38f;
-            int32_t gi = (tid < 8) ? s_i[tid] : 0x7fffffff;
-#pragma unroll
-            for (int off = 4; off >= 1; off >>= 1) {
-                const float ov = __shfl_xor_sync(0xFFFFFFFFu, gv, off);
-                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, gi, off);
-                if (spec_better(ov, oi, gv, gi)) { gv = ov; gi = oi; }
-            }
-            if (tid == 0) {
-                s_v[8] = gv;
-                s_i[8] = gi;
-                out_v[base + k] = gv;
-                out_i[base + k] = gi;
-            }
-        }
-        __syncthreads();
-        if (fits_reg && best_slot >= 0 && bi == s_i[8]) li[best_slot] = -1;
-    }
-}
-
-// Stage 2: 1 CTA of 256 threads merges the kNb * K candidates per row and performs exact Leviathan-Kalman-Matias rejection sampling.
-static __global__ void __launch_bounds__(256) k_spec_merge_and_reject(const float* __restrict__ blk_v, const int32_t* __restrict__ blk_i,
-                                                               int N, int nb, int K, float temp, float top_p, float min_p,
-                                                               const int32_t* __restrict__ win, const double* __restrict__ u_rand,
-                                                               int32_t* __restrict__ d_keep, int32_t* __restrict__ d_argmax) {
-    __shared__ float sv[8];
-    __shared__ int32_t si[8];
-    __shared__ float top_val[SpecGpuSamplerWs::kMaxK];
-    __shared__ int32_t top_idx[SpecGpuSamplerWs::kMaxK];
-    __shared__ int s_done;
-    __shared__ int s_keep;
-    __shared__ int s_next;
-
-    const int tid = threadIdx.x;
-    if (tid == 0) { s_done = 0; s_keep = 1; s_next = -1; }
-    __syncthreads();
-
-    const int total_cand = nb * SpecGpuSamplerWs::kMaxK;
-    constexpr int kCandPerThr = (SpecGpuSamplerWs::kNb * SpecGpuSamplerWs::kMaxK + 255) / 256; // 16
-
-    const int nd = N - 1;
-    for (int row = 0; row < N; ++row) {
-        if (s_done) break;
-        const size_t rbase = static_cast<size_t>(row) * total_cand;
-        float cv[kCandPerThr];
-        int32_t ci[kCandPerThr];
-#pragma unroll
-        for (int m = 0; m < kCandPerThr; ++m) {
-            const int c = tid + 256 * m;
-            const int blk = c / SpecGpuSamplerWs::kMaxK, rem = c % SpecGpuSamplerWs::kMaxK;
-            if (blk < nb && rem < K) {
-                cv[m] = blk_v[rbase + c];
-                ci[m] = blk_i[rbase + c];
-            } else {
-                cv[m] = -3.402823466e+38f;
-                ci[m] = -1;
-            }
-        }
-
-        for (int k = 0; k < K; ++k) {
-            float bv = -3.402823466e+38f;
-            int32_t bi = 0x7fffffff;
-            int bslot = -1;
-#pragma unroll
-            for (int m = 0; m < kCandPerThr; ++m) {
-                if (ci[m] >= 0 && spec_better(cv[m], ci[m], bv, bi)) { bv = cv[m]; bi = ci[m]; bslot = m; }
-            }
-            float wv = bv;
-            int32_t wi = bi;
-#pragma unroll
-            for (int off = 16; off >= 1; off >>= 1) {
-                const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
-                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
-                if (spec_better(ov, oi, wv, wi)) { wv = ov; wi = oi; }
-            }
-            if ((tid & 31) == 0) { sv[tid >> 5] = wv; si[tid >> 5] = wi; }
-            __syncthreads();
-            if (tid < 32) {
-                float gv = (tid < 8) ? sv[tid] : -3.402823466e+38f;
-                int32_t gi = (tid < 8) ? si[tid] : 0x7fffffff;
-#pragma unroll
-                for (int off = 4; off >= 1; off >>= 1) {
-                    const float ov = __shfl_xor_sync(0xFFFFFFFFu, gv, off);
-                    const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, gi, off);
-                    if (spec_better(ov, oi, gv, gi)) { gv = ov; gi = oi; }
-                }
-                if (tid == 0) {
-                    sv[0] = gv;
-                    si[0] = gi;
-                    top_val[k] = gv;
-                    top_idx[k] = gi;
-                }
-            }
-            __syncthreads();
-            if (bslot >= 0 && bi == si[0]) ci[bslot] = -1;
-        }
-
-        if (tid == 0) {
-            int n = 0;
-            while (n < K && top_idx[n] >= 0 && top_idx[n] < 0x7fffffff) ++n;
-            double pr[SpecGpuSamplerWs::kMaxK];
-            int cut = 1;
-            if (temp <= 0.0f || n <= 1) {
-                pr[0] = 1.0;
-                cut = 1;
-            } else {
-                double z = 0.0;
-                const double inv_t = 1.0 / static_cast<double>(temp);
-                for (int i = 0; i < n; ++i) {
-                    pr[i] = exp((static_cast<double>(top_val[i]) - static_cast<double>(top_val[0])) * inv_t);
-                    z += pr[i];
-                }
-                cut = n;
-                if (min_p > 0.0f) {
-                    int c2 = 1;
-                    while (c2 < n && pr[c2] >= static_cast<double>(min_p)) ++c2;
-                    if (c2 < cut) cut = c2;
-                }
-                if (top_p < 1.0f && z > 0.0) {
-                    double acc = 0.0;
-                    for (int i = 0; i < cut; ++i) {
-                        acc += pr[i] / z;
-                        if (acc >= static_cast<double>(top_p)) { cut = i + 1; break; }
-                    }
-                }
-                double zc = 0.0;
-                for (int i = 0; i < cut; ++i) zc += pr[i];
-                if (zc > 0.0) for (int i = 0; i < cut; ++i) pr[i] /= zc;
-            }
-
-            auto draw_residual = [&](double u_unit, int skip_tok) -> int32_t {
-                double z = 0.0;
-                for (int i = 0; i < cut; ++i) if (top_idx[i] != skip_tok) z += pr[i];
-                if (z <= 0.0) return top_idx[0];
-                double r = u_unit * z;
-                int32_t last = top_idx[0];
-                for (int i = 0; i < cut; ++i) {
-                    if (top_idx[i] == skip_tok) continue;
-                    last = top_idx[i];
-                    r -= pr[i];
-                    if (r <= 0.0) return top_idx[i];
-                }
-                return last;
-            };
-
-            if (row < nd) {
-                const int32_t draft_d = win[1 + row];
-                double pd = 0.0;
-                for (int i = 0; i < cut; ++i) if (top_idx[i] == draft_d) { pd = pr[i]; break; }
-                if (u_rand[row] < pd) {
-                    d_argmax[row] = draft_d;
-                    ++s_keep;
-                } else {
-                    const int32_t drawn = draw_residual(u_rand[SpecGpuSamplerWs::kMaxN + row], draft_d);
-                    d_argmax[row] = drawn;
-                    s_next = drawn;
-                    s_done = 1;
-                }
-            } else {
-                const int32_t bonus = draw_residual(u_rand[SpecGpuSamplerWs::kMaxN + nd], -1);
-                d_argmax[nd] = bonus;
-                s_next = bonus;
-                s_done = 1;
-            }
-        }
-        __syncthreads();
-    }
-
-    if (tid == 0) {
-        *d_keep = s_keep;
-        d_argmax[s_keep - 1] = s_next;
-    }
-}
-
-// ---- Tree16 Unified Lossless k-ary Deterministic Tree Sampler (Greedy T<=0 + Stochastic T>0 + Ancestor Penalties) ----
 
 __device__ __forceinline__ float spec_apply_tok_pen_tree(float x, int tok, const SpecPenEntry* __restrict__ pen, int n_pen,
                                                          const int32_t* __restrict__ win, const int32_t* __restrict__ d_anc,
@@ -392,99 +196,458 @@ __device__ __forceinline__ float spec_apply_tok_pen_tree(float x, int tok, const
     return x;
 }
 
-static __global__ void __launch_bounds__(256) k_spec_block_topk_tree(
+// Stage 1: grid (kNb, N), block 256.  Zero-spill exact Top-K (K <= 64) over each block's contiguous V-slice
+// using an 11-bit order-preserving float radix histogram in LDS + parallel LDS bitonic sort.
+// Output out_v/out_i[row, b, 0..K-1] is strictly sorted descending by spec_better (enabling O(K) 2-warp k-way merge in Stage 2).
+template <bool IS_TREE, bool HAS_PEN>
+static __global__ void __launch_bounds__(256) k_spec_block_topk_radix(
     const float* __restrict__ logits, int V, int K, int per_blk,
     const SpecPenEntry* __restrict__ pen, int n_pen,
     const int32_t* __restrict__ win, const int32_t* __restrict__ d_anc, const int32_t* __restrict__ d_depth, int drop_old,
-    float pen_repeat, float pen_freq, float pen_present, bool has_pen,
+    float pen_repeat, float pen_freq, float pen_present,
     float* __restrict__ out_v, int32_t* __restrict__ out_i) {
-    __shared__ float s_v[256];
-    __shared__ int32_t s_i[256];
+    __shared__ uint32_t s_hist[2048];
+    __shared__ float s_gt_v[SpecGpuSamplerWs::kMaxK];
+    __shared__ int32_t s_gt_i[SpecGpuSamplerWs::kMaxK];
+    __shared__ float s_eq_v[256];
+    __shared__ int32_t s_eq_i[256];
+    __shared__ uint32_t s_wsum[8];
+    __shared__ uint32_t s_out_cnt;
+    __shared__ uint32_t s_eq_cnt;
+    __shared__ uint32_t s_pivot_bin;
+    __shared__ uint32_t s_n_gt;
+    __shared__ uint32_t s_n_eq;
+    __shared__ float s_tie_val;
+
     const int b = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
     const int lo = b * per_blk, hi = min(V, lo + per_blk);
+    const int n_slice = hi - lo;
     const float* lg = logits + static_cast<size_t>(row) * V;
     const int32_t* drop_toks = win + SpecGpuSamplerWs::kMaxN;
-    const int depth = has_pen ? d_depth[row] : 0;
-
-    constexpr int kMaxPerThr = 24;
-    float lv[kMaxPerThr];
-    int32_t li[kMaxPerThr];
-    int ln = 0;
-    for (int idx = lo + tid; idx < hi && ln < kMaxPerThr; idx += 256) {
-        float x = lg[idx];
-        if (has_pen) x = spec_apply_tok_pen_tree(x, idx, pen, n_pen, win, d_anc, depth, row, drop_old, drop_toks, pen_repeat, pen_freq, pen_present);
-        lv[ln] = x;
-        li[ln] = idx;
-        ++ln;
-    }
-    const bool fits_reg = (hi - lo) <= 256 * kMaxPerThr;
-
+    const int depth = (IS_TREE && HAS_PEN) ? d_depth[row] : 0;
     const size_t base = (static_cast<size_t>(row) * gridDim.x + b) * SpecGpuSamplerWs::kMaxK;
-    for (int k = 0; k < K; ++k) {
-        float bv = -3.402823466e+38f;
-        int32_t bi = 0x7fffffff;
-        int best_slot = -1;
-        if (fits_reg) {
-            for (int m = 0; m < ln; ++m) {
-                if (li[m] >= 0 && spec_better(lv[m], li[m], bv, bi)) { bv = lv[m]; bi = li[m]; best_slot = m; }
-            }
-        } else {
-            for (int idx = lo + tid; idx < hi; idx += 256) {
-                float x = lg[idx];
-                if (has_pen) x = spec_apply_tok_pen_tree(x, idx, pen, n_pen, win, d_anc, depth, row, drop_old, drop_toks, pen_repeat, pen_freq, pen_present);
-                bool used = false;
-                for (int prev = 0; prev < k; ++prev) if (out_i[base + prev] == idx) { used = true; break; }
-                if (!used && spec_better(x, idx, bv, bi)) { bv = x; bi = idx; }
+    const float kNegInf = spec_neg_inf();
+
+    auto load_logit = [&](int idx) __attribute__((always_inline)) -> float {
+        float x = lg[idx];
+        if constexpr (HAS_PEN) {
+            if constexpr (IS_TREE) {
+                x = spec_apply_tok_pen_tree(x, idx, pen, n_pen, win, d_anc, depth, row, drop_old, drop_toks, pen_repeat, pen_freq, pen_present);
+            } else {
+                x = spec_apply_tok_pen(x, idx, pen, n_pen, win, row, drop_old, drop_toks, pen_repeat, pen_freq, pen_present);
             }
         }
-        float wv = bv;
-        int32_t wi = bi;
+        return x;
+    };
+
+    if (n_slice <= 0) {
+        if (tid < K) { out_v[base + tid] = kNegInf; out_i[base + tid] = 0x7fffffff; }
+        return;
+    }
+
+    // Fast path for K == 1 (greedy / T <= 0): single-pass warp + block max reduction, 1 barrier, 0 atomics.
+    if (K == 1) {
+        float bv = kNegInf;
+        int32_t bi = 0x7fffffff;
+        for (int idx = lo + tid; idx < hi; idx += 256) {
+            const float x = load_logit(idx);
+            if (spec_better(x, idx, bv, bi)) { bv = x; bi = idx; }
+        }
 #pragma unroll
         for (int off = 16; off >= 1; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
-            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
-            if (spec_better(ov, oi, wv, wi)) { wv = ov; wi = oi; }
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (spec_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
         }
-        if ((tid & 31) == 0) { s_v[tid >> 5] = wv; s_i[tid >> 5] = wi; }
+        if ((tid & 31) == 0) { s_eq_v[tid >> 5] = bv; s_eq_i[tid >> 5] = bi; }
         __syncthreads();
         if (tid < 32) {
-            float gv = (tid < 8) ? s_v[tid] : -3.402823466e+38f;
-            int32_t gi = (tid < 8) ? s_i[tid] : 0x7fffffff;
+            float gv = (tid < 8) ? s_eq_v[tid] : kNegInf;
+            int32_t gi = (tid < 8) ? s_eq_i[tid] : 0x7fffffff;
 #pragma unroll
             for (int off = 4; off >= 1; off >>= 1) {
                 const float ov = __shfl_xor_sync(0xFFFFFFFFu, gv, off);
                 const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, gi, off);
                 if (spec_better(ov, oi, gv, gi)) { gv = ov; gi = oi; }
             }
-            if (tid == 0) {
-                s_v[8] = gv;
-                s_i[8] = gi;
-                out_v[base + k] = gv;
-                out_i[base + k] = gi;
+            if (tid == 0) { out_v[base] = gv; out_i[base] = gi; }
+        }
+        return;
+    }
+
+    // Small slice fast path (tiny vocabs <= 256 elements/block): load once to LDS & bitonic sort.
+    if (n_slice <= 256) {
+        if (tid < n_slice) {
+            const int idx = lo + tid;
+            s_eq_v[tid] = load_logit(idx);
+            s_eq_i[tid] = idx;
+        } else {
+            s_eq_v[tid] = kNegInf;
+            s_eq_i[tid] = 0x7fffffff;
+        }
+        __syncthreads();
+        bitonic_sort_desc_lds(s_eq_v, s_eq_i, 256, tid);
+        if (tid < K) {
+            out_v[base + tid] = s_eq_v[tid];
+            out_i[base + tid] = s_eq_i[tid];
+        }
+        return;
+    }
+
+    // General exact 11-11-10 bit radix histogram selection (99.99% of LLM slices finish in pass 0!).
+    if (tid == 0) { s_out_cnt = 0u; s_tie_val = kNegInf; }
+    uint32_t match_val = 0u, match_mask = 0u;
+    bool finished = false;
+
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+        const int nbins = (pass == 2) ? 1024 : 2048;
+        const uint32_t bmask = static_cast<uint32_t>(nbins - 1);
+        const int per_t = nbins >> 8;  // 8 for 2048 bins, 4 for 1024 bins
+
+        for (int i = tid; i < nbins; i += 256) s_hist[i] = 0u;
+        if (tid == 0) { s_eq_cnt = 0u; s_pivot_bin = 0u; s_n_gt = 0u; s_n_eq = 0u; }
+        __syncthreads();
+
+        for (int idx = lo + tid; idx < hi; idx += 256) {
+            const float x = load_logit(idx);
+            const uint32_t key = float_to_ordered_u32(x);
+            if ((key & match_mask) == match_val) {
+                atomicAdd(&s_hist[(key >> shift) & bmask], 1u);
             }
         }
         __syncthreads();
-        if (fits_reg && best_slot >= 0 && bi == s_i[8]) li[best_slot] = -1;
+
+        // Parallel descending suffix-sum over bins [nbins-1 .. 0] to locate exact pivot_bin.
+        const int b_hi = nbins - 1 - tid * per_t;
+        uint32_t my_sum = 0u;
+        for (int j = 0; j < per_t; ++j) my_sum += s_hist[b_hi - j];
+
+        uint32_t my_incl = my_sum;
+        const int lane = tid & 31;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, my_incl, off);
+            if (lane >= off) my_incl += up;
+        }
+        if (lane == 31) s_wsum[tid >> 5] = my_incl;
+        __syncthreads();
+
+        if (tid < 32) {
+            const uint32_t orig_ws = (tid < 8) ? s_wsum[tid] : 0u;
+            uint32_t ws = orig_ws;
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, ws, off);
+                if (lane >= off) ws += up;
+            }
+            if (tid < 8) s_wsum[tid] = ws - orig_ws;
+        }
+        __syncthreads();
+
+        uint32_t excl = s_wsum[tid >> 5] + (my_incl - my_sum);
+        const uint32_t need = static_cast<uint32_t>(K) - s_out_cnt;
+        if (excl < need && excl + my_sum >= need) {
+            for (int j = 0; j < per_t; ++j) {
+                const uint32_t c = s_hist[b_hi - j];
+                if (excl + c >= need) {
+                    s_pivot_bin = static_cast<uint32_t>(b_hi - j);
+                    s_n_gt = excl;
+                    s_n_eq = c;
+                    break;
+                }
+                excl += c;
+            }
+        }
+        __syncthreads();
+
+        const uint32_t pivot_bin = s_pivot_bin;
+        const uint32_t gt_cnt = s_n_gt;
+        const uint32_t eq_cnt = s_n_eq;
+
+        if (eq_cnt <= 256u) {
+            // Common fast path: collect both strictly-greater (guaranteed top-K) and pivot-bin items in ONE L1-cached pass!
+            for (int idx = lo + tid; idx < hi; idx += 256) {
+                const float x = load_logit(idx);
+                const uint32_t key = float_to_ordered_u32(x);
+                if ((key & match_mask) == match_val) {
+                    const uint32_t bval = (key >> shift) & bmask;
+                    if (bval > pivot_bin) {
+                        const uint32_t p = atomicAdd(&s_out_cnt, 1u);
+                        if (p < static_cast<uint32_t>(SpecGpuSamplerWs::kMaxK)) { s_gt_v[p] = x; s_gt_i[p] = idx; }
+                    } else if (bval == pivot_bin) {
+                        const uint32_t p = atomicAdd(&s_eq_cnt, 1u);
+                        if (p < 256u) { s_eq_v[p] = x; s_eq_i[p] = idx; }
+                    }
+                }
+            }
+            __syncthreads();
+
+            const uint32_t eq_n = s_eq_cnt;
+            const int sort_n = (eq_n <= 32u) ? 32 : ((eq_n <= 64u) ? 64 : ((eq_n <= 128u) ? 128 : 256));
+            if (tid >= static_cast<int>(eq_n) && tid < sort_n) {
+                s_eq_v[tid] = kNegInf;
+                s_eq_i[tid] = 0x7fffffff;
+            }
+            __syncthreads();
+            bitonic_sort_desc_lds(s_eq_v, s_eq_i, sort_n, tid);
+
+            const int cur_out = static_cast<int>(s_out_cnt);
+            const int take = K - cur_out;
+            if (tid < take) {
+                s_gt_v[cur_out + tid] = s_eq_v[tid];
+                s_gt_i[cur_out + tid] = s_eq_i[tid];
+            }
+            __syncthreads();
+            if (tid == 0) s_out_cnt = static_cast<uint32_t>(K);
+            __syncthreads();
+            finished = true;
+            break;
+        }
+
+        // Dense/tied pivot bucket (>256 elements share this bin): harvest guaranteed >pivot items, narrow prefix, continue.
+        if (gt_cnt > 0u) {
+            for (int idx = lo + tid; idx < hi; idx += 256) {
+                const float x = load_logit(idx);
+                const uint32_t key = float_to_ordered_u32(x);
+                if ((key & match_mask) == match_val && ((key >> shift) & bmask) > pivot_bin) {
+                    const uint32_t p = atomicAdd(&s_out_cnt, 1u);
+                    if (p < static_cast<uint32_t>(SpecGpuSamplerWs::kMaxK)) { s_gt_v[p] = x; s_gt_i[p] = idx; }
+                }
+            }
+            __syncthreads();
+        }
+        match_val |= (pivot_bin << shift);
+        match_mask |= (bmask << shift);
+    }
+
+    // Degenerate tie fallback (>256 elements share exact same 32-bit float value `match_val`): smallest idx wins.
+    if (!finished) {
+        if (n_slice <= 4096) {
+            if (tid < 128) s_hist[tid] = 0u;
+            __syncthreads();
+            for (int idx = lo + tid; idx < hi; idx += 256) {
+                const float x = load_logit(idx);
+                if (float_to_ordered_u32(x) == match_val) {
+                    const int rel = idx - lo;
+                    atomicOr(&s_hist[rel >> 5], 1u << (rel & 31));
+                    s_tie_val = x;
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                const float tv = s_tie_val;
+                for (int w = 0; w < 128 && s_out_cnt < static_cast<uint32_t>(K); ++w) {
+                    uint32_t bits = s_hist[w];
+                    while (bits && s_out_cnt < static_cast<uint32_t>(K)) {
+                        const int bit = __ffs(static_cast<int>(bits)) - 1;
+                        bits &= (bits - 1u);
+                        const uint32_t p = s_out_cnt++;
+                        s_gt_v[p] = tv;
+                        s_gt_i[p] = lo + (w << 5) + bit;
+                    }
+                }
+            }
+            __syncthreads();
+        } else {
+            if (tid == 0) {
+                for (int idx = lo; idx < hi && s_out_cnt < static_cast<uint32_t>(K); ++idx) {
+                    const float x = load_logit(idx);
+                    if (float_to_ordered_u32(x) == match_val) {
+                        const uint32_t p = s_out_cnt++;
+                        s_gt_v[p] = x;
+                        s_gt_i[p] = idx;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Final exact descending sort of the K winners in s_gt[0..63] so Stage 2 receives sorted lists.
+    if (tid >= static_cast<int>(s_out_cnt) && tid < SpecGpuSamplerWs::kMaxK) {
+        s_gt_v[tid] = kNegInf;
+        s_gt_i[tid] = 0x7fffffff;
+    }
+    __syncthreads();
+    bitonic_sort_desc_lds(s_gt_v, s_gt_i, SpecGpuSamplerWs::kMaxK, tid);
+    if (tid < K) {
+        out_v[base + tid] = s_gt_v[tid];
+        out_i[base + tid] = s_gt_i[tid];
     }
 }
 
-// Stage 2 Tree: merges ONLY visited rows along the accepted path from root 0, draws exact X ~ p_cur,
-// accepts matching child v (parent[v]==cur && win[v]==X), else emits bonus/correction token X and stops!
-static __global__ void __launch_bounds__(256) k_spec_merge_and_reject_tree(
+// Stage 2: 1 CTA of 64 threads (2 warps, 1 thread per Stage-1 block b=0..63) performs a zero-spill
+// k-way merge of the 64 sorted candidate lists and exact Leviathan-Kalman-Matias rejection sampling.
+static __global__ void __launch_bounds__(64) k_spec_merge_and_reject(const float* __restrict__ blk_v, const int32_t* __restrict__ blk_i,
+                                                               int N, int nb, int K, float temp, float top_p, float min_p,
+                                                               const int32_t* __restrict__ win, const double* __restrict__ u_rand,
+                                                               int32_t* __restrict__ d_keep, int32_t* __restrict__ d_argmax) {
+    static_assert(SpecGpuSamplerWs::kNb == 64, "64-thread 2-warp k-way merge assumes kNb == 64");
+    __shared__ float s_wv[2][2];
+    __shared__ int32_t s_wi[2][2];
+    __shared__ int32_t s_wb[2][2];
+    __shared__ float top_val[SpecGpuSamplerWs::kMaxK];
+    __shared__ int32_t top_idx[SpecGpuSamplerWs::kMaxK];
+    __shared__ double s_pr[SpecGpuSamplerWs::kMaxK];
+    __shared__ int s_done;
+    __shared__ int s_keep;
+    __shared__ int s_next;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float kNegInf = spec_neg_inf();
+
+    if (tid == 0) { s_done = 0; s_keep = 1; s_next = -1; }
+    __syncthreads();
+
+    const int total_cand = nb * SpecGpuSamplerWs::kMaxK;
+    const int nd = N - 1;
+    for (int row = 0; row < N; ++row) {
+        if (s_done) break;
+        const size_t rbase = static_cast<size_t>(row) * total_cand;
+        int pos = 0;
+        float cur_v = (tid < nb && K > 0) ? blk_v[rbase + tid * SpecGpuSamplerWs::kMaxK] : kNegInf;
+        int32_t cur_i = (tid < nb && K > 0) ? blk_i[rbase + tid * SpecGpuSamplerWs::kMaxK] : 0x7fffffff;
+
+        for (int k = 0; k < K; ++k) {
+            float wv = cur_v;
+            int32_t wi = cur_i;
+            int32_t wb = tid;
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+                const int32_t ob = __shfl_xor_sync(0xFFFFFFFFu, wb, off);
+                if (spec_better(ov, oi, wv, wi)) { wv = ov; wi = oi; wb = ob; }
+            }
+            const int buf = k & 1;
+            if (lane == 0) {
+                s_wv[buf][warp] = wv;
+                s_wi[buf][warp] = wi;
+                s_wb[buf][warp] = wb;
+            }
+            __syncthreads();
+            const bool pick0 = !spec_better(s_wv[buf][1], s_wi[buf][1], s_wv[buf][0], s_wi[buf][0]);
+            const float gv = pick0 ? s_wv[buf][0] : s_wv[buf][1];
+            const int32_t gi = pick0 ? s_wi[buf][0] : s_wi[buf][1];
+            const int32_t gb = pick0 ? s_wb[buf][0] : s_wb[buf][1];
+            if (tid == 0) {
+                top_val[k] = gv;
+                top_idx[k] = gi;
+            }
+            if (tid == gb) {
+                ++pos;
+                if (pos < K) {
+                    cur_v = blk_v[rbase + tid * SpecGpuSamplerWs::kMaxK + pos];
+                    cur_i = blk_i[rbase + tid * SpecGpuSamplerWs::kMaxK + pos];
+                } else {
+                    cur_v = kNegInf;
+                    cur_i = 0x7fffffff;
+                }
+            }
+        }
+
+        if (tid == 0) {
+            int n = 0;
+            while (n < K && top_idx[n] >= 0 && top_idx[n] < 0x7fffffff) ++n;
+            int cut = 1;
+            if (temp <= 0.0f || n <= 1) {
+                s_pr[0] = 1.0;
+                cut = 1;
+            } else {
+                double z = 0.0;
+                const double inv_t = 1.0 / static_cast<double>(temp);
+                for (int i = 0; i < n; ++i) {
+                    s_pr[i] = exp((static_cast<double>(top_val[i]) - static_cast<double>(top_val[0])) * inv_t);
+                    z += s_pr[i];
+                }
+                cut = n;
+                if (min_p > 0.0f) {
+                    int c2 = 1;
+                    while (c2 < n && s_pr[c2] >= static_cast<double>(min_p)) ++c2;
+                    if (c2 < cut) cut = c2;
+                }
+                if (top_p < 1.0f && z > 0.0) {
+                    double acc = 0.0;
+                    for (int i = 0; i < cut; ++i) {
+                        acc += s_pr[i] / z;
+                        if (acc >= static_cast<double>(top_p)) { cut = i + 1; break; }
+                    }
+                }
+                double zc = 0.0;
+                for (int i = 0; i < cut; ++i) zc += s_pr[i];
+                if (zc > 0.0) for (int i = 0; i < cut; ++i) s_pr[i] /= zc;
+            }
+
+            auto draw_residual = [&](double u_unit, int skip_tok) -> int32_t {
+                double z = 0.0;
+                for (int i = 0; i < cut; ++i) if (top_idx[i] != skip_tok) z += s_pr[i];
+                if (z <= 0.0) return top_idx[0];
+                double r = u_unit * z;
+                int32_t last = top_idx[0];
+                for (int i = 0; i < cut; ++i) {
+                    if (top_idx[i] == skip_tok) continue;
+                    last = top_idx[i];
+                    r -= s_pr[i];
+                    if (r <= 0.0) return top_idx[i];
+                }
+                return last;
+            };
+
+            if (row < nd) {
+                const int32_t draft_d = win[1 + row];
+                double pd = 0.0;
+                for (int i = 0; i < cut; ++i) if (top_idx[i] == draft_d) { pd = s_pr[i]; break; }
+                if (u_rand[row] < pd) {
+                    d_argmax[row] = draft_d;
+                    ++s_keep;
+                } else {
+                    const int32_t drawn = draw_residual(u_rand[SpecGpuSamplerWs::kMaxN + row], draft_d);
+                    d_argmax[row] = drawn;
+                    s_next = drawn;
+                    s_done = 1;
+                }
+            } else {
+                const int32_t bonus = draw_residual(u_rand[SpecGpuSamplerWs::kMaxN + nd], -1);
+                d_argmax[nd] = bonus;
+                s_next = bonus;
+                s_done = 1;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        *d_keep = s_keep;
+        d_argmax[s_keep - 1] = s_next;
+    }
+}
+
+// Stage 2 Tree: 64-thread 2-warp zero-spill k-way merge on ONLY visited rows along the accepted path from root 0.
+static __global__ void __launch_bounds__(64) k_spec_merge_and_reject_tree(
     const float* __restrict__ blk_v, const int32_t* __restrict__ blk_i,
     int N, int nb, int K, float temp, float top_p, float min_p,
     const int32_t* __restrict__ win, const int32_t* __restrict__ d_parent, const double* __restrict__ u_rand,
     int32_t* __restrict__ d_win_slots, int32_t* __restrict__ d_keep, int32_t* __restrict__ d_argmax, int32_t* __restrict__ d_bonus_tok) {
-    __shared__ float sv[8];
-    __shared__ int32_t si[8];
+    static_assert(SpecGpuSamplerWs::kNb == 64, "64-thread 2-warp k-way merge assumes kNb == 64");
+    __shared__ float s_wv[2][2];
+    __shared__ int32_t s_wi[2][2];
+    __shared__ int32_t s_wb[2][2];
     __shared__ float top_val[SpecGpuSamplerWs::kMaxK];
     __shared__ int32_t top_idx[SpecGpuSamplerWs::kMaxK];
+    __shared__ double s_pr[SpecGpuSamplerWs::kMaxK];
     __shared__ int s_cur;
     __shared__ int s_done;
     __shared__ int s_keep;
     __shared__ int s_next;
 
     const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float kNegInf = spec_neg_inf();
+
     if (tid == 0) {
         s_cur = 0;
         s_done = 0;
@@ -495,63 +658,50 @@ static __global__ void __launch_bounds__(256) k_spec_merge_and_reject_tree(
     __syncthreads();
 
     const int total_cand = nb * SpecGpuSamplerWs::kMaxK;
-    constexpr int kCandPerThr = (SpecGpuSamplerWs::kNb * SpecGpuSamplerWs::kMaxK + 255) / 256;
-
     for (int step = 0; step < N; ++step) {
         if (s_done) break;
         const int row = s_cur;
         const size_t rbase = static_cast<size_t>(row) * total_cand;
-        float cv[kCandPerThr];
-        int32_t ci[kCandPerThr];
-#pragma unroll
-        for (int m = 0; m < kCandPerThr; ++m) {
-            const int c = tid + 256 * m;
-            const int blk = c / SpecGpuSamplerWs::kMaxK, rem = c % SpecGpuSamplerWs::kMaxK;
-            if (blk < nb && rem < K) {
-                cv[m] = blk_v[rbase + c];
-                ci[m] = blk_i[rbase + c];
-            } else {
-                cv[m] = -3.402823466e+38f;
-                ci[m] = -1;
-            }
-        }
+        int pos = 0;
+        float cur_v = (tid < nb && K > 0) ? blk_v[rbase + tid * SpecGpuSamplerWs::kMaxK] : kNegInf;
+        int32_t cur_i = (tid < nb && K > 0) ? blk_i[rbase + tid * SpecGpuSamplerWs::kMaxK] : 0x7fffffff;
 
         for (int k = 0; k < K; ++k) {
-            float bv = -3.402823466e+38f;
-            int32_t bi = 0x7fffffff;
-            int bslot = -1;
-#pragma unroll
-            for (int m = 0; m < kCandPerThr; ++m) {
-                if (ci[m] >= 0 && spec_better(cv[m], ci[m], bv, bi)) { bv = cv[m]; bi = ci[m]; bslot = m; }
-            }
-            float wv = bv;
-            int32_t wi = bi;
+            float wv = cur_v;
+            int32_t wi = cur_i;
+            int32_t wb = tid;
 #pragma unroll
             for (int off = 16; off >= 1; off >>= 1) {
                 const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
                 const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
-                if (spec_better(ov, oi, wv, wi)) { wv = ov; wi = oi; }
+                const int32_t ob = __shfl_xor_sync(0xFFFFFFFFu, wb, off);
+                if (spec_better(ov, oi, wv, wi)) { wv = ov; wi = oi; wb = ob; }
             }
-            if ((tid & 31) == 0) { sv[tid >> 5] = wv; si[tid >> 5] = wi; }
-            __syncthreads();
-            if (tid < 32) {
-                float gv = (tid < 8) ? sv[tid] : -3.402823466e+38f;
-                int32_t gi = (tid < 8) ? si[tid] : 0x7fffffff;
-#pragma unroll
-                for (int off = 4; off >= 1; off >>= 1) {
-                    const float ov = __shfl_xor_sync(0xFFFFFFFFu, gv, off);
-                    const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, gi, off);
-                    if (spec_better(ov, oi, gv, gi)) { gv = ov; gi = oi; }
-                }
-                if (tid == 0) {
-                    sv[0] = gv;
-                    si[0] = gi;
-                    top_val[k] = gv;
-                    top_idx[k] = gi;
-                }
+            const int buf = k & 1;
+            if (lane == 0) {
+                s_wv[buf][warp] = wv;
+                s_wi[buf][warp] = wi;
+                s_wb[buf][warp] = wb;
             }
             __syncthreads();
-            if (bslot >= 0 && bi == si[0]) ci[bslot] = -1;
+            const bool pick0 = !spec_better(s_wv[buf][1], s_wi[buf][1], s_wv[buf][0], s_wi[buf][0]);
+            const float gv = pick0 ? s_wv[buf][0] : s_wv[buf][1];
+            const int32_t gi = pick0 ? s_wi[buf][0] : s_wi[buf][1];
+            const int32_t gb = pick0 ? s_wb[buf][0] : s_wb[buf][1];
+            if (tid == 0) {
+                top_val[k] = gv;
+                top_idx[k] = gi;
+            }
+            if (tid == gb) {
+                ++pos;
+                if (pos < K) {
+                    cur_v = blk_v[rbase + tid * SpecGpuSamplerWs::kMaxK + pos];
+                    cur_i = blk_i[rbase + tid * SpecGpuSamplerWs::kMaxK + pos];
+                } else {
+                    cur_v = kNegInf;
+                    cur_i = 0x7fffffff;
+                }
+            }
         }
 
         if (tid == 0) {
@@ -559,28 +709,27 @@ static __global__ void __launch_bounds__(256) k_spec_merge_and_reject_tree(
             while (n < K && top_idx[n] >= 0 && top_idx[n] < 0x7fffffff) ++n;
             int32_t drawn = (n > 0) ? top_idx[0] : 0;
             if (temp > 0.0f && n > 1) {
-                double pr[SpecGpuSamplerWs::kMaxK];
                 double z = 0.0;
                 const double inv_t = 1.0 / static_cast<double>(temp);
                 for (int i = 0; i < n; ++i) {
-                    pr[i] = exp((static_cast<double>(top_val[i]) - static_cast<double>(top_val[0])) * inv_t);
-                    z += pr[i];
+                    s_pr[i] = exp((static_cast<double>(top_val[i]) - static_cast<double>(top_val[0])) * inv_t);
+                    z += s_pr[i];
                 }
                 int cut = n;
                 if (min_p > 0.0f) {
                     int c2 = 1;
-                    while (c2 < n && pr[c2] >= static_cast<double>(min_p)) ++c2;
+                    while (c2 < n && s_pr[c2] >= static_cast<double>(min_p)) ++c2;
                     if (c2 < cut) cut = c2;
                 }
                 if (top_p < 1.0f && z > 0.0) {
                     double acc = 0.0;
                     for (int i = 0; i < cut; ++i) {
-                        acc += pr[i] / z;
+                        acc += s_pr[i] / z;
                         if (acc >= static_cast<double>(top_p)) { cut = i + 1; break; }
                     }
                 }
                 double zc = 0.0;
-                for (int i = 0; i < cut; ++i) zc += pr[i];
+                for (int i = 0; i < cut; ++i) zc += s_pr[i];
                 if (zc > 0.0) {
                     double u = u_rand[step];
                     if (u < 0.0) u = 0.0;
@@ -588,7 +737,7 @@ static __global__ void __launch_bounds__(256) k_spec_merge_and_reject_tree(
                     double r = u * zc;
                     drawn = top_idx[cut - 1];
                     for (int i = 0; i < cut; ++i) {
-                        r -= pr[i];
+                        r -= s_pr[i];
                         if (r <= 0.0) { drawn = top_idx[i]; break; }
                     }
                 }
@@ -662,10 +811,16 @@ inline bool spec_sample_window_gpu(SpecGpuSamplerWs& ws, const float* d_logits, 
     const int K = temperature <= 0.0f ? 1 : std::min(std::max(1, top_k), SpecGpuSamplerWs::kMaxK);
     const int nb = SpecGpuSamplerWs::kNb;
     const int per_blk = (V + nb - 1) / nb;
-    detail::k_spec_block_topk<<<dim3(nb, N), 256, 0, s>>>(
-        d_logits, V, K, per_blk, pen_host.empty() ? nullptr : ws.d_pen, static_cast<int>(pen_host.size()),
-        ws.d_win, drop_old, pen_repeat, pen_freq, pen_present, use_pen, ws.blk_val, ws.blk_idx);
-    detail::k_spec_merge_and_reject<<<1, 256, 0, s>>>(
+    if (use_pen) {
+        detail::k_spec_block_topk_radix<false, true><<<dim3(nb, N), 256, 0, s>>>(
+            d_logits, V, K, per_blk, pen_host.empty() ? nullptr : ws.d_pen, static_cast<int>(pen_host.size()),
+            ws.d_win, nullptr, nullptr, drop_old, pen_repeat, pen_freq, pen_present, ws.blk_val, ws.blk_idx);
+    } else {
+        detail::k_spec_block_topk_radix<false, false><<<dim3(nb, N), 256, 0, s>>>(
+            d_logits, V, K, per_blk, nullptr, 0,
+            ws.d_win, nullptr, nullptr, 0, 1.0f, 0.0f, 0.0f, ws.blk_val, ws.blk_idx);
+    }
+    detail::k_spec_merge_and_reject<<<1, 64, 0, s>>>(
         ws.blk_val, ws.blk_idx, N, nb, K, temperature, top_p, min_p, ws.d_win, ws.d_u, d_keep, d_argmax);
     return cudaGetLastError() == cudaSuccess;
 }
@@ -714,10 +869,16 @@ inline bool spec_sample_tree_gpu(SpecGpuSamplerWs& ws, const float* d_logits, in
     const int K = temperature <= 0.0f ? 1 : std::min(std::max(1, top_k), SpecGpuSamplerWs::kMaxK);
     const int nb = SpecGpuSamplerWs::kNb;
     const int per_blk = (V + nb - 1) / nb;
-    detail::k_spec_block_topk_tree<<<dim3(nb, N), 256, 0, s>>>(
-        d_logits, V, K, per_blk, pen_host.empty() ? nullptr : ws.d_pen, static_cast<int>(pen_host.size()),
-        ws.d_win, d_anc, d_depth, drop_old, pen_repeat, pen_freq, pen_present, use_pen, ws.blk_val, ws.blk_idx);
-    detail::k_spec_merge_and_reject_tree<<<1, 256, 0, s>>>(
+    if (use_pen) {
+        detail::k_spec_block_topk_radix<true, true><<<dim3(nb, N), 256, 0, s>>>(
+            d_logits, V, K, per_blk, pen_host.empty() ? nullptr : ws.d_pen, static_cast<int>(pen_host.size()),
+            ws.d_win, d_anc, d_depth, drop_old, pen_repeat, pen_freq, pen_present, ws.blk_val, ws.blk_idx);
+    } else {
+        detail::k_spec_block_topk_radix<true, false><<<dim3(nb, N), 256, 0, s>>>(
+            d_logits, V, K, per_blk, nullptr, 0,
+            ws.d_win, d_anc, d_depth, 0, 1.0f, 0.0f, 0.0f, ws.blk_val, ws.blk_idx);
+    }
+    detail::k_spec_merge_and_reject_tree<<<1, 64, 0, s>>>(
         ws.blk_val, ws.blk_idx, N, nb, K, temperature, top_p, min_p, ws.d_win, d_parent, ws.d_u,
         d_win_slots, d_keep, d_argmax, d_bonus_tok);
     return cudaGetLastError() == cudaSuccess;

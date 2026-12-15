@@ -88,6 +88,16 @@ public:
 
     bool load_screen(const Q4File& target, std::string& err);   // draft over the token ids of the target file's Section 2 screen head (S4_K)
     bool using_screen() const;                                  // true when Section 2 S4_K screen head is active
+    // Adaptive sparse-indexed S8_K draft vocabulary (reads tgt->head directly via fixed d_head_ids[M]; 0 weight copy, 0 graph recapture).
+    // Must be called after init(..., defer_emb_dev=true) and before global_pool().seal().
+    bool init_adaptive_vocab(int active_slots, const std::string& vocab_file, std::string& err);
+    bool using_adaptive_vocab() const;
+    int adaptive_vocab_rows() const;
+    void observe_vocab_tokens(const int* ids, int n);
+    bool is_vocab_token_active(int id) const;
+    bool warm_seed_vocab(const int* ids, int n, int extra_tok, int max_evict, std::string& err);
+    bool refresh_vocab_idle(int max_evict, std::string& err);
+    bool save_vocab_file(const std::string& path, std::string& err) const;
     void set_head_rows(int n);          // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
     void set_pos_offset(int off);       // logical -> MTP KV offset for bounded prompt-tail catch-up (keeps MTP KV cells contiguous at 0..)
     int pos_offset() const;

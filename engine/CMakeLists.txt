@@ -240,7 +240,7 @@ install(TARGETS qwen4-engine
 # --- Lean unit tests ---
 include(CTest)
 if(BUILD_TESTING)
-  foreach(_t q4_vision_prompt_test q4_mtp_reserve_test q4_mtp_q4math_test q4_storage_io_test q4_harness_proto_test q4_spec_policy_test)
+  foreach(_t q4_vision_prompt_test q4_mtp_reserve_test q4_mtp_q4math_test q4_storage_io_test q4_harness_proto_test q4_spec_policy_test q4_adaptive_vocab_test)
     add_executable(${_t} tests/q4lite/${_t}.cpp)
     target_include_directories(${_t} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite")
     target_link_libraries(${_t} PRIVATE q4_core)

@@ -1270,8 +1270,17 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
         } else if (n_logits > 0) {
             const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
-            if (!(I.halo == 2 && n_logits > d_gemv_nmax() && gpu::g_dense_tc_min_n > 0 && n_logits >= gpu::g_dense_tc_min_n &&
-                  gpu::dense_gemm_fwht(m_->head.p, m_->head.code, m_->head.rows, m_->head.cols, m_->head.qp, m_->head.ep, xl, n_logits, I.lg, c.V, st))) {
+            // Keep barrier-free Q8_1 + v_dot4 S8_K GEMV on target lm_head through N=7 (eliminates +0.64 ms N=4->5 16-tok WMMA padding jump;
+            // N=8 falls back to WMMA because k_s8f_q8_halo<1,8,1> hits LLVM's 64-VGPR scheduler serialization cliff).
+            const int head_gemv_nmax = (I.halo == 2) ? halo_q4_env_sub_int("STRATA_HALO_Q4_HEAD_GEMV_NMAX", 7) : d_gemv_nmax();
+            if (I.halo == 2 && g_halo_dense_q8 && d_s8f_on() &&
+                n_logits <= head_gemv_nmax &&
+                m_->head.p && !m_->head.qp && m_->head.code == 8 && (m_->head.cols & 255) == 0 &&
+                gpu::halo_dense_q8_ready()) {
+                L::fwht128(xl, I.xlast, n_logits, D, st);
+                gpu::gemv_s8f_q8_halo(m_->head.p, m_->head.rows, m_->head.cols, I.xlast, n_logits, I.lg, c.V, st);
+            } else if (!(I.halo == 2 && n_logits > d_gemv_nmax() && gpu::g_dense_tc_min_n > 0 && n_logits >= gpu::g_dense_tc_min_n &&
+                         gpu::dense_gemm_fwht(m_->head.p, m_->head.code, m_->head.rows, m_->head.cols, m_->head.qp, m_->head.ep, xl, n_logits, I.lg, c.V, st))) {
                 L::fwht128(xl, I.xlast, n_logits, D, st);
                 gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
             }

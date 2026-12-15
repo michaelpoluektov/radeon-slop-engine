@@ -270,7 +270,7 @@ __device__ __forceinline__ void top4_insert(float v[4], int id[4], float x, int 
 
 __global__ void __launch_bounds__(256)
 k_mtp_top4_prob_entropy(const float* __restrict__ logits, const int* __restrict__ screen_ids,
-                        int V, MtpDraftTop4Dev* __restrict__ out) {
+                        int V, bool mask_nul, MtpDraftTop4Dev* __restrict__ out) {
     __shared__ float s_v[8][4];
     __shared__ int s_id[8][4];
     __shared__ float s_esum[8];
@@ -281,7 +281,6 @@ k_mtp_top4_prob_entropy(const float* __restrict__ logits, const int* __restrict_
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const bool mask_nul = (screen_ids != nullptr);
     const float* lg = logits + static_cast<size_t>(row) * V;
 
     float tv[4] = {-3.0e38f, -3.0e38f, -3.0e38f, -3.0e38f};
@@ -507,8 +506,8 @@ void scatter_batch_rows(const float* src, const int* d_dst_slots, int B, int wid
     scatter_batch_rows_kernel<<<dim3((width + 255) / 256, B), 256, 0, s>>>(src, d_dst_slots, B, width, dst);
 }
 
-void mtp_top4_prob_entropy(const float* logits, const int* screen_ids, int B, int V, MtpDraftTop4Dev* out, cudaStream_t s) {
-    k_mtp_top4_prob_entropy<<<static_cast<unsigned>(B), 256, 0, s>>>(logits, screen_ids, V, out);
+void mtp_top4_prob_entropy(const float* logits, const int* screen_ids, int B, int V, MtpDraftTop4Dev* out, cudaStream_t s, bool mask_nul) {
+    k_mtp_top4_prob_entropy<<<static_cast<unsigned>(B), 256, 0, s>>>(logits, screen_ids, V, mask_nul, out);
 }
 
 void pack_layer_ridx_u8(const int32_t* ridx, uint8_t* dst, int N, int top_k, int il, int n_layers, cudaStream_t s) {

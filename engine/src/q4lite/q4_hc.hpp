@@ -89,6 +89,10 @@ bool halo_dense_q8_ready();
 strata::ling32::gpu::Q8Blk* halo_dense_q8_buf();
 void gemv_s8f_q8_pre_halo(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s);
 void gemv_s8f_q8_halo(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
+// Sparse row-indexed S8_K Q8_1 + v_dot4 GEMV: output row r reads W[row_ids[r], :] directly (zero weight copy, adaptive draft vocab).
+void gemv_s8f_q8_idx_pre_halo(const uint8_t* W, const int32_t* row_ids, int rows, int K, const strata::ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s);
+void gemv_s8f_q8_idx_halo(const uint8_t* W, const int32_t* row_ids, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s,
+                          strata::ling32::gpu::Q8Blk* q8_scratch = nullptr);
 void gemv2_swiglu_s8_q8_halo(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, const strata::ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s);
 
 // Multi-codec (S4_K / S5_K / S6_K / S8_K) Q8_1 + v_dot4 dense GEMV for custom tighter-quantized checkpoints & S4_K MTP screen heads (N = 1..16).

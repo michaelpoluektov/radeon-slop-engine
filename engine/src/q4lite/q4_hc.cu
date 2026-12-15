@@ -2239,6 +2239,147 @@ void launch_s8f_q8(const uint8_t* W, int rows, int K, const strata::ling32::gpu:
     }
 }
 
+// Sparse row-indexed S8_K Q8_1 + v_dot4 GEMV: reads src_row = row_ids[out_row] once per warp (scalar SGPR)
+// and streams full 2,096 B contiguous S8_K rows directly from tgt->head with zero weight duplication.
+template <int WPR, int NT, int RB>
+__global__ void __launch_bounds__(128) k_s8f_q8_halo_idx(const uint8_t* __restrict__ W, const int32_t* __restrict__ row_ids,
+                                                         int rows, int K, const strata::ling32::gpu::Q8Blk* __restrict__ xq, int nv,
+                                                         float* __restrict__ out, int out_stride) {
+    constexpr int RPB = 4 / WPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_in_block = warp / WPR, part = warp % WPR;
+    const int row0 = (blockIdx.x * RPB + row_in_block) * RB;
+    const int nsb = K >> 8, ngr = K >> 6;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8, l8 = (lane & 7) * 8;
+    float acc[RB][NT];
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
+    if (row0 < rows) {
+        int src_row[RB];
+#pragma unroll
+        for (int r = 0; r < RB; ++r) {
+            const int rr = min(row0 + r, rows - 1);
+            src_row[r] = row_ids[rr];
+        }
+#pragma unroll 1
+        for (int sb = part; sb < nsb; sb += WPR) {
+            uint32_t ww[RB][2];
+            float eff[RB];
+#pragma unroll
+            for (int r = 0; r < RB; ++r) {
+                ld_s8f(W + (static_cast<size_t>(src_row[r]) * nsb + sb) * 262, g, idx0, ww[r], eff[r]);
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 4 && t >= nv) break;
+                const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
+                const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
+                const float xd = xb.d;
+#pragma unroll
+                for (int r = 0; r < RB; ++r) {
+                    int isum = hc_dp4a(static_cast<int>(ww[r][0]), x01.x, 0);
+                    isum = hc_dp4a(static_cast<int>(ww[r][1]), x01.y, isum);
+                    acc[r][t] = fmaf(eff[r] * xd, static_cast<float>(isum), acc[r][t]);
+                }
+            }
+        }
+    }
+    if constexpr (WPR == 1) {
+#pragma unroll
+        for (int r = 0; r < RB; ++r) {
+            if (row0 + r < rows) {
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    if (NT > 4 && t >= nv) break;
+                    const float s = hc_dpp_reduce_f32_lane0(acc[r][t]);
+                    if (lane == 0) out[static_cast<size_t>(t) * out_stride + row0 + r] = s;
+                }
+            }
+        }
+    } else {
+        __shared__ float part_sum[4][RB][NT];
+#pragma unroll
+        for (int r = 0; r < RB; ++r)
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 4 && t >= nv) break;
+                const float s = hc_dpp_reduce_f32_lane0(acc[r][t]);
+                if (lane == 0) part_sum[warp][r][t] = s;
+            }
+        __syncthreads();
+        if (lane == 0 && part == 0 && row0 < rows) {
+#pragma unroll
+            for (int r = 0; r < RB; ++r)
+                if (row0 + r < rows)
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        if (NT > 4 && t >= nv) break;
+                        float v = part_sum[warp][r][t];
+#pragma unroll
+                        for (int p = 1; p < WPR; ++p) v += part_sum[warp + p][r][t];
+                        out[static_cast<size_t>(t) * out_stride + row0 + r] = v;
+                    }
+        }
+    }
+}
+
+// Fallback F32-activation sparse row-indexed S8_K GEMV (used only if no Q8 scratch buffer is available).
+__global__ void __launch_bounds__(128) k_s8f_f32_halo_idx(const uint8_t* __restrict__ W, const int32_t* __restrict__ row_ids,
+                                                          int rows, int K, const float* __restrict__ x, int N,
+                                                          float* __restrict__ out, int out_stride) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (r >= rows) return;
+    const int src_row = row_ids[r];
+    const int nsb = K >> 8;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    for (int t = 0; t < N; ++t) {
+        const float* xt = x + static_cast<size_t>(t) * K;
+        float acc = 0.0f;
+        for (int sb = 0; sb < nsb; ++sb) {
+            uint32_t ww[2];
+            float eff;
+            ld_s8f(W + (static_cast<size_t>(src_row) * nsb + sb) * 262, g, idx0, ww, eff);
+            const float4* xp = reinterpret_cast<const float4*>(xt + sb * 256 + idx0);
+            const float4 xa = xp[0], xb = xp[1];
+            float dot = 0.0f;
+            dot = fmaf(static_cast<float>(static_cast<int8_t>(ww[0] & 0xFFu)), xa.x, dot);
+            dot = fmaf(static_cast<float>(static_cast<int8_t>((ww[0] >> 8) & 0xFFu)), xa.y, dot);
+            dot = fmaf(static_cast<float>(static_cast<int8_t>((ww[0] >> 16) & 0xFFu)), xa.z, dot);
+            dot = fmaf(static_cast<float>(static_cast<int8_t>((ww[0] >> 24) & 0xFFu)), xa.w, dot);
+            dot = fmaf(static_cast<float>(static_cast<int8_t>(ww[1] & 0xFFu)), xb.x, dot);
+            dot = fmaf(static_cast<float>(static_cast<int8_t>((ww[1] >> 8) & 0xFFu)), xb.y, dot);
+            dot = fmaf(static_cast<float>(static_cast<int8_t>((ww[1] >> 16) & 0xFFu)), xb.z, dot);
+            dot = fmaf(static_cast<float>(static_cast<int8_t>((ww[1] >> 24) & 0xFFu)), xb.w, dot);
+            acc = fmaf(eff, dot, acc);
+        }
+        const float s = hc_dpp_reduce_f32_lane0(acc);
+        if (lane == 0) out[static_cast<size_t>(t) * out_stride + r] = s;
+    }
+}
+
+template <int NT>
+void launch_s8f_q8_idx(const uint8_t* W, const int32_t* row_ids, int rows, int K,
+                       const strata::ling32::gpu::Q8Blk* xq, int nv, float* out, int out_stride, cudaStream_t s) {
+    const int nsb = K >> 8;
+#if defined(STRATA_USE_HIP)
+    if (halo_q4_is_gfx1103() && rows >= 192) {
+        k_s8f_q8_halo_idx<1, NT, 1><<<(rows + 3) / 4, 128, 0, s>>>(W, row_ids, rows, K, xq, nv, out, out_stride);
+        return;
+    }
+#endif
+    constexpr int RB = (NT <= 2) ? 1 : 2;
+    if (nsb >= 32) {
+        k_s8f_q8_halo_idx<4, NT, RB><<<(rows + RB - 1) / RB, 128, 0, s>>>(W, row_ids, rows, K, xq, nv, out, out_stride);
+    } else if (nsb >= 16) {
+        k_s8f_q8_halo_idx<2, NT, RB><<<(rows + 2 * RB - 1) / (2 * RB), 128, 0, s>>>(W, row_ids, rows, K, xq, nv, out, out_stride);
+    } else {
+        k_s8f_q8_halo_idx<1, NT, RB><<<(rows + 4 * RB - 1) / (4 * RB), 128, 0, s>>>(W, row_ids, rows, K, xq, nv, out, out_stride);
+    }
+}
+
 // Fast 2-byte-aligned S4_K / S5_K / S6_K weight loader + Q8_1 v_dot4 dense GEMV (custom tighter-quantized dense layers & S4_K MTP screen heads)
 template <int CODE>
 __device__ __forceinline__ void ld_skf(const uint8_t* sbp, int g, int idx0, uint32_t ww[2], float& eff) {
@@ -2627,6 +2768,32 @@ void gemv_s8f_q8_halo(const uint8_t* W, int rows, int K, const float* x, int N, 
     }
     strata::ling32::gpu::quant_q8(x, g_halo_q8_buf, N, K, false, s);
     gemv_s8f_q8_pre_halo(W, rows, K, g_halo_q8_buf, N, out, out_stride, s);
+}
+
+void gemv_s8f_q8_idx_pre_halo(const uint8_t* W, const int32_t* row_ids, int rows, int K,
+                              const strata::ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s) {
+    if (rows <= 0 || N <= 0) return;
+    switch (N) {
+        case 1: launch_s8f_q8_idx<1>(W, row_ids, rows, K, q8x, 1, out, out_stride, s); break;
+        case 2: launch_s8f_q8_idx<2>(W, row_ids, rows, K, q8x, 2, out, out_stride, s); break;
+        case 3: launch_s8f_q8_idx<3>(W, row_ids, rows, K, q8x, 3, out, out_stride, s); break;
+        case 4: launch_s8f_q8_idx<4>(W, row_ids, rows, K, q8x, 4, out, out_stride, s); break;
+        default: launch_s8f_q8_idx<8>(W, row_ids, rows, K, q8x, N, out, out_stride, s); break;
+    }
+}
+
+void gemv_s8f_q8_idx_halo(const uint8_t* W, const int32_t* row_ids, int rows, int K,
+                          const float* x, int N, float* out, int out_stride, cudaStream_t s,
+                          strata::ling32::gpu::Q8Blk* q8_scratch) {
+    if (rows <= 0 || N <= 0) return;
+    strata::ling32::gpu::Q8Blk* q8buf = q8_scratch ? q8_scratch : g_halo_q8_buf;
+    const bool q8_ok = q8buf && (q8_scratch != nullptr || (N <= 16 && N * (K >> 6) <= g_halo_q8_cap));
+    if (q8_ok && N <= 8) {
+        strata::ling32::gpu::quant_q8(x, q8buf, N, K, false, s);
+        gemv_s8f_q8_idx_pre_halo(W, row_ids, rows, K, q8buf, N, out, out_stride, s);
+        return;
+    }
+    k_s8f_f32_halo_idx<<<static_cast<unsigned>((rows + 3) / 4), 128, 0, s>>>(W, row_ids, rows, K, x, N, out, out_stride);
 }
 
 void gemv2_swiglu_s8_q8_halo(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, const strata::ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s) {

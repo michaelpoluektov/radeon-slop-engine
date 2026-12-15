@@ -76,7 +76,7 @@ struct MtpDraftTop4Dev {
     int32_t count;
     int32_t pad;
 };
-void mtp_top4_prob_entropy(const float* logits, const int* screen_ids, int B, int V, MtpDraftTop4Dev* out, cudaStream_t s);
+void mtp_top4_prob_entropy(const float* logits, const int* screen_ids, int B, int V, MtpDraftTop4Dev* out, cudaStream_t s, bool mask_nul = false);
 
 // Compact routed expert IDs (0..255) for ExpertCostModel::on_commit_ridx (5 KiB total for 16 x 40 x 8)
 void pack_layer_ridx_u8(const int32_t* ridx, uint8_t* dst, int N, int top_k, int il, int n_layers, cudaStream_t s);

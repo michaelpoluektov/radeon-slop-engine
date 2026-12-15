@@ -9,7 +9,7 @@
 //                                       (int32 P, int32 K, ids[P,K], logits[P,K], lse[P]), DIR/<id>.R39.f32 (4 x 2048 streams after layer 39, last position)
 //                                       and DIR/<id>.gen.json ({"nan": bool})
 //   --info                              print the file's tiers / codes and exit
-//   --mtp MTP.strata [--lookup N (4, 0=off)] [--mtp-tree] [--mtp-max-n N (16)] [--mtp-vocab N (65536, 0=all)]
+//   --mtp MTP.strata [--lookup N (4, 0=off)] [--mtp-tree] [--mtp-max-n N (16)] [--mtp-vocab N (16384 adaptive S8_K, 0=all)] [--mtp-vocab-file PATH]
 //                                       dynamic cost-benefit speculative decoding (greedy output matches plain greedy)
 //   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and acceptance per step
 // Defaults: --kv int8 --chunk 1024 --max-ctx 32768 --pool-mib 18432 --ple-io auto(direct) --embed-io auto(disk) --device 0 --top 256
@@ -67,7 +67,8 @@ namespace {
 struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
     float temp = 0.0f, top_p = 1.0f; int top_k = 64; uint64_t seed = 0; int mtp_screen = -1;
-    int mtp_vocab = 65536;
+    int mtp_vocab = -1;                 // -1 = auto (16384 adaptive S8_K), 0 = full vocab, >0 = explicit active slots
+    std::string mtp_vocab_file;         // --mtp-vocab-file PATH (or STRATA_MTP_VOCAB_FILE): optional 64 KiB active-ID persistence
     int lookup_cons = 0;                // --lookup-cons N: consensus lookup (needs --lookup), a single occurrence needs an N-token match
     int lookup = 0, num_digit0 = -1;    // --lookup N (suffix lookup min match; default 4 when --mtp is active, 0 = off), --num-draft DIGIT0 (numeric progression drafter)
     bool lookup_set = false;
@@ -156,6 +157,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--mtp") o.mtp = next();
         else if (a == "--spec-host") o.spec_host = true;   // the host-accept (sampling) cycle even for temperature 0: the test of the sampling path
         else if (a == "--mtp-vocab") o.mtp_vocab = std::atoi(next());
+        else if (a == "--mtp-vocab-file") o.mtp_vocab_file = next();
         else if (a == "--lookup-cons") o.lookup_cons = std::atoi(next());
         else if (a == "--lookup") { o.lookup = std::atoi(next()); o.lookup_set = true; }
         else if (a == "--num-draft") o.num_digit0 = std::atoi(next());
@@ -527,6 +529,18 @@ int main(int argc, char** argv) {
     const int V = model.cfg.V;
     Q4Mtp mtp;
     const bool use_mtp = !o.mtp.empty();
+    std::string mtp_vocab_file = o.mtp_vocab_file;
+    if (mtp_vocab_file.empty()) {
+        if (const char* e = std::getenv("STRATA_MTP_VOCAB_FILE"); e && e[0]) mtp_vocab_file = e;
+    }
+    auto save_mtp_vocab_if_set = [&]() {
+        if (use_mtp && !mtp_vocab_file.empty() && mtp.using_adaptive_vocab()) {
+            std::string verr;
+            if (!mtp.save_vocab_file(mtp_vocab_file, verr)) {
+                std::fprintf(stderr, "MTP vocab save (%s): %s\n", mtp_vocab_file.c_str(), verr.c_str());
+            }
+        }
+    };
     if (use_mtp) {
         emit_load_progress("mtp", load_trunk_est + load_exp_est);
         Q4File mf;
@@ -538,7 +552,19 @@ int main(int argc, char** argv) {
                                      ? strata::core::q4_arch_env_on("STRATA_Q4_SCREEN_AUTO")
                                      : false;
         const bool want_screen = (o.mtp_screen == 1) || (o.mtp_screen < 0 && has_screen && auto_screen && !no_screen_env);
-        if (!mtp.init(model, eo, eng.stream(), err, eng.shared_transient_buf(), eng.shared_transient_bytes(), /*defer_emb_dev=*/want_screen)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
+        const char* av_env = std::getenv("STRATA_Q4_ADAPTIVE_VOCAB");
+        const bool av_enabled = !(av_env && (av_env[0] == '0' || av_env[0] == 'f' || av_env[0] == 'F' || av_env[0] == 'n' || av_env[0] == 'N'));
+        int eff_mtp_vocab = o.mtp_vocab;
+        if (eff_mtp_vocab < 0) {
+            if (const char* e = std::getenv("STRATA_HALO_Q4_MTP_VOCAB"); e && e[0]) eff_mtp_vocab = std::atoi(e);
+            else if (const char* e = std::getenv("STRATA_Q4_MTP_VOCAB"); e && e[0]) eff_mtp_vocab = std::atoi(e);
+            else eff_mtp_vocab = av_enabled ? 16384 : 32768;
+        }
+        const bool want_adaptive = !want_screen && av_enabled &&
+                                   model.head.p != nullptr && model.head.code == 8 && (model.head.cols & 255) == 0 &&
+                                   eff_mtp_vocab > 0 && eff_mtp_vocab < model.cfg.V;
+        if (!mtp.init(model, eo, eng.stream(), err, eng.shared_transient_buf(), eng.shared_transient_bytes(),
+                      /*defer_emb_dev=*/want_screen || want_adaptive)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
         mtp.profile = eo.profile;
         bool screen_loaded = false;
         if (want_screen) {
@@ -547,9 +573,18 @@ int main(int argc, char** argv) {
         } else if (o.mtp_screen != 0 && !no_screen_env && has_screen && halo && halo_q4_env_sub("STRATA_HALO_Q4_SCREEN", false)) {
             std::string serr;
             if (mtp.load_screen(f, serr)) screen_loaded = true;
-            else std::fprintf(stderr, "MTP screen: %s (using sub-row file-form head)\n", serr.c_str());
+            else std::fprintf(stderr, "MTP screen: %s (using adaptive/prefix head)\n", serr.c_str());
         }
-        if (!screen_loaded) mtp.set_head_rows(o.mtp_vocab);
+        if (!screen_loaded) {
+            if (want_adaptive) {
+                if (!mtp.init_adaptive_vocab(eff_mtp_vocab, mtp_vocab_file, err)) {
+                    std::fprintf(stderr, "MTP adaptive vocab: %s\n", err.c_str());
+                    return 1;
+                }
+            } else {
+                mtp.set_head_rows(eff_mtp_vocab);
+            }
+        }
         emit_load_progress("mtp", load_total);
         std::printf("%s\n", mtp.report().c_str());
         if (global_pool().active()) std::fprintf(stderr, "%s\n", eng.format_mem_stats().c_str());
@@ -714,6 +749,7 @@ int main(int argc, char** argv) {
         // After an "ERR ..." line the serve loop returns 1, but the reader thread of LineInput is still blocked in getline(std::cin) on the Control's open pipe and holds the stdin lock; the libc exit() that
         // follows a return from main takes that lock and never returns (glibc: the process sits in futex_wait for ever, GPU idle, no exit code).  Leave at once instead; the OS frees the card.
         const int serve_rc = sc.slots > 1 ? q4_serve_batch(eng, sc) : q4_serve(eng, sc);   // --parallel N: continuous batching (q4_serve_batch.hpp)
+        save_mtp_vocab_if_set();
         if (serve_rc != 0) {
             std::fflush(stdout);
             std::fflush(stderr);
@@ -834,6 +870,8 @@ int main(int argc, char** argv) {
             for (int j = 0; j < show_k; ++j) std::printf(" step%d %.3f", j + 1, tot.tried[j] ? double(tot.accepted[j]) / tot.tried[j] : 0.0);
             std::printf("\n");
         }
+        if (global_pool().active()) global_pool().unseal();
+        save_mtp_vocab_if_set();
         return n_same == n_run ? 0 : 3;
     }
 
