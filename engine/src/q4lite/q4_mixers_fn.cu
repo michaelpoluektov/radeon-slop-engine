@@ -553,7 +553,7 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il % nl_].gdn;
         const Q4Cfg& c = m_->cfg;
-        const bool reuse_n = use_halo_ && N >= 9 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
+        const bool reuse_n = use_halo_ && N > d_gemv_nmax() && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
         bool gdn_in_fused = false;
         if (!verify_mode_ && N >= 32 && arch::gdn_fuse_in_on(device_)) {
             gdn_in_fused = gpu::dense_gemm_gdn_in_fused(
@@ -616,7 +616,7 @@ public:
         }
         const AttnLayer& W = m_->layers[il % nl_].attn;
         const Q4Cfg& c = m_->cfg;
-        const bool reuse_n = use_halo_ && N >= 9 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
+        const bool reuse_n = use_halo_ && N > d_gemv_nmax() && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
         const DevMat* const amats[4] = {&W.q, &W.k, &W.v, &W.ix_qk};
         const auto* q8x = (reuse_n || !xr) ? nullptr : prep_xr_q8(xr, N, s, amats, 4);
         {
@@ -698,12 +698,17 @@ public:
         if (!gdn_state_present(g.st)) { err = "gdn_window: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
-        const bool reuse_w = use_halo_ && n >= 9 && gpu::g_dense_tc_min_n > 0 && n >= gpu::g_dense_tc_min_n;
+        const bool reuse_w = use_halo_ && n > d_gemv_nmax() && gpu::g_dense_tc_min_n > 0 && n >= gpu::g_dense_tc_min_n;
         const DevMat* const gmats[2] = {&W.qkv, &W.z};
-        const auto* q8x = reuse_w ? nullptr : prep_xr_q8(xr, n, s, gmats, 2);
+        const auto* q8x = (reuse_w || !xr) ? nullptr : prep_xr_q8(xr, n, s, gmats, 2);
+        // When reuse_w && !xr on gfx1103, ws->x1/xs is already pre-quantized by hc_inject_read_prefill_halo_bf16 AND both
+        // W.qkv (64 blocks) & W.z (32 blocks >= z_target_s=32) run z_s=1 (single kernel, zero ws->part) -> 100% concurrent!
+        const bool conc_wmma = reuse_w && !xr && halo_q4_is_gfx1103(device_) && (W.qkv.p != nullptr) && (W.z.p != nullptr) &&
+                               (W.qkv.rows >= 4096) && (W.z.rows >= 4096);
         {
-            q4kfd::ConcurrentScope conc(s, !reuse_w && q8x != nullptr);
-            gemv_dense_pre_q8(W.qkv, xr, q8x, n, pj_qkv_, c.conv_dim(), s);
+            q4kfd::ConcurrentScope conc(s, conc_wmma || (!reuse_w && q8x != nullptr));
+            if (!(reuse_w && !xr && gpu::dense_gemm_reuse(W.qkv.p, W.qkv.code, W.qkv.rows, W.qkv.cols, W.qkv.qp, W.qkv.ep, nullptr, n, pj_qkv_, c.conv_dim(), s)))
+                gemv_dense_pre_q8(W.qkv, xr, q8x, n, pj_qkv_, c.conv_dim(), s);
             if (!(reuse_w && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, n, pj_z_, c.val_dim(), s)))
                 gemv_dense_pre_q8(W.z, xr, q8x, n, pj_z_, c.val_dim(), s);
             if (W.a_bf16 && W.b_bf16) {
@@ -730,10 +735,21 @@ public:
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
         (void) x;
-        const bool reuse_w = use_halo_ && n >= 9 && gpu::g_dense_tc_min_n > 0 && n >= gpu::g_dense_tc_min_n;
+        const bool reuse_w = use_halo_ && n > d_gemv_nmax() && gpu::g_dense_tc_min_n > 0 && n >= gpu::g_dense_tc_min_n;
         const DevMat* const amats[4] = {&W.q, &W.k, &W.v, &W.ix_qk};
-        const auto* q8x = reuse_w ? nullptr : prep_xr_q8(xr, n, s, amats, 4);
-        {
+        const auto* q8x = (reuse_w || !xr) ? nullptr : prep_xr_q8(xr, n, s, amats, 4);
+        if (reuse_w && !xr) {
+            // Note: W.k/W.v/W.ix_qk use z_s > 1 (2 dependent kernels: k_i8_dir_wire_lds -> k_sum_z via ws->part),
+            // so never wrap split-K dense_gemm_reuse calls inside ConcurrentScope!
+            if (!gpu::dense_gemm_reuse(W.q.p, W.q.code, W.q.rows, W.q.cols, W.q.qp, W.q.ep, nullptr, n, pj_q_, 2 * c.q_dim(), s))
+                gemv_dense_pre_q8(W.q, xr, q8x, n, pj_q_, 2 * c.q_dim(), s);
+            if (!gpu::dense_gemm_reuse(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, nullptr, n, pj_k_, c.kv_dim(), s))
+                gemv_dense_pre_q8(W.k, xr, q8x, n, pj_k_, c.kv_dim(), s);
+            if (!gpu::dense_gemm_reuse(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, nullptr, n, pj_v_, c.kv_dim(), s))
+                gemv_dense_pre_q8(W.v, xr, q8x, n, pj_v_, c.kv_dim(), s);
+            if (!gpu::dense_gemm_reuse(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, nullptr, n, pj_ix_, as_.ix_width(), s))
+                gemv_dense_pre_q8(W.ix_qk, xr, q8x, n, pj_ix_, as_.ix_width(), s);
+        } else {
             q4kfd::ConcurrentScope conc(s, !reuse_w && q8x != nullptr);
             gemv_dense_pre_q8(W.q, xr, q8x, n, pj_q_, 2 * c.q_dim(), s);
             if (!(reuse_w && gpu::dense_gemm_reuse(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, xr, n, pj_k_, c.kv_dim(), s)))

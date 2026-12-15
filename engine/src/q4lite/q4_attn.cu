@@ -4,6 +4,7 @@
 #include "q4_halo.hpp"
 #include "q4/runtime_config.hpp"
 #include "q4_qsa_two_pass.cuh"
+#include "q4/kfd_replay.hpp"
 #include "q4/mem_pool.hpp"
 
 #include "strata/core/geometry.hpp"
@@ -1727,7 +1728,9 @@ inline bool launch_verify_union_attn(const AttnShape& s, const AttnState& st, At
 
     k_q4_verify_union_build<<<1, 256, 0, stream>>>(sc.sel_ids, steps, n, sc.cap, union_ids, union_mask, d_union_n);
 
-    if (!exact_mode && verify_union_wmma_enabled()) {
+    // For N <= 4 on gfx1103, k_q4_verify_union_wmma (230 VGPR, 52 KiB LDS = 4 waves/SIMD) underperforms
+    // k_q4_verify_union_split<KM, 2/3/4> (10 waves/SIMD) by 2.3-5.8 ms at 4K ctx; gate WMMA to N >= 5.
+    if (!exact_mode && n >= 5 && verify_union_wmma_enabled()) {
         const unsigned mg = static_cast<unsigned>((n + 7) / 8);
         const dim3 grid(static_cast<unsigned>(kVerifyUnionSplits), static_cast<unsigned>(s.nkv), mg);
         if (st.kv_fmt == kKvInt8) {
@@ -1792,15 +1795,21 @@ __global__ void fill_iota_kernel(int32_t* out, int n) {
     if (i < n) out[i] = i;
 }
 
-// index_qk_proj [N][(ixh+1)*ixd] -> qi [N][ixh*ixd] and raw [N][ixd]
-__global__ void split_idx_kernel(const float* __restrict__ idx, float* __restrict__ qi, float* __restrict__ raw, int N, int qw, int kw) {
+// index_qk_proj [N][(ixh+1)*ixd] -> qi [N][ixh*ixd], raw [N][ixd], and optional raw_save [N][ixd]
+__global__ void split_idx_kernel(const float* __restrict__ idx, float* __restrict__ qi, float* __restrict__ raw, int N, int qw, int kw, float* __restrict__ raw_save = nullptr) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     const size_t total = (size_t) N * (qw + kw);
     if (i >= total) return;
     const size_t t = i / (qw + kw);
     const int c = (int) (i % (qw + kw));
     const float v = idx[i];
-    if (c < qw) qi[t * qw + c] = v; else raw[t * kw + (c - qw)] = v;
+    if (c < qw) {
+        qi[t * qw + c] = v;
+    } else {
+        const size_t ro = t * kw + (c - qw);
+        raw[ro] = v;
+        if (raw_save) raw_save[ro] = v;
+    }
 }
 
 // fp16 KV append of N cells at pos0..: pool layout [page][kv_head][4][hd], identity page table
@@ -2625,6 +2634,13 @@ __global__ void commit_pos_kernel(int32_t* posc, const int32_t* steps, const int
     const int t = threadIdx.x;
     if (t < n) posc[t] = t < *keep ? steps[t * K::kStepCount + K::kStepPos] : -1;
 }
+// Fused tail restore (vb.tail_save -> st.ix_tail) + commit_pos_kernel: eliminates 10 D2D blit launches + 10 barriers per verify commit!
+__global__ void commit_prep_kernel(float* __restrict__ ix_tail, const float* __restrict__ tail_save, int tail_floats,
+                                   int32_t* __restrict__ posc, const int32_t* __restrict__ steps, const int32_t* __restrict__ keep, int n) {
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int i = tid; i < tail_floats; i += static_cast<int>(blockDim.x)) ix_tail[i] = tail_save[i];
+    if (tid < n) posc[tid] = tid < *keep ? steps[tid * K::kStepCount + K::kStepPos] : -1;
+}
 }  // namespace
 
 size_t attn_win_dev_bytes(const AttnShape&) { return 32768; }
@@ -2673,22 +2689,31 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
     const K::QsaShapes q = qshapes(s);
     const int qw = s.ixh * s.ixd;
     try {
-        K::native_qsa_rms_norm_rope(q_proj, 2 * s.hd, w.q_g, sc.q, n * s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_q, stream);
-        K::native_qsa_rms_norm_rope(k_proj, s.hd, w.k_g, sc.k, n * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_k, stream);
-        split_idx_kernel<<<(unsigned) (((size_t) n * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, sc.raw, n, qw, s.ixd);
-        K::native_qsa_rms_norm_rope(sc.qi, s.ixd, w.ixq_g, sc.qi, n * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), d.pos_i, stream);
-        if (st.kv_fmt == kKvFp16) {
-            const unsigned grid = (unsigned) (((size_t) n * s.kv_width() + 255) / 256);
-            if (st.paged)
-                kv_append_win_paged_kernel<<<grid, 256, 0, stream>>>(st.k_pool, st.v_pool, st.page_table, sc.k, v_proj, n, s.nkv, s.hd, d.steps);
-            else
-                kv_append_win_kernel<<<grid, 256, 0, stream>>>(st.k_pool, st.v_pool, sc.k, v_proj, n, s.nkv, s.hd, d.steps);
-        } else kv_append_fmt(s, st, sc, sc.k, v_proj, n, d.steps, stream);   // --kv int8 | fp8 | k8v4 | q4_0: the window's cells go through the format's own append (device step records)
-        if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) n * s.nh, stream);   // <Hq, Hk> = <q, k>
-        cudaMemcpyAsync(vb.tail_save, st.ix_tail, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
-        cudaMemcpyAsync(vb.raw, sc.raw, (size_t) n * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+        // Pass 1 (all 4 kernels/copies read/write strictly disjoint buffers; vb.raw copy fused into split_idx_kernel!)
+        {
+            q4kfd::ConcurrentScope conc(stream);
+            K::native_qsa_rms_norm_rope(q_proj, 2 * s.hd, w.q_g, sc.q, n * s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_q, stream);
+            K::native_qsa_rms_norm_rope(k_proj, s.hd, w.k_g, sc.k, n * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_k, stream);
+            split_idx_kernel<<<(unsigned) (((size_t) n * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, sc.raw, n, qw, s.ixd, vb.raw);
+            cudaMemcpyAsync(vb.tail_save, st.ix_tail, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+        }
+        // Pass 2 (kv_append on sc.k/v_proj, qi norm+rope on sc.qi, and indexer append on sc.raw -> st.ix_* are 100% disjoint;
+        // guard ConcurrentScope to single-kernel kv_append formats since Q4/K8V4 run fwht256 -> kv_append_q4 sequentially!)
         const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
-        K::native_qsa_indexer_append_steps(sc.raw, d.steps + K::kStepPos, K::kStepCount, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
+        const bool kv_one_kernel = (st.kv_fmt == kKvFp16 || st.kv_fmt == kKvInt8 || st.kv_fmt == kKvFp8);
+        {
+            q4kfd::ConcurrentScope conc(stream, kv_one_kernel);
+            if (st.kv_fmt == kKvFp16) {
+                const unsigned grid = (unsigned) (((size_t) n * s.kv_width() + 255) / 256);
+                if (st.paged)
+                    kv_append_win_paged_kernel<<<grid, 256, 0, stream>>>(st.k_pool, st.v_pool, st.page_table, sc.k, v_proj, n, s.nkv, s.hd, d.steps);
+                else
+                    kv_append_win_kernel<<<grid, 256, 0, stream>>>(st.k_pool, st.v_pool, sc.k, v_proj, n, s.nkv, s.hd, d.steps);
+            } else kv_append_fmt(s, st, sc, sc.k, v_proj, n, d.steps, stream);   // --kv int8 | fp8 | k8v4 | q4_0: the window's cells go through the format's own append (device step records)
+            if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) n * s.nh, stream);   // <Hq, Hk> = <q, k>
+            K::native_qsa_rms_norm_rope(sc.qi, s.ixd, w.ixq_g, sc.qi, n * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), d.pos_i, stream);
+            K::native_qsa_indexer_append_steps(sc.raw, d.steps + K::kStepPos, K::kStepCount, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
+        }
         const bool verify_share_ctx_ok = std::getenv("STRATA_QSA_VERIFY_SHARE") != nullptr || st.max_ctx >= 4096;
         const bool use_verify_share = (n >= 2 && n <= 9) && qsa_verify_share_enabled() &&
                                       verify_share_ctx_ok &&
@@ -2706,8 +2731,19 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
             K::native_qsa_gate_apply(sc.attn, q_proj, out, n * s.nh, s.hd, stream);
             return launch_ok(err, "attn_window_dev");
         }
-        K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, q, sc.sel_scores, stream);             // capacity grid (active = -1)
-        K::qsa_block_topk(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
+        bool tp_done = false;
+        if (st.max_ctx > 8192 && st.ix_i8 && st.ix_env && sc.tp_buf && n >= 2) {
+            halo_qsa::TwoPassScratch tp;
+            halo_qsa::two_pass_scratch_assign(sc.sel_batch, st.max_ctx, sc.tp_buf, tp);
+            tp_done = halo_qsa::halo_qsa_two_pass_select(
+                static_cast<const halo_qsa::HaloIxBlockI8*>(st.ix_i8),
+                static_cast<const halo_qsa::HaloIxSuperEnvI8*>(st.ix_env),
+                sc.qi, d.steps, n, sc.max_blocks, sc.cap, halo_two_pass_sb(), tp, sc.sel_ids, stream);
+        }
+        if (!tp_done) {
+            K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, q, sc.sel_scores, stream);             // capacity grid (active = -1)
+            K::qsa_block_topk(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
+        }
         const K::QsaAttnPools pools = pools_of(st);
 #if defined(__HIPCC__)
         const bool exact_mode = halo_q4_exact() || env_truthy_local("STRATA_EXACT");
@@ -2735,8 +2771,7 @@ bool attn_window_commit_dev(const AttnShape& s, const AttnWeights& w, const Attn
     if (n < 1 || n > vb.cap) { err = "attn_window_commit_dev: n out of range"; return false; }
     const K::QsaShapes q = qshapes(s);
     try {
-        cudaMemcpyAsync(st.ix_tail, vb.tail_save, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
-        commit_pos_kernel<<<1, 64, 0, stream>>>(d.posc, d.steps, keep_dev, n);
+        commit_prep_kernel<<<1, 256, 0, stream>>>(st.ix_tail, vb.tail_save, kTail * s.ixd, d.posc, d.steps, keep_dev, n);
         const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
         K::native_qsa_indexer_append_steps(vb.raw, d.posc, 1, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
         if (st.ix_i8 && st.ix_env) {

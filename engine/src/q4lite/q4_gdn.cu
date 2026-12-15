@@ -372,11 +372,12 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     halo_gdn::k_halo_gdn_verify_gates_conv<<<static_cast<unsigned>(C / S), S, 0, stream>>>(
         st.hist, qkv, w.conv, a, b, w.dt_bias, w.ssm_a, vb.qkv, vb.h, vb.gate, vb.beta, N, C, qk_heads, s.hv, kEps);
     if (st.S_bf16) {
-        halo_gdn::k_halo_gdn_verify_bf16x2<false><<<static_cast<unsigned>(s.hv), dim3(S / 2, halo_gdn::kRG), 0, stream>>>(
-            st.S_bf16, vb.h, vb.gate, vb.beta, z, w.norm, kEps, y, N, C, s.hk, s.hv);
+        halo_gdn::k_halo_gdn_verify_bf16x2_c64<<<dim3(static_cast<unsigned>(s.hv), 2u), dim3(32, halo_gdn::kRG), 0, stream>>>(
+            st.S_bf16, vb.h, vb.gate, vb.beta, y, N, C, s.hk, s.hv);
+        out_norm_kernel<<<static_cast<unsigned>(N * s.hv), S, 0, stream>>>(y, z, w.norm, y, kEps);
         vb.n = N;
         (void) sc;
-        return launch_ok(err, "gdn_verify(bf16x2)");
+        return launch_ok(err, "gdn_verify(bf16x2_c64)");
     }
     if (N > kGdnVerifyMax) return fail(err, "gdn_verify: wide window requires BF16 GDN");
     K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, z, w.norm, kEps, y, s.hk, s.hv, N, nullptr, stream);   // state NOT written

@@ -1468,7 +1468,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     }
 
     static const int use_dir = Q4RuntimeConfig::env_int("STRATA_Q4_PF_I8_DIR", 1);
-    if ((use_dir && N >= 9) || (!W && qp && ep)) {
+    if ((use_dir && N >= 2) || (!W && qp && ep)) {
         const int nsb_d = K >> 8;
         const int nq = N >= 33 ? 4 : N >= 17 ? 2 : 1;
         const bool use_128 = rcfg.pf_i8_128;
@@ -1477,8 +1477,8 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
             auto run_wire_slice = [&](int n_off, int n_len, int nq_s, bool is_64x128_s) {
                 const int blocks_s = is_64x128_s ? (((rows + 63) / 64) * ((n_len + 127) / 128))
                                                   : (((rows + 127) / 128) * ((n_len + nq_s * 16 - 1) / (nq_s * 16)));
-                // On 12-CU (6-WGP) gfx1103, 36 blocks already fills 3 blocks/CU (12-24 waves/CU); avoid wasteful split-K + k_sum_z DRAM round-trips!
-                const int z_target_s = halo_q4_is_gfx1103(dev) ? (is_64x128_s ? 24 : 36) : (halo_m == 2 ? 80 : 192);
+                // On 12-CU (6-WGP) gfx1103, 32 blocks already fills 2.67 blocks/CU (~11 waves/CU); avoid wasteful split-K + k_sum_z DRAM round-trips on W.z (4096 rows = 32 blocks)!
+                const int z_target_s = halo_q4_is_gfx1103(dev) ? (is_64x128_s ? 24 : 32) : (halo_m == 2 ? 80 : 192);
                 int z_s = 1;
                 while (blocks_s * z_s < z_target_s && z_s < 8 && nsb_d % (z_s * 2) == 0 && nsb_d / (z_s * 2) >= 2) z_s *= 2;
                 float* out_s = out + static_cast<size_t>(n_off) * out_stride;

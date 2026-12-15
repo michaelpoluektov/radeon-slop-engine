@@ -505,6 +505,97 @@ __global__ void __launch_bounds__((kS / 2) * kRG) k_halo_gdn_verify_bf16x2(uint1
     }
 }
 
+// Column-split 64-block BF16x2 multi-token verify (WRITE_STATE=false):
+// Grid: dim3(hv, 2) = 64 blocks (eliminates 4-CU wave-3 tail on 12-CU gfx1103!), Block: dim3(32, 4) = 128 threads, 4 KiB LDS.
+// Only 2 __syncthreads() per token (hoists RMSNorm + z-gate out of the inner t loop to in-place out_norm_kernel).
+__global__ void __launch_bounds__(32 * kRG) k_halo_gdn_verify_bf16x2_c64(const uint16_t* __restrict__ state_bf16,
+                                                                         const float* __restrict__ h_in,
+                                                                         const float* __restrict__ gate,
+                                                                         const float* __restrict__ beta,
+                                                                         float* __restrict__ oc_out,
+                                                                         int N, int C, int h_k, int h_v) {
+    __shared__ float sk[2][kS], sq[2][kS];
+    __shared__ float red_kv[kRG][2][32];
+    __shared__ float red_o[kRG][2][32];
+
+    const int head = static_cast<int>(blockIdx.x);
+    const int ch = static_cast<int>(blockIdx.y);  // 0..1 (64 BF16 cols = 32 uint32_t per block)
+    const int col2 = threadIdx.x;                 // 0..31
+    const int rg = threadIdx.y;                   // 0..3
+    const int tid = rg * 32 + col2;               // 0..127 == kS
+    const int qh = head / (h_v / h_k);
+    const int qk = h_k * kS;
+    const int value_dim = h_v * kS;
+    const int c2_global = ch * 32 + col2;         // 0..63
+
+    if (N <= 0) return;
+    sk[0][tid] = h_in[qk + qh * kS + tid];
+    sq[0][tid] = h_in[qh * kS + tid];
+
+    const float inv_rt = rsqrtf(static_cast<float>(kS));
+    uint32_t sb[kRPG];
+    const size_t row_stride2 = static_cast<size_t>(h_v) * (kS / 2);
+    const uint32_t* base2 = reinterpret_cast<const uint32_t*>(
+        state_bf16 + (static_cast<size_t>(rg * kRPG) * h_v + head) * kS) + c2_global;
+    {
+        const uint32_t* p = base2;
+#pragma unroll 4
+        for (int r = 0; r < kRPG; ++r, p += row_stride2) sb[r] = *p;
+    }
+    __syncthreads();
+
+    for (int t = 0; t < N; ++t) {
+        const int cur = t & 1, nxt = cur ^ 1;
+        const float* ht = h_in + static_cast<size_t>(t) * C;
+        const float g = __expf(gate[static_cast<size_t>(t) * h_v + head]);
+        float kv0 = 0.0f, kv1 = 0.0f;
+#pragma unroll 4
+        for (int r = 0; r < kRPG; ++r) {
+            const float kr = sk[cur][rg * kRPG + r];
+            kv0 = fmaf(unpack_bf16_lo(sb[r]), kr, kv0);
+            kv1 = fmaf(unpack_bf16_hi(sb[r]), kr, kv1);
+        }
+        red_kv[rg][0][col2] = kv0;
+        red_kv[rg][1][col2] = kv1;
+        __syncthreads();
+
+        const float kv_c0 = ((red_kv[0][0][col2] + red_kv[1][0][col2]) + red_kv[2][0][col2]) + red_kv[3][0][col2];
+        const float kv_c1 = ((red_kv[0][1][col2] + red_kv[1][1][col2]) + red_kv[2][1][col2]) + red_kv[3][1][col2];
+        const float2 vv = reinterpret_cast<const float2*>(ht + 2 * qk + head * kS)[c2_global];
+        const float bt = beta[static_cast<size_t>(t) * h_v + head];
+        const float d0 = (vv.x - g * kv_c0) * bt;
+        const float d1 = (vv.y - g * kv_c1) * bt;
+
+        const bool keep_state = (t + 1 < N);
+        float o0 = 0.0f, o1 = 0.0f;
+#pragma unroll 4
+        for (int r = 0; r < kRPG; ++r) {
+            const float kr = sk[cur][rg * kRPG + r];
+            const float qr = sq[cur][rg * kRPG + r];
+            const float s0 = fmaf(g, unpack_bf16_lo(sb[r]), kr * d0);
+            const float s1 = fmaf(g, unpack_bf16_hi(sb[r]), kr * d1);
+            o0 = fmaf(s0, qr, o0);
+            o1 = fmaf(s1, qr, o1);
+            if (keep_state) sb[r] = pack_bf16x2_rn(s0, s1);
+        }
+        red_o[rg][0][col2] = o0;
+        red_o[rg][1][col2] = o1;
+        if (keep_state) {
+            const float* ht_next = ht + C;
+            sk[nxt][tid] = ht_next[qk + qh * kS + tid];
+            sq[nxt][tid] = ht_next[qh * kS + tid];
+        }
+        __syncthreads();
+
+        if (rg == 0) {
+            const float oc0 = (((red_o[0][0][col2] + red_o[1][0][col2]) + red_o[2][0][col2]) + red_o[3][0][col2]) * inv_rt;
+            const float oc1 = (((red_o[0][1][col2] + red_o[1][1][col2]) + red_o[2][1][col2]) + red_o[3][1][col2]) * inv_rt;
+            const size_t yoff = static_cast<size_t>(t) * value_dim + head * kS;
+            reinterpret_cast<float2*>(oc_out + yoff)[c2_global] = make_float2(oc0, oc1);
+        }
+    }
+}
+
 // Direct BF16x2 state-only commit (skips y / RMSNorm / z gate completely; zero S_tmp round-trip!):
 // Grid: dim3(hv, 2) = 64 blocks (2 column-halves/head -> 128B coalesced cacheline per warp, minimal tail on 12 CUs).
 // Block: dim3(32, 4) = 128 threads, 32 VGPRs for sb[32], 1.5 KiB LDS. Bit-identical to sequential B=1 BF16x4 decode!

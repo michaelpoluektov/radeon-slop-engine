@@ -1233,33 +1233,13 @@ __global__ void __launch_bounds__(128) k_s8_split2f_q8_wpr1(const uint8_t* __res
         uint32_t ww[2];
         float eff;
         ld_s8f(wr + static_cast<size_t>(sb) * 262, g, idx0, ww, eff);
-        if constexpr (NT == 8) {
 #pragma unroll
-            for (int tb = 0; tb < 8; tb += 4) {
-                int2 x01[4];
-                float xd[4];
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(tb + k) * ngr + sb * 4 + g];
-                    x01[k] = *reinterpret_cast<const int2*>(xb.qs + l8);
-                    xd[k] = xb.d;
-                }
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    int isum = hc_dp4a(static_cast<int>(ww[0]), x01[k].x, 0);
-                    isum = hc_dp4a(static_cast<int>(ww[1]), x01[k].y, isum);
-                    acc[tb + k] = fmaf(eff * xd[k], static_cast<float>(isum), acc[tb + k]);
-                }
-            }
-        } else {
-#pragma unroll
-            for (int t = 0; t < NT; ++t) {
-                const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
-                const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
-                int isum = hc_dp4a(static_cast<int>(ww[0]), x01.x, 0);
-                isum = hc_dp4a(static_cast<int>(ww[1]), x01.y, isum);
-                acc[t] = fmaf(eff * xb.d, static_cast<float>(isum), acc[t]);
-            }
+        for (int t = 0; t < NT; ++t) {
+            const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
+            const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
+            int isum = hc_dp4a(static_cast<int>(ww[0]), x01.x, 0);
+            isum = hc_dp4a(static_cast<int>(ww[1]), x01.y, isum);
+            acc[t] = fmaf(eff * xb.d, static_cast<float>(isum), acc[t]);
         }
     }
     float my_v = 0.0f;
@@ -1690,6 +1670,115 @@ k_hc_p2_down_sk_pf(const uint8_t* __restrict__ w_down, int N, const int8_t* __re
 #endif
 }
 
+// Small-N (N <= 16) split-K double-buffered 32x16 INT8 WMMA for w_down [256, 8192]:
+// 64 blocks (dim3(8, 1, 8)) x 64 threads = 128 waves across 12 CUs, ~8 KiB LDS, ~48 VGPRs, ZERO wasted N-waves!
+__global__ void __launch_bounds__(64)
+k_hc_p2_down_n16(const uint8_t* __restrict__ w_down, int N, const int8_t* __restrict__ rot_i8,
+                 const float* __restrict__ rot_xs, float* __restrict__ part, int nz) {
+#if defined(__GFX11__) || defined(__GFX12__)
+    __shared__ __align__(16) union {
+        struct { uint8_t s_A[2][32][kHcLd]; uint8_t s_B[2][16][kHcLd]; float s_eff[2][32]; float s_xs[2][16]; } k;
+        float s_out[2][16][20];
+    } smem;
+    const int bx = static_cast<int>(blockIdx.x);
+    const int bz = static_cast<int>(blockIdx.z);
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31, l16 = lane & 15;
+    const int row0_blk = bx * 32;
+
+    constexpr int K = 8192, nsb = 32, ngr = 128;
+    const int per_g = ngr / nz;
+    const int g0 = bz * per_g, g1 = g0 + per_g;
+    const int a_r = tid >> 1, a_h = tid & 1;
+    const uint8_t* wrow_a = w_down + static_cast<size_t>(row0_blk + a_r) * nsb * 262;
+    const int b_r = tid >> 2, b_c = tid & 3;
+    const size_t b_ro = static_cast<size_t>(min(b_r, N - 1)) * K + static_cast<size_t>(b_c) * 16;
+    const bool b_ok = (b_r < N);
+    const size_t xs_ro = static_cast<size_t>(min(tid & 15, N - 1)) * ngr;
+    const bool xs_ok = (tid < N);
+
+    const uint8_t* blk_a = wrow_a + static_cast<size_t>(g0 >> 2) * 262;
+    uint64_t raw_hdr = 0;
+    uint64_t ra_q0 = 0, ra_q1 = 0, ra_q2 = 0, ra_q3 = 0;
+    uint4 rb{};
+    float r_xs = 0.0f;
+
+    auto fetch_ab = [&](int gi) {
+        const size_t goff = static_cast<size_t>(gi) * 64;
+        rb = b_ok ? *reinterpret_cast<const uint4*>(rot_i8 + b_ro + goff) : make_uint4(0u, 0u, 0u, 0u);
+        if (tid < 16) r_xs = xs_ok ? rot_xs[xs_ro + gi] : 0.0f;
+        const int g = gi & 3;
+        if (g == 0) {
+            if (gi != g0) blk_a = wrow_a + static_cast<size_t>(gi >> 2) * 262;
+            if (a_h == 0) raw_hdr = hc_ld64_a2(blk_a);
+        }
+        const uint8_t* pl = blk_a + 6 + g * 64 + a_h * 32;
+        ra_q0 = hc_ld64_a2(pl);
+        ra_q1 = hc_ld64_a2(pl + 8);
+        ra_q2 = hc_ld64_a2(pl + 16);
+        ra_q3 = hc_ld64_a2(pl + 24);
+    };
+    auto store_ab = [&](int buf, int gi) {
+        uint4* dst = reinterpret_cast<uint4*>(smem.k.s_A[buf][a_r] + a_h * 32);
+        dst[0] = make_uint4(static_cast<uint32_t>(ra_q0), static_cast<uint32_t>(ra_q0 >> 32),
+                            static_cast<uint32_t>(ra_q1), static_cast<uint32_t>(ra_q1 >> 32));
+        dst[1] = make_uint4(static_cast<uint32_t>(ra_q2), static_cast<uint32_t>(ra_q2 >> 32),
+                            static_cast<uint32_t>(ra_q3), static_cast<uint32_t>(ra_q3 >> 32));
+        if (a_h == 0) {
+            const float dh = __half2float(__ushort_as_half(static_cast<unsigned short>(raw_hdr & 0xFFFFu))) * (1.0f / 255.0f);
+            smem.k.s_eff[buf][a_r] = dh * static_cast<float>((static_cast<uint32_t>(raw_hdr >> 16) >> (8 * (gi & 3))) & 0xFFu);
+        }
+        *reinterpret_cast<uint4*>(smem.k.s_B[buf][b_r] + b_c * 16) = rb;
+        if (tid < 16) smem.k.s_xs[buf][tid] = r_xs;
+    };
+
+    fetch_ab(g0); store_ab(0, g0); __syncthreads();
+    float tot[8] = {};
+    const int ar = warp * 16 + l16, er_base = warp * 16;
+#if defined(__GFX12__)
+    const int k_base = (lane >> 4) * 2;
+#endif
+    int buf = 0;
+#pragma unroll 1
+    for (int gi = g0; gi < g1; ++gi) {
+        const int ngi = gi + 1;
+        if (ngi < g1) fetch_ab(ngi);
+        const uint4* a0 = reinterpret_cast<const uint4*>(smem.k.s_A[buf][ar]);
+        const uint4* b0 = reinterpret_cast<const uint4*>(smem.k.s_B[buf][l16]);
+        hc_iacc_t c0 = {};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#if defined(__GFX12__)
+            const int v = k_base + (j >> 1), hs = j & 1;
+#else
+            const int v = j, hs = 0;
+#endif
+            c0 = hc_wmma_iu8(hc_u4_frag(a0[v], hs), hc_u4_frag(b0[v], hs), c0);
+        }
+        const float isq = smem.k.s_xs[buf][l16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float e0 = smem.k.s_eff[buf][er_base + dk::wmma_row_of(i, lane)];
+            tot[i] = fmaf(e0 * isq, static_cast<float>(c0[i]), tot[i]);
+        }
+        if (ngi < g1) { const int nxt = buf ^ 1; store_ab(nxt, ngi); __syncthreads(); buf = nxt; }
+    }
+    __syncthreads();
+    float* out = part + static_cast<size_t>(bz) * N * 256;
+    const int row0_w = row0_blk + warp * 16, tr = lane >> 2, c4 = lane & 3;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) smem.s_out[warp][l16][dk::wmma_row_of(i, lane)] = tot[i];
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int tk = pass * 8 + tr;
+        if (tk < N) {
+            *reinterpret_cast<float4*>(out + static_cast<size_t>(tk) * 256 + row0_w + c4 * 4) =
+                *reinterpret_cast<const float4*>(&smem.s_out[warp][tk][c4 * 4]);
+        }
+    }
+#endif
+}
+
 // Pass 3 (Wave 2+5): Fused split-K reduce + silu(t / 4) + fwht128 + 1-slice int8 quant -> trot_i8/xs,
 // plus deterministic 4-branch reduction of raw_part -> raw_out (completing fused w_inj from Pass 1)!
 __global__ void __launch_bounds__(64)
@@ -1722,9 +1811,9 @@ k_hc_p3_sk_pf(const float* __restrict__ part, int N, int nz, int8_t* __restrict_
     if (hl == 0) trot_xs[static_cast<size_t>(tok) * 4 + warp * 2 + hw] = sc;
 }
 
-// Pass 4 (Wave 2+5): 128 cols x 32 toks, double-buffered s_A[2][128][80], 110 VGPRs (8 waves/SIMD = 2 blocks/CU),
+// Pass 4 (Wave 2+5): 128 cols x TN (16 or 32) toks, double-buffered s_A[2][128][80],
 // 4-d_blk DDR5 subchannel swizzle, fused h_bf16/h_fp32 mix + optional fused fwht128 -> xr_out OR direct INT8 xr_i8_out/xr_xs_out!
-template <bool H_BF16>
+template <bool H_BF16, int TN = 32>
 __global__ void __launch_bounds__(256)
 k_hc_p4_up_mix_swiz4_pf(const uint8_t* __restrict__ w_up,
                         const int8_t* __restrict__ trot_i8, const float* __restrict__ trot_xs,
@@ -1733,40 +1822,41 @@ k_hc_p4_up_mix_swiz4_pf(const uint8_t* __restrict__ w_up,
                         float* __restrict__ x_out, float* __restrict__ xr_out,
                         int8_t* __restrict__ xr_i8_out, float* __restrict__ xr_xs_out) {
 #if defined(__GFX11__) || defined(__GFX12__)
+    constexpr int kNq = TN / 16;
     __shared__ __align__(16) union {
         struct {
-            uint8_t s_B[4][32][kHcLd];       // 10,240 B
-            float s_txs[4][32];              // 512 B
+            uint8_t s_B[4][TN][kHcLd];       // 5,120 B (TN=16) / 10,240 B (TN=32)
+            float s_txs[4][TN];              // 256 B / 512 B
             float s_eff[2][128];             // 1,024 B
             union {
                 uint8_t s_A[2][128][kHcLd];  // 20,480 B
                 float u_sh[16][132];         // 8,448 B
             } au;
-        } k;                                 // Total: 32,256 B <= 32,768 B
-        float x_sh[32][128];                 // 16,384 B
+        } k;
+        float x_sh[TN][128];                 // 8,192 B / 16,384 B
     } smem;
 
-    const int ntb = (N + 31) >> 5;
+    const int ntb = (N + TN - 1) / TN;
     const int d_grp = static_cast<int>(blockIdx.x) / (ntb * 4);
     const int rem = static_cast<int>(blockIdx.x) - d_grp * (ntb * 4);
     const int t_blk = rem >> 2;
     const int d_blk = d_grp * 4 + (rem & 3);
-    const int tok0 = t_blk * 32, d0_blk = d_blk * 128;
-    const int nt = min(32, N - tok0);
+    const int tok0 = t_blk * TN, d0_blk = d_blk * 128;
+    const int nt = min(TN, N - tok0);
     if (nt <= 0 || d0_blk >= D) return;
 
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int l16 = lane & 15;
 
 #pragma unroll
-    for (int it = 0; it < 2; ++it) {
+    for (int it = 0; it < kNq; ++it) {
         const int idx = it * 256 + tid;
         const int t = idx >> 4, g = (idx >> 2) & 3, c4 = idx & 3;
         const int tk = tok0 + min(t, nt - 1);
         *reinterpret_cast<uint4*>(smem.k.s_B[g][t] + c4 * 16) =
             reinterpret_cast<const uint4*>(trot_i8 + static_cast<size_t>(tk) * 256)[g * 4 + c4];
     }
-    if (tid < 128) {
+    if (tid < TN * 4) {
         const int t = tid >> 2, g = tid & 3;
         const int tk = tok0 + min(t, nt - 1);
         smem.k.s_txs[g][t] = (t < nt) ? trot_xs[static_cast<size_t>(tk) * 4 + g] : 0.0f;
@@ -1778,7 +1868,7 @@ k_hc_p4_up_mix_swiz4_pf(const uint8_t* __restrict__ w_up,
 #if defined(__GFX12__)
     const int k_base = (lane >> 4) * 2;
 #endif
-    float x_reg[2][8] = {};
+    float x_reg[kNq][8] = {};
 
 #pragma unroll 1
     for (int c = 0; c < 4; ++c) {
@@ -1804,14 +1894,14 @@ k_hc_p4_up_mix_swiz4_pf(const uint8_t* __restrict__ w_up,
             }
         };
         fetch_a(0); store_a(0, 0); __syncthreads();
-        float u0[8] = {}, u1[8] = {};
+        float u0[8] = {}, u1[kNq > 1 ? 8 : 1] = {};
         int buf = 0;
 #pragma unroll 1
         for (int g = 0; g < 4; ++g) {
             if (g + 1 < 4) fetch_a(g + 1);
             const uint4* a0 = reinterpret_cast<const uint4*>(smem.k.au.s_A[buf][ar]);
             const uint4* b0 = reinterpret_cast<const uint4*>(smem.k.s_B[g][l16]);
-            const uint4* b1 = reinterpret_cast<const uint4*>(smem.k.s_B[g][16 + l16]);
+            const uint4* b1 = (kNq > 1) ? reinterpret_cast<const uint4*>(smem.k.s_B[g][16 + l16]) : b0;
             hc_iacc_t cg0 = {}, cg1 = {};
 #pragma unroll 1
             for (int j = 0; j < 4; ++j) {
@@ -1822,14 +1912,15 @@ k_hc_p4_up_mix_swiz4_pf(const uint8_t* __restrict__ w_up,
 #endif
                 const hc_iu8frag_t af = hc_u4_frag(a0[v], hs);
                 cg0 = hc_wmma_iu8(af, hc_u4_frag(b0[v], hs), cg0);
-                cg1 = hc_wmma_iu8(af, hc_u4_frag(b1[v], hs), cg1);
+                if constexpr (kNq > 1) cg1 = hc_wmma_iu8(af, hc_u4_frag(b1[v], hs), cg1);
             }
-            const float is0 = smem.k.s_txs[g][l16], is1 = smem.k.s_txs[g][16 + l16];
+            const float is0 = smem.k.s_txs[g][l16];
+            const float is1 = (kNq > 1) ? smem.k.s_txs[g][16 + l16] : 0.0f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const float e = smem.k.s_eff[buf][er_base + dk::wmma_row_of(i, lane)];
                 u0[i] = fmaf(e * is0, static_cast<float>(cg0[i]), u0[i]);
-                u1[i] = fmaf(e * is1, static_cast<float>(cg1[i]), u1[i]);
+                if constexpr (kNq > 1) u1[i] = fmaf(e * is1, static_cast<float>(cg1[i]), u1[i]);
             }
             if (g + 1 < 4) { int nxt = buf ^ 1; store_a(nxt, g + 1); __syncthreads(); buf = nxt; }
         }
@@ -1839,11 +1930,11 @@ k_hc_p4_up_mix_swiz4_pf(const uint8_t* __restrict__ w_up,
         const float nw[8] = {1.0f + nw0.x, 1.0f + nw0.y, 1.0f + nw0.z, 1.0f + nw0.w,
                              1.0f + nw1.x, 1.0f + nw1.y, 1.0f + nw1.z, 1.0f + nw1.w};
 #pragma unroll
-        for (int q = 0; q < 2; ++q) {
+        for (int q = 0; q < kNq; ++q) {
             if (q == 1) __syncthreads();
 #pragma unroll
             for (int i = 0; i < 8; ++i)
-                smem.k.au.u_sh[l16][er_base + dk::wmma_row_of(i, lane)] = (q == 0 ? u0[i] : u1[i]);
+                smem.k.au.u_sh[l16][er_base + dk::wmma_row_of(i, lane)] = (q == 0 ? u0[i] : u1[kNq > 1 ? i : 0]);
             __syncthreads();
             const int tk = tok0 + q * 16 + ct;
             if (tk < N) {
@@ -1881,7 +1972,7 @@ k_hc_p4_up_mix_swiz4_pf(const uint8_t* __restrict__ w_up,
     __syncthreads();
     const bool want_rot = (xr_out != nullptr) || (xr_i8_out != nullptr && xr_xs_out != nullptr);
 #pragma unroll
-    for (int q = 0; q < 2; ++q) {
+    for (int q = 0; q < kNq; ++q) {
         const int lt = q * 16 + ct, tk = tok0 + lt;
         if (tk < N) {
             const float4 v0 = make_float4(x_reg[q][0] * 0.25f, x_reg[q][1] * 0.25f, x_reg[q][2] * 0.25f, x_reg[q][3] * 0.25f);
@@ -1900,8 +1991,8 @@ k_hc_p4_up_mix_swiz4_pf(const uint8_t* __restrict__ w_up,
         __syncthreads();
         const int hw = lane >> 4, hl = lane & 15;
 #pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int lt = warp * 4 + it, tk = tok0 + lt;
+        for (int it = 0; it < (TN / 8); ++it) {
+            const int lt = warp * (TN / 8) + it, tk = tok0 + lt;
             if (tk < N) {
                 const float4 v4 = *reinterpret_cast<const float4*>(&smem.x_sh[lt][lane * 4]);
                 float v[4] = {v4.x, v4.y, v4.z, v4.w};
@@ -1935,7 +2026,7 @@ bool run_hc_prefill_halo_impl(void* h_ptr, const float* y_prev, const float* raw
                               float* u_scratch, float* t, float* trot_scratch, float* raw, float* x, float* xr_out, cudaStream_t s,
                               int8_t* xr_i8_out = nullptr, float* xr_xs_out = nullptr) {
     (void)t;
-    if (hc != 4 || D != 2048 || rank != 256 || N < 9 || !w_down || !w_up || !rot_scratch || !u_scratch || !trot_scratch) return false;
+    if (hc != 4 || D != 2048 || rank != 256 || N < 4 || !w_down || !w_up || !rot_scratch || !u_scratch || !trot_scratch) return false;
     auto al256 = [](size_t v) { return (v + 255) & ~size_t(255); };
     uint8_t* rb = reinterpret_cast<uint8_t*>(rot_scratch);
     const size_t n = static_cast<size_t>(N);
@@ -1960,19 +2051,29 @@ bool run_hc_prefill_halo_impl(void* h_ptr, const float* y_prev, const float* raw
             h_ptr, nullptr, nullptr, norm_w, D, eps, rot_i8, rot_xs, rstd, raw_part ? w_inj : nullptr, raw_part);
     }
 
-    // Pass 2: Split-K 64x128 double-buffered INT8 WMMA directly from file-form S8_K w_down -> u_scratch (part)
-    const int nz = (N >= 256) ? 2 : 4;
-    k_hc_p2_down_sk_pf<<<dim3(4u, static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>(nz)), 256, 0, s>>>(
-        w_down, N, rot_i8, rot_xs, u_scratch, nz);
+    // Pass 2: Split-K INT8 WMMA directly from file-form S8_K w_down -> u_scratch (part)
+    const int nz = (N <= 16) ? 8 : ((N >= 256) ? 2 : 4);
+    if (N <= 16) {
+        k_hc_p2_down_n16<<<dim3(8u, 1u, static_cast<unsigned>(nz)), 64, 0, s>>>(
+            w_down, N, rot_i8, rot_xs, u_scratch, nz);
+    } else {
+        k_hc_p2_down_sk_pf<<<dim3(4u, static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>(nz)), 256, 0, s>>>(
+            w_down, N, rot_i8, rot_xs, u_scratch, nz);
+    }
 
     // Pass 3: Split-K reduce + silu(t / 4) + fwht128 + i8 quant -> trot_i8/xs (+ deterministic 4-branch raw_part reduce -> raw)
     k_hc_p3_sk_pf<<<static_cast<unsigned>(N), 64, 0, s>>>(u_scratch, N, nz, trot_i8, trot_xs, raw_part, raw_part ? raw : nullptr);
 
-    // Pass 4: 128x32 SWIZ4 double-buffered s_A INT8 WMMA up_mix + optional fused fwht128 -> x (+ xr or direct INT8 xr_i8/xs)
-    const unsigned ntb = static_cast<unsigned>((N + 31) >> 5);
+    // Pass 4: 128x16 (N<=16) / 128x32 (N>16) SWIZ4 double-buffered s_A INT8 WMMA up_mix + optional fused fwht128 -> x (+ xr or direct INT8 xr_i8/xs)
     const unsigned ndb = static_cast<unsigned>(D >> 7);
-    k_hc_p4_up_mix_swiz4_pf<H_BF16><<<ntb * ndb, 256, 0, s>>>(
-        w_up, trot_i8, trot_xs, h_ptr, norm_w, rstd, D, N, x, xr_out, xr_i8_out, xr_xs_out);
+    if (N <= 16) {
+        k_hc_p4_up_mix_swiz4_pf<H_BF16, 16><<<ndb, 256, 0, s>>>(
+            w_up, trot_i8, trot_xs, h_ptr, norm_w, rstd, D, N, x, xr_out, xr_i8_out, xr_xs_out);
+    } else {
+        const unsigned ntb = static_cast<unsigned>((N + 31) >> 5);
+        k_hc_p4_up_mix_swiz4_pf<H_BF16, 32><<<ntb * ndb, 256, 0, s>>>(
+            w_up, trot_i8, trot_xs, h_ptr, norm_w, rstd, D, N, x, xr_out, xr_i8_out, xr_xs_out);
+    }
     return true;
 }
 #endif  // STRATA_USE_HIP
@@ -2006,40 +2107,17 @@ __global__ void __launch_bounds__(128) k_s8f_q8_halo(const uint8_t* __restrict__
                 const int rr = min(row0 + r, rows - 1);
                 ld_s8f(W + (static_cast<size_t>(rr) * nsb + sb) * 262, g, idx0, ww[r], eff[r]);
             }
-            if constexpr (NT == 8) {
 #pragma unroll
-                for (int tb = 0; tb < 8; tb += 4) {
-                    int2 x01[4];
-                    float xd[4];
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 8 && t >= nv) break;
+                const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
+                const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
+                const float xd = xb.d;
 #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(tb + k) * ngr + sb * 4 + g];
-                        x01[k] = *reinterpret_cast<const int2*>(xb.qs + l8);
-                        xd[k] = xb.d;
-                    }
-#pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-#pragma unroll
-                        for (int r = 0; r < RB; ++r) {
-                            int isum = hc_dp4a(static_cast<int>(ww[r][0]), x01[k].x, 0);
-                            isum = hc_dp4a(static_cast<int>(ww[r][1]), x01[k].y, isum);
-                            acc[r][tb + k] = fmaf(eff[r] * xd[k], static_cast<float>(isum), acc[r][tb + k]);
-                        }
-                    }
-                }
-            } else {
-#pragma unroll
-                for (int t = 0; t < NT; ++t) {
-                    if (NT > 8 && t >= nv) break;
-                    const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
-                    const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
-                    const float xd = xb.d;
-#pragma unroll
-                    for (int r = 0; r < RB; ++r) {
-                        int isum = hc_dp4a(static_cast<int>(ww[r][0]), x01.x, 0);
-                        isum = hc_dp4a(static_cast<int>(ww[r][1]), x01.y, isum);
-                        acc[r][t] = fmaf(eff[r] * xd, static_cast<float>(isum), acc[r][t]);
-                    }
+                for (int r = 0; r < RB; ++r) {
+                    int isum = hc_dp4a(static_cast<int>(ww[r][0]), x01.x, 0);
+                    isum = hc_dp4a(static_cast<int>(ww[r][1]), x01.y, isum);
+                    acc[r][t] = fmaf(eff[r] * xd, static_cast<float>(isum), acc[r][t]);
                 }
             }
         }
@@ -2212,35 +2290,14 @@ __global__ void __launch_bounds__(128) k_skf_q8_halo(const uint8_t* __restrict__
             uint32_t ww[2];
             float eff;
             ld_skf<CODE>(wr + static_cast<size_t>(sb) * kSbBytes, g, idx0, ww, eff);
-            if constexpr (NT == 8) {
 #pragma unroll
-                for (int tb = 0; tb < 8; tb += 4) {
-                    int2 x01[4];
-                    float xd[4], xs[4];
-#pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(tb + k) * ngr + sb * 4 + g];
-                        x01[k] = *reinterpret_cast<const int2*>(xb.qs + l8);
-                        xd[k] = xb.d;
-                        xs[k] = xb.s;
-                    }
-#pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        int isum = hc_dp4a(static_cast<int>(ww[0]), x01[k].x, 0);
-                        isum = hc_dp4a(static_cast<int>(ww[1]), x01[k].y, isum);
-                        acc[tb + k] = fmaf(eff, fmaf(xd[k], static_cast<float>(isum), -kHalfDiv8 * xs[k]), acc[tb + k]);
-                    }
-                }
-            } else {
-#pragma unroll
-                for (int t = 0; t < NT; ++t) {
-                    if (NT > 8 && t >= nv) break;
-                    const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
-                    const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
-                    int isum = hc_dp4a(static_cast<int>(ww[0]), x01.x, 0);
-                    isum = hc_dp4a(static_cast<int>(ww[1]), x01.y, isum);
-                    acc[t] = fmaf(eff, fmaf(xb.d, static_cast<float>(isum), -kHalfDiv8 * xb.s), acc[t]);
-                }
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 8 && t >= nv) break;
+                const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + sb * 4 + g];
+                const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
+                int isum = hc_dp4a(static_cast<int>(ww[0]), x01.x, 0);
+                isum = hc_dp4a(static_cast<int>(ww[1]), x01.y, isum);
+                acc[t] = fmaf(eff, fmaf(xb.d, static_cast<float>(isum), -kHalfDiv8 * xb.s), acc[t]);
             }
         }
     }
@@ -2431,6 +2488,21 @@ bool hc_inject_read_prefill_halo(float* h, const float* y_prev, const float* raw
 #else
     (void)h; (void)y_prev; (void)raw_prev; (void)norm_w; (void)w_down; (void)w_up; (void)w_inj; (void)hc; (void)D; (void)rank; (void)eps; (void)N;
     (void)rot_scratch; (void)u_scratch; (void)t; (void)trot_scratch; (void)raw; (void)x; (void)xr_out; (void)s;
+    return false;
+#endif
+}
+
+bool hc_inject_read_prefill_halo_f32_i8(float* h, const float* y_prev, const float* raw_prev, const float* norm_w,
+                                        const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj,
+                                        int hc, int D, int rank, float eps, int N, float* rot_scratch,
+                                        float* u_scratch, float* t, float* trot_scratch, float* raw, float* x, float* xr_out, cudaStream_t s,
+                                        int8_t* xr_i8_out, float* xr_xs_out) {
+#if defined(STRATA_USE_HIP)
+    return run_hc_prefill_halo_impl<false>(h, y_prev, raw_prev, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, N,
+                                           rot_scratch, u_scratch, t, trot_scratch, raw, x, xr_out, s, xr_i8_out, xr_xs_out);
+#else
+    (void)h; (void)y_prev; (void)raw_prev; (void)norm_w; (void)w_down; (void)w_up; (void)w_inj; (void)hc; (void)D; (void)rank; (void)eps; (void)N;
+    (void)rot_scratch; (void)u_scratch; (void)t; (void)trot_scratch; (void)raw; (void)x; (void)xr_out; (void)s; (void)xr_i8_out; (void)xr_xs_out;
     return false;
 #endif
 }

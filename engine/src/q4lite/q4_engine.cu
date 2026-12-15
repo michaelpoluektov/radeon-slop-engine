@@ -31,6 +31,14 @@
 
 namespace strata::q4lite {
 
+namespace gpu {
+bool hc_inject_read_prefill_halo_f32_i8(float* h, const float* y_prev, const float* raw_prev, const float* norm_w,
+                                        const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj,
+                                        int hc, int D, int rank, float eps, int N, float* rot_scratch,
+                                        float* u_scratch, float* t, float* trot_scratch, float* raw, float* x, float* xr_out, cudaStream_t s,
+                                        int8_t* xr_i8_out, float* xr_xs_out);
+}
+
 namespace L = strata::ling32::gpu;
 
 namespace {
@@ -371,7 +379,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         gpu::g_pf_i8_moe = slices(rcfg.pf_i8_moe >= 0 ? rcfg.pf_i8_moe : all);
         gpu::g_pf_i8_dense = slices(rcfg.pf_i8_dense >= 0 ? rcfg.pf_i8_dense : all);
 #if defined(STRATA_USE_HIP)
-        if (gpu::g_pf_i8_dense > 0 && gpu::g_dense_tc_min_n == 0 && rcfg.pf_i8_trunk) gpu::g_dense_tc_min_n = 9;
+        if (gpu::g_pf_i8_dense > 0 && gpu::g_dense_tc_min_n == 0 && rcfg.pf_i8_trunk) gpu::g_dense_tc_min_n = d_wmma_min_n();
 #endif
     }
     const Q4Cfg& c = model.cfg;
@@ -907,7 +915,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool halo_hc_pf = rcfg.halo_hc_pf;
         static const bool halo_hc_q8 = halo_q4_env_sub("STRATA_HALO_Q4_HC_Q8", true);
         bool xr_fused = false;
-        if (I.halo == 2 && !no_fuse && halo_hc_pf && N >= 9 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+        if (I.halo == 2 && !no_fuse && halo_hc_pf && N >= d_wmma_min_n() && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || hw.inject.code == 8) &&
             gpu::hc_read_prefill_halo(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw, I.x, st, want_xr ? I.xr : nullptr)) {
             xr_fused = want_xr;
@@ -943,7 +951,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #ifdef Q4_HC_HAS_FUSED_INJECT_READ
         const bool halo_hc_pf = rcfg.halo_hc_pf;
         static const bool halo_hc_q8 = halo_q4_env_sub("STRATA_HALO_Q4_HC_Q8", true);
-        if (I.halo == 2 && !no_fuse && halo_hc_pf && N >= 9 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+        if (I.halo == 2 && !no_fuse && halo_hc_pf && N >= d_wmma_min_n() && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || hw.inject.code == 8) &&
             gpu::hc_inject_read_prefill_halo(I.h, I.y, I.raw, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw, I.x, st, want_xr ? I.xr : nullptr)) {
             return;
@@ -973,20 +981,46 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool two = !opt.profile && I.s2 && !hip_in_graph && !rcfg.one_stream && !halo_one_stream;
         cudaStream_t s2 = two ? I.s2 : st;
         if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
-        const bool sh_min = (gpu::g_pf_i8_dense > 0 && N >= 9);
-        const bool sh_gate_ok = N > 1 && sh_min &&
-                                (xr_i8_ready && !two
-                                     ? gpu::dense_gemm_reuse(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, nullptr, N, I.sh_a, c.I_shared, s2)
-                                     : gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2));
+        const bool sh_min = (gpu::g_pf_i8_dense > 0 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n);
+        const bool fused_router = !no_fuse &&
+                                  ((gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || (I.win_mode && N <= 16))) ||
+                                   (I.halo == 2 && !I.seg && (N < 32 || I.batch) && gpu::router_fused_ok_halo(c.n_exp, D, c.top_k, N)));
+        bool router_done = false;
+        auto run_fused_router = [&]() {
+            if (e.gate_bf16) {
+                gpu::router_fused_bf16(e.gate_bf16, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);
+            } else {
+                gpu::router_fused(e.gate, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);
+            }
+            router_done = true;
+        };
+        bool sh_gate_ok = false;
+        if (N > 1 && sh_min) {
+            if (xr_i8_ready && !two) {
+                sh_gate_ok = gpu::dense_gemm_reuse(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, nullptr, N, I.sh_a, c.I_shared, s2);
+            } else {
+                sh_gate_ok = gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2);
+            }
+        }
         const bool sh_tc = sh_gate_ok &&
-                           gpu::dense_gemm_reuse(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
+                           gpu::dense_gemm_reuse(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, xr_i8_ready ? nullptr : I.xr, N, I.shr, c.I_shared, s2);
         bool xr_q8_ready = false;
         if (sh_tc) {
-            gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: tensor-core GEMMs + SwiGLU
+            if (fused_router && !router_done && !two) {
+                q4kfd::ConcurrentScope conc(st);
+                gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);
+                run_fused_router();
+            } else {
+                gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: tensor-core GEMMs + SwiGLU
+            }
         } else if (I.halo == 2 && !two && g_halo_dense_q8 && I.moe.q8_max > 0 && N <= I.moe.q8_max && e.sh_gate.code == 8 && e.sh_up.code == 8 && e.sh_gate.p && e.sh_up.p) {
             gpu::quant_q8(I.xr, I.moe.q8x, N, D, false, st);
             xr_q8_ready = true;
-            gpu::gemv2_swiglu_s8_q8_halo(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.moe.q8x, N, I.sh_a, c.I_shared, st);
+            {
+                q4kfd::ConcurrentScope conc(st, fused_router);
+                gpu::gemv2_swiglu_s8_q8_halo(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.moe.q8x, N, I.sh_a, c.I_shared, st);
+                if (fused_router) run_fused_router();
+            }
         } else if (e.sh_gate.qp && e.sh_gate.ep && e.sh_up.qp && e.sh_up.ep) {
             gpu::gemv2_swiglu_s8_split(e.sh_gate.qp, e.sh_gate.ep, e.sh_up.qp, e.sh_up.ep, c.I_shared, D, I.xr, N, I.sh_a, c.I_shared, s2);
         } else if (e.sh_gate.code == 8 && e.sh_up.code == 8 && e.sh_gate.p && e.sh_up.p) {
@@ -1009,19 +1043,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
             }
         }
-        const bool fused_router = !no_fuse &&
-                                  ((gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || (I.win_mode && N <= 16))) ||
-                                   (I.halo == 2 && !I.seg && (N < 32 || I.batch) && gpu::router_fused_ok_halo(c.n_exp, D, c.top_k, N)));
         const bool prefill_fused_router = !fused_router && !no_fuse && I.halo == 2 && e.gate_bf16 != nullptr &&
                                           gpu::router_prefill_bf16_wmma_ok(c.n_exp, D, c.top_k, N);
         if (!fused_router && !prefill_fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
         if (two) cudaEventRecord(I.ev_join, s2);
         if (fused_router) {
-            if (e.gate_bf16) {
-                gpu::router_fused_bf16(e.gate_bf16, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);
-            } else {
-                gpu::router_fused(e.gate, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);   // router + shared-expert gate dot + softmax/top-k in one launch
-            }
+            if (!router_done) run_fused_router();
         } else if (prefill_fused_router) {
             gpu::router_prefill_bf16_wmma(e.gate_bf16, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.sg, I.ridx, I.rw, st);
         } else {
@@ -1074,8 +1101,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
         } else if (n_logits > 0) {
             const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
-            L::fwht128(xl, I.xlast, n_logits, D, st);
-            gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
+            if (!(I.halo == 2 && n_logits > d_gemv_nmax() && gpu::g_dense_tc_min_n > 0 && n_logits >= gpu::g_dense_tc_min_n &&
+                  gpu::dense_gemm_fwht(m_->head.p, m_->head.code, m_->head.rows, m_->head.cols, m_->head.qp, m_->head.ep, xl, n_logits, I.lg, c.V, st))) {
+                L::fwht128(xl, I.xlast, n_logits, D, st);
+                gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
+            }
         }
     };
     // PLE: host hash + SSD gather + upload (eager), then kernels
@@ -1246,26 +1276,75 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (!I.mix->set_window_pos(pos_, N, s, err)) return false;
         I.win_mode = true; g_win_gemv = true; g_win_dev = opt.device;
         const bool mi_win = rcfg.d_mi;
+        // Keep verify-window residual stream I.h in full FP32 (<= 512 KiB fits in L2 -> zero BF16 drift!)
+        // while using the fast 4-pass INT8 WMMA HC kernels + fused xr_i8 pre-quantization reuse for N >= d_wmma_min_n().
+        bool use_win_hc_pf = I.halo == 2 && !no_fuse && rcfg.halo_hc_pf &&
+                             N >= d_wmma_min_n() && !opt.capture &&
+                             D == 2048 && c.hc == 4 && c.hc_rank == 256 &&
+                             I.rot != nullptr && I.u != nullptr && I.trot != nullptr;
+        if (use_win_hc_pf) {
+            for (int il = 0; il < c.n_layers && use_win_hc_pf; ++il) {
+                const auto& ha = m_->layers[il].hc_attn;
+                const auto& hm = m_->layers[il].hc_mlp;
+                if (!ha.down.p || !ha.up.p || ha.down.code != 8 || ha.up.code != 8 || (ha.inject.p && ha.inject.code != 8) ||
+                    !hm.down.p || !hm.up.p || hm.down.code != 8 || hm.up.code != 8 || (hm.inject.p && hm.inject.code != 8))
+                    use_win_hc_pf = false;
+            }
+        }
         auto run_win_layer = [&](int il, cudaStream_t st) -> bool {
             const Layer& Ly = m_->layers[il];
             if (Ly.ple.present && I.ple) {
                 f_ple(il, st);
                 if (opt.profile) sec("ple");
             }
-            f_hc_read(Ly.hc_attn, true, st);
-            if (opt.profile) sec("hc_pre");
-            if (Ly.is_full ? !I.mix->attn_window(il, I.x, I.xr, N, I.y, st, err) : !I.mix->gdn_window(il, I.x, I.xr, N, I.y, st, err)) return false;
-            if (opt.profile) sec(Ly.is_full ? "attn" : "gdn");
-            f_inject_hc_read(Ly.hc_mlp, false, st);
-            if (opt.profile) sec("hc_pre");
-            if (mi_win && has_data(Ly.hc_mlp.inject)) {
-                f_moe(il, st, true);
-                if (!stage_err.empty()) { err = stage_err; return false; }
+            bool attn_xr_i8 = false;
+            if (use_win_hc_pf) {
+                int8_t* xr_i8 = nullptr;
+                float* xr_xs = nullptr;
+                const bool can_i8 = N > d_gemv_nmax() && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
+                                    rcfg.halo_pf_i8_ns == 1 &&
+                                    (Ly.is_full ? (Ly.attn.q.p != nullptr && Ly.attn.q.code == 8)
+                                                : (Ly.gdn.qkv.p != nullptr && Ly.gdn.qkv.code == 8)) &&
+                                    gpu::dense_ws_prepare_i8(static_cast<size_t>(N) * static_cast<size_t>(D), st, xr_i8, xr_xs);
+                float* attn_x_out = Ly.is_full ? nullptr : I.x;
+                gpu::hc_inject_read_prefill_halo_f32_i8(I.h, nullptr, nullptr,
+                                                        Ly.hc_attn.norm, Ly.hc_attn.down.p, Ly.hc_attn.up.p, Ly.hc_attn.inject.p,
+                                                        c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw,
+                                                        attn_x_out, can_i8 ? nullptr : I.xr, st, xr_i8, xr_xs);
+                attn_xr_i8 = can_i8;
             } else {
-                f_moe(il, st, false);
-                if (!stage_err.empty()) { err = stage_err; return false; }
-                f_inject(st);
+                f_hc_read(Ly.hc_attn, true, st);
             }
+            if (opt.profile) sec("hc_pre");
+            const float* mix_xr = attn_xr_i8 ? nullptr : I.xr;
+            if (Ly.is_full ? !I.mix->attn_window(il, I.x, mix_xr, N, I.y, st, err) : !I.mix->gdn_window(il, I.x, mix_xr, N, I.y, st, err)) return false;
+            if (opt.profile) sec(Ly.is_full ? "attn" : "gdn");
+            bool mlp_xr_ready = false;
+            bool mlp_xr_i8 = false;
+            if (use_win_hc_pf) {
+                int8_t* xr_i8 = nullptr;
+                float* xr_xs = nullptr;
+                static const int halo_win_grp_i8 = halo_q4_env_sub_int("STRATA_HALO_Q4_WIN_GRP", 2);
+                const bool can_mlp_i8 = rcfg.halo_moe_v3 && rcfg.halo_graph && rcfg.halo_pf_i8_ns == 1 &&
+                                        halo_win_grp_i8 > 0 && N >= std::max(5, d_wmma_min_n()) &&
+                                        gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::g_pf_i8_dense > 0 &&
+                                        Ly.moe.sh_gate.p && Ly.moe.sh_up.p && Ly.moe.sh_gate.code == 8 && Ly.moe.sh_up.code == 8 &&
+                                        I.moe.tc && I.moe.gw.perm && tc_codes_ok(*m_, I.moe) &&
+                                        gpu::dense_ws_prepare_i8(static_cast<size_t>(N) * static_cast<size_t>(D), st, xr_i8, xr_xs);
+                gpu::hc_inject_read_prefill_halo_f32_i8(I.h, I.y, I.raw,
+                                                        Ly.hc_mlp.norm, Ly.hc_mlp.down.p, Ly.hc_mlp.up.p, Ly.hc_mlp.inject.p,
+                                                        c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw,
+                                                        I.x, can_mlp_i8 ? nullptr : I.xr, st, xr_i8, xr_xs);
+                mlp_xr_ready = !can_mlp_i8;
+                mlp_xr_i8 = can_mlp_i8;
+            } else {
+                f_inject_hc_read(Ly.hc_mlp, false, st);
+            }
+            if (opt.profile) sec("hc_pre");
+            const bool fuse_moe_inj = mi_win && has_data(Ly.hc_mlp.inject);
+            f_moe(il, st, fuse_moe_inj, mlp_xr_ready, mlp_xr_i8);
+            if (!stage_err.empty()) { err = stage_err; return false; }
+            if (!fuse_moe_inj) f_inject(st);
             return true;
         };
         auto body_verify = [&](cudaStream_t st) -> bool {
@@ -1740,7 +1819,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     const bool halo_hc_pf_en = rcfg.halo_hc_pf;
     const bool halo_hc_bf16_en = rcfg.halo_hc_bf16;
     bool use_halo_hc_bf16 = I.halo == 2 && !no_fuse && halo_hc_pf_en && halo_hc_bf16_en &&
-                            N >= 9 && !opt.capture && !I.win_mode && !I.batch && !I.seg &&
+                            N >= d_wmma_min_n() && !opt.capture && !I.win_mode && !I.batch && !I.seg &&
                             D == 2048 && c.hc == 4 && c.hc_rank == 256 && I.hn != nullptr &&
                             I.rot != nullptr && I.u != nullptr && I.trot != nullptr;
     if (use_halo_hc_bf16) {
@@ -1789,8 +1868,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (use_halo_hc_bf16) {
             int8_t* xr_i8 = nullptr;
             float* xr_xs = nullptr;
-            const bool can_i8 = !I.seg && !I.batch && !opt.capture && N >= 9 &&
-                                gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
+            const bool can_i8 = !I.seg && !I.batch && !opt.capture && N > d_gemv_nmax() &&
+                                gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && rcfg.halo_pf_i8_ns == 1 &&
                                 (Ly.is_full ? (Ly.attn.q.p != nullptr && Ly.attn.q.code == 8)
                                             : (Ly.gdn.qkv.p != nullptr && Ly.gdn.qkv.code == 8)) &&
                                 gpu::dense_ws_prepare_i8(static_cast<size_t>(N) * static_cast<size_t>(D), s, xr_i8, xr_xs);
@@ -1822,7 +1901,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             const bool halo_1s_chk = rcfg.halo_graph;
             int8_t* xr_i8 = nullptr;
             float* xr_xs = nullptr;
-            const bool can_mlp_i8 = halo_moe_v3_chk && halo_1s_chk && !I.seg && !I.batch && !opt.capture && N >= 9 &&
+            const bool can_mlp_i8 = halo_moe_v3_chk && halo_1s_chk && rcfg.halo_pf_i8_ns == 1 && !I.seg && !I.batch && !opt.capture &&
+                                    N >= std::max(5, d_wmma_min_n()) && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
                                     Ly.moe.sh_gate.p && Ly.moe.sh_up.p && Ly.moe.sh_gate.code == 8 && Ly.moe.sh_up.code == 8 &&
                                     opt.moe_tc_min_n > 0 && I.moe.tc && I.moe.gw.perm && tc_codes_ok(*m_, I.moe) &&
                                     ((18 * I.moe.gw.code_stride) / 32 >= std::max(c.n_exp, (N * c.top_k) / 65 + 1)) &&
@@ -1834,7 +1914,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             mlp_xr_ready = !can_mlp_i8;
             mlp_xr_i8 = can_mlp_i8;
         } else if (!opt.capture) {
-            const bool fuse_mlp_xr = (I.halo == 2 && !no_fuse && halo_hc_pf_en && N >= 9 &&
+            const bool fuse_mlp_xr = (I.halo == 2 && !no_fuse && halo_hc_pf_en && N >= d_wmma_min_n() &&
                                       Ly.hc_mlp.down.p && Ly.hc_mlp.up.p && Ly.hc_mlp.down.code == 8 && Ly.hc_mlp.up.code == 8 &&
                                       (!Ly.hc_mlp.inject.p || Ly.hc_mlp.inject.code == 8) && D == 2048 && c.hc == 4 && c.hc_rank == 256);
             f_inject_hc_read(Ly.hc_mlp, fuse_mlp_xr, s);

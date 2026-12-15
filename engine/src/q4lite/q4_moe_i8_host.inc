@@ -237,7 +237,7 @@ k_build_moe_buckets(const int* __restrict__ exp_start, const int* __restrict__ e
                     const ExpertDesc* __restrict__ desc, int layer_base,
                     const uint8_t* const* __restrict__ slab_ptrs,
                     int* __restrict__ b_te, int* __restrict__ b_toff, int sub_stride,
-                    int* __restrict__ b_ntiles, unsigned mask) {
+                    int* __restrict__ b_ntiles, unsigned mask, bool small_split = false) {
     __shared__ int wsum[8];
     const int tid = static_cast<int>(threadIdx.x);
     const int my_cnt = (tid < E) ? exp_cnt[tid] : 0;
@@ -247,11 +247,23 @@ k_build_moe_buckets(const int* __restrict__ exp_start, const int* __restrict__ e
 
     int n128 = 0, n64 = 0, n32 = 0, n16 = 0;
     if (active) {
-        int r = my_cnt;
-        while (r > 64) { ++n128; r -= min(128, r); }
-        if (r > 32) n64 = 1;
-        else if (r > 16) n32 = 1;
-        else if (r > 0) n16 = 1;
+        if (small_split) {
+            // Verify-window hybrid split (max_hits <= 16): repurpose the 4 existing per-codec slots with ZERO extra pool bytes!
+            //   slot 0: cnt == 1     -> persistent k_moe_v3_i8_dot4<1,1>
+            //   slot 1: cnt == 2     -> persistent k_moe_v3_i8_dot4<2,2>
+            //   slot 2: cnt in 3..4  -> persistent k_moe_v3_i8_dot4<4,3>
+            //   slot 3: cnt in 5..16 -> persistent k_moe_v3_64xsmall_p
+            if (my_cnt == 1) n128 = 1;
+            else if (my_cnt == 2) n64 = 1;
+            else if (my_cnt <= 4) n32 = 1;
+            else n16 = 1;
+        } else {
+            int r = my_cnt;
+            while (r > 64) { ++n128; r -= min(128, r); }
+            if (r > 32) n64 = 1;
+            else if (r > 16) n32 = 1;
+            else if (r > 0) n16 = 1;
+        }
     }
 
     for (int c = 1; c <= 8; ++c) {
@@ -307,16 +319,52 @@ k_build_moe_buckets(const int* __restrict__ exp_start, const int* __restrict__ e
 template <bool DN, bool FUSED_GU, int C>
 void tc8_v3_launch_code(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base,
                         const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, int I,
-                        int sub_stride, int cnt_c, const int8_t* x1, const float* xs, uint16_t* out_b, cudaStream_t s) {
+                        int sub_stride, int cnt_c, const int8_t* x1, const float* xs, uint16_t* out_b,
+                        bool small_split, cudaStream_t s) {
     if (cnt_c <= 0) return;
     const int max_hits = P / std::max(1, top_k);   // each token routes to an expert at most once -> my_cnt <= N
     const unsigned gx = static_cast<unsigned>(FUSED_GU ? (I / 32) : ((rows + 63) / 64));
     const int base_slot = (C - 1) * 4;
+    const uint32_t* tab = e8p_dev();
+
+    if (small_split) {
+        const unsigned gx_d4 = static_cast<unsigned>(FUSED_GU ? (I / 16) : ((rows + 31) / 32));
+        static const unsigned max_p_d4_0 = static_cast<unsigned>(std::max(48, halo_q4_mp_count() * 6));
+        static const unsigned max_p_d4_s = static_cast<unsigned>(std::max(36, halo_q4_mp_count() * 4));
+        static const unsigned max_p_wm   = static_cast<unsigned>(std::max(36, halo_q4_mp_count() * 4));
+        const unsigned g0 = std::min(gx_d4 * static_cast<unsigned>(std::min(sub_stride, std::min(cnt_c, P))), max_p_d4_0);
+        k_moe_v3_i8_dot4<C, DN, FUSED_GU, 1, 1><<<g0, 128, 0, s>>>(
+            sec4, desc, layer_base, slab_ptrs, w.perm,
+            w.code_tile_e + (base_slot + 0) * sub_stride, w.code_tile_j + (base_slot + 0) * sub_stride, w.code_ntiles, base_slot + 0,
+            static_cast<int>(gx_d4), top_k, rows, K, I, x1, xs, out_b, tab);
+        if (max_hits >= 2) {
+            const unsigned g1 = std::min(gx_d4 * static_cast<unsigned>(std::min(sub_stride, std::min(cnt_c, std::max(1, P / 2)))), max_p_d4_s);
+            k_moe_v3_i8_dot4<C, DN, FUSED_GU, 2, 2><<<g1, 128, 0, s>>>(
+                sec4, desc, layer_base, slab_ptrs, w.perm,
+                w.code_tile_e + (base_slot + 1) * sub_stride, w.code_tile_j + (base_slot + 1) * sub_stride, w.code_ntiles, base_slot + 1,
+                static_cast<int>(gx_d4), top_k, rows, K, I, x1, xs, out_b, tab);
+        }
+        if (max_hits >= 3) {
+            const unsigned g2 = std::min(gx_d4 * static_cast<unsigned>(std::min(sub_stride, std::min(cnt_c, std::max(1, P / 3)))), max_p_d4_s);
+            k_moe_v3_i8_dot4<C, DN, FUSED_GU, 4, 3><<<g2, 128, 0, s>>>(
+                sec4, desc, layer_base, slab_ptrs, w.perm,
+                w.code_tile_e + (base_slot + 2) * sub_stride, w.code_tile_j + (base_slot + 2) * sub_stride, w.code_ntiles, base_slot + 2,
+                static_cast<int>(gx_d4), top_k, rows, K, I, x1, xs, out_b, tab);
+        }
+        if (max_hits >= 5) {
+            const unsigned g3 = std::min(gx * static_cast<unsigned>(std::min(sub_stride, std::min(cnt_c, std::max(1, P / 5)))), max_p_wm);
+            k_moe_v3_64xsmall_p<C, DN, FUSED_GU><<<g3, 128, 0, s>>>(
+                sec4, desc, layer_base, slab_ptrs, w.perm,
+                w.code_tile_e + (base_slot + 3) * sub_stride, w.code_tile_j + (base_slot + 3) * sub_stride, w.code_ntiles, base_slot + 3,
+                static_cast<int>(gx), top_k, rows, K, I, x1, xs, out_b, tab);
+        }
+        return;
+    }
+
     const unsigned m128 = static_cast<unsigned>(std::min(sub_stride, std::max(1, P / 65)));
     const unsigned m64  = static_cast<unsigned>(std::min(sub_stride, std::min(cnt_c, std::max(1, P / 33))));
     const unsigned m32  = static_cast<unsigned>(std::min(sub_stride, std::min(cnt_c, std::max(1, P / 17))));
     const unsigned m16  = static_cast<unsigned>(std::min(sub_stride, std::min(cnt_c, P)));
-    const uint32_t* tab = e8p_dev();
 
     if (max_hits > 64) {
         k_moe_v3_64x128<C, DN, FUSED_GU><<<dim3(gx, m128), 256, 0, s>>>(
@@ -346,7 +394,7 @@ template <bool DN, bool FUSED_GU>
 void tc8_v3_launch_codes(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base,
                          const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, int I,
                          int sub_stride, unsigned mask, const int* code_cnt,
-                         const int8_t* x1, const float* xs, uint16_t* out_b, cudaStream_t s) {
+                         const int8_t* x1, const float* xs, uint16_t* out_b, bool small_split, cudaStream_t s) {
     // All codec/bucket dispatches in one phase read read-only inputs and write strictly disjoint perm rows:
     // overlap them on the KFD AQL queue (BARRIER=0) to eliminate inter-codec/bucket GPU pipeline drains.
     q4kfd::ConcurrentScope conc(s);
@@ -354,7 +402,7 @@ void tc8_v3_launch_codes(const GroupWork& w, const uint8_t* sec4, const ExpertDe
         constexpr int C = decltype(cc)::value;
         const int cnt_c = code_cnt ? code_cnt[C] : w.n_exp;
         if ((mask & (1u << C)) && cnt_c > 0) {
-            tc8_v3_launch_code<DN, FUSED_GU, C>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, rows, K, I, sub_stride, cnt_c, x1, xs, out_b, s);
+            tc8_v3_launch_code<DN, FUSED_GU, C>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, rows, K, I, sub_stride, cnt_c, x1, xs, out_b, small_split, s);
         }
     };
     go(std::integral_constant<int, 1>{});
@@ -381,6 +429,9 @@ bool tc8_v3_moe_bf16(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
     if (static_cast<size_t>(P) * static_cast<size_t>(I) > w.x_cap || static_cast<size_t>(N) * static_cast<size_t>(D) > w.x_cap)
         return false;
 
+    static const int moe_hyb = Q4RuntimeConfig::env_int("STRATA_HALO_Q4_MOE_HYB", 1);
+    const bool small_split = (moe_hyb != 0) && (N <= 16);
+
     // 1+2) Route pairs by expert -> w.perm/exp_start/exp_cnt concurrently with d_xr INT8 quant (disjoint outputs).
     const int8_t* gu_x1 = pre_x1;
     const float* gu_xs = pre_xs;
@@ -397,8 +448,8 @@ bool tc8_v3_moe_bf16(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
 
     // 3) Build 4-bucket lists for W_gu + launch fused Gate+Up SwiGLU -> d_act_bf16 [P, I]
     k_build_moe_buckets<false><<<1, 256, 0, s>>>(w.exp_start, w.exp_cnt, w.n_exp, desc, layer_base, slab_ptrs,
-                                                 w.code_tile_e, w.code_tile_j, sub_stride, w.code_ntiles, gu_mask);
-    tc8_v3_launch_codes<false, true>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, I, sub_stride, gu_mask, gu_code_cnt, gu_x1, gu_xs, d_act_bf16, s);
+                                                 w.code_tile_e, w.code_tile_j, sub_stride, w.code_ntiles, gu_mask, small_split);
+    tc8_v3_launch_codes<false, true>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, I, sub_stride, gu_mask, gu_code_cnt, gu_x1, gu_xs, d_act_bf16, small_split, s);
 
     // 4) Fused FWHT-128 + 1-slice INT8 quant: d_act_bf16 [P, I] -> w.xh [P, I] + w.xs [P, I/64]
     k_fwht128_split_i8_bf16<<<static_cast<unsigned>(P), static_cast<unsigned>((I / 128) * 32), 0, s>>>(
@@ -406,8 +457,8 @@ bool tc8_v3_moe_bf16(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
 
     // 5) Build 4-bucket lists for W_dn + launch W_dn -> d_ye_bf16 [P, D] (skips tc8_split!)
     k_build_moe_buckets<true><<<1, 256, 0, s>>>(w.exp_start, w.exp_cnt, w.n_exp, desc, layer_base, slab_ptrs,
-                                                w.code_tile_e, w.code_tile_j, sub_stride, w.code_ntiles, dn_mask);
+                                                w.code_tile_e, w.code_tile_j, sub_stride, w.code_ntiles, dn_mask, small_split);
     tc8_v3_launch_codes<true, false>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, I, sub_stride, dn_mask, dn_code_cnt,
-                                     reinterpret_cast<const int8_t*>(w.xh), w.xs, d_ye_bf16, s);
+                                     reinterpret_cast<const int8_t*>(w.xh), w.xs, d_ye_bf16, small_split, s);
     return true;
 }
