@@ -28,6 +28,7 @@ __device__ __forceinline__ float div255_gemv(uint32_t u) {
     return fmaf(r, rcp, q);
 }
 
+#if !defined(STRATA_USE_HIP)
 template <int WPR, int UNR, int NT>
 __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
     constexpr int RPB = 4 / WPR;                       // rows per block (4 warps per block)
@@ -86,6 +87,7 @@ __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, 
         }
     }
 }
+#endif
 
 // The same GEMV straight over the FILE form of an S8_K matrix (262-byte superblocks: fp16 D, 4 group bytes u, 256 int8 codes; rows are nsb * 262 bytes, so a superblock starts 2 mod 4 bytes
 // apart): the 8 codes of a lane are read as aligned 32-bit words (two words, or three and a funnel shift when the superblock phase is 2 mod 4: warp-uniform) and the group scale is
@@ -181,6 +183,7 @@ void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int
     else k_s8f_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
 }
 
+#if !defined(STRATA_USE_HIP)
 template <int NT>
 void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
     const int nsb = K >> 8;
@@ -276,6 +279,7 @@ void launch_swiglu2(const int8_t* qg, const float* epg, const int8_t* qu, const 
     else if (nsb >= 4) k_s8_swiglu2<2, 4, NT><<<(rows + 1) / 2, 128, 0, s>>>(qg, epg, qu, epu, rows, K, x, out, out_stride, nv);
     else k_s8_swiglu2<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(qg, epg, qu, epu, rows, K, x, out, out_stride, nv);
 }
+#endif
 
 }  // namespace
 
@@ -294,6 +298,10 @@ void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* o
 }
 
 void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    (void)q; (void)ep; (void)rows; (void)K; (void)x; (void)N; (void)out; (void)out_stride; (void)s;
+    std::abort();
+#else
     for (int t0 = 0; t0 < N; t0 += 4) {
         const int nb = (N - t0 < 4) ? (N - t0) : 4;
         const float* xb = x + static_cast<size_t>(t0) * K;
@@ -305,9 +313,14 @@ void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const floa
             default: launch<4>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
         }
     }
+#endif
 }
 
 void gemv2_swiglu_s8_split(const int8_t* qg, const float* epg, const int8_t* qu, const float* epu, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    (void)qg; (void)epg; (void)qu; (void)epu; (void)rows; (void)K; (void)x; (void)N; (void)out; (void)out_stride; (void)s;
+    std::abort();
+#else
     for (int t0 = 0; t0 < N; t0 += 4) {
         const int nb = (N - t0 < 4) ? (N - t0) : 4;
         const float* xb = x + static_cast<size_t>(t0) * K;
@@ -319,6 +332,7 @@ void gemv2_swiglu_s8_split(const int8_t* qg, const float* epg, const int8_t* qu,
             default: launch_swiglu2<4>(qg, epg, qu, epu, rows, K, xb, ob, out_stride, nb, s); break;
         }
     }
+#endif
 }
 
 }  // namespace strata::q4lite::gpu

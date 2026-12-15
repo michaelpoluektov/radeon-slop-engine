@@ -167,6 +167,7 @@ __global__ void __launch_bounds__(256) k_hc_norm_rot(const float* __restrict__ h
     }
 }
 
+#if !defined(STRATA_USE_HIP)
 // one row per block of 4 warps over a packed S8_K matrix with nsb = K / 256 superblocks split over the 4 warps; block b < rows_a reads matrix A, else matrix B; NT tokens share the weight reads
 template <int NT>
 __global__ void __launch_bounds__(128) k_s8_split2(const int8_t* __restrict__ qa, const float* __restrict__ epa, int rows_a, const int8_t* __restrict__ qb, const float* __restrict__ epb, int rows_b, int K,
@@ -305,6 +306,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t
         x[blockIdx.x * DPB + threadIdx.x] = sum / static_cast<float>(hc);
     }
 }
+#endif
 
 #if !defined(STRATA_USE_HIP)
 // STRATA_Q4_D_HC (default on, =0 off), one token: norm + rotation + down + inject in ONE kernel (4 warps = the 4 branches).  Every block recomputes the group RMS and the FWHT-128 rotation of the whole 8192-vector in shared
@@ -733,11 +735,13 @@ __global__ void __launch_bounds__(128) k_s8_split2f_tile16(const uint8_t* __rest
         (isb ? out_b + static_cast<size_t>(t0 + t) * rows_b : out_a + static_cast<size_t>(t0 + t) * rows_a)[row] = ((part[0][t] + part[1][t]) + part[2][t]) + part[3][t];
 }
 
+#if !defined(STRATA_USE_HIP)
 template <int NT>
 void run_split2(const int8_t* q_down, const float* e_down, int rank, const int8_t* q_inj, const float* e_inj, int hc, int K, const float* rot, float* t, float* raw, cudaStream_t s) {
     if (q_inj) k_s8_split2<NT><<<rank + hc, 128, 0, s>>>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw);
     else k_s8_split2<NT><<<rank, 128, 0, s>>>(q_down, e_down, rank, q_down, e_down, hc, K, rot, t, raw);
 }
+#endif
 
 #if !defined(STRATA_USE_HIP)
 // the same for NT = 2..4 tokens in one block: the up weights of a position are read once for all NT tokens (grid D / 2, no token axis); every token's arithmetic is the one of k_hc_up_mix
@@ -793,7 +797,11 @@ bool hc_fused_ok(int hc, int D, int rank, int K, int N) { return hc == 4 && D ==
 
 void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, const float* e_down, const int8_t* q_up, const float* e_up, const int8_t* q_inj, const float* e_inj, int hc, int D, int rank,
                    float eps, int N, float* hn, float* rot, float* t, float* raw, float* x, cudaStream_t s) {
-#if !defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP)
+    (void)h; (void)norm_w; (void)q_down; (void)e_down; (void)q_up; (void)e_up; (void)q_inj; (void)e_inj;
+    (void)hc; (void)D; (void)rank; (void)eps; (void)N; (void)hn; (void)rot; (void)t; (void)raw; (void)x; (void)s;
+    std::abort();
+#else
     // default on, except on a card below sm_75: on a V100 the one-kernel form is 4.7 % slower than the three launches (Compact plain decode 88.9 against 93.1 tok/s, same ids);
     // STRATA_Q4_D_HC=1 forces it on there, =0 off everywhere
     static const bool nd = [] {
@@ -814,7 +822,6 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
         else strata::ling32::gpu::launch_pdl(k_hc_up_mix_r, dim3(D / 2), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, 1.0f / static_cast<float>(hc), x);   // programmatic launch when STRATA_Q4_D_PDL is on (sm_90+), a plain launch otherwise
         return;
     }
-#endif
     k_hc_norm_rot<<<dim3(hc, N), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
     const int K = hc * D;
     for (int t0 = 0; t0 < N; t0 += 4) {
@@ -830,13 +837,6 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
         }
     }
     const float inv_hc = 1.0f / static_cast<float>(hc);
-#if defined(STRATA_USE_HIP)
-    if (D % 4 == 0) {
-        k_hc_up_mix_m<4><<<dim3(D / 4, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);
-        return;
-    }
-    k_hc_up_mix<<<dim3(D / 2, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);
-#else
     static const int cuda_dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 2, 4);
     if (cuda_dpb == 4 && N == 1 && D % 4 == 0) {
         k_hc_up_mix_m<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);
@@ -896,6 +896,7 @@ __device__ __forceinline__ float div255_hc(uint32_t u) {
     return fmaf(r, rcp, q);
 }
 
+#if !defined(STRATA_USE_HIP)
 // ---- STRATA_HALO_Q4 Stage 3 (EXACT & FAST, 0.0-ULP bit-identical to k_hc_up_mix_mf<4>):
 // Reads w_up ONCE per (d, c) and reuses across NT tokens in the tile (eliminates (N - 1) * 173.8 MB redundant w_up traffic per verify window / batch).
 template <int DPB, int NT>
@@ -952,6 +953,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_mfn(const float* __restrict__
         x_all[static_cast<size_t>(t0 + tk) * D + blockIdx.x * DPB + dloc] = sum / static_cast<float>(hc);
     }
 }
+#endif
 
 // Single-barrier warp-per-d exact up_mix (DPB = 32 -> 64 blocks instead of 512, 0 second barrier, prefetches all 4 branches, bit-identical to k_hc_up_mix_mf).
 template <int DPB, int NT>
@@ -987,7 +989,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_exact_n(const float* __restri
         for (int c = 0; c < 4; ++c) {
 #pragma unroll
             for (int tk = 0; tk < NT; ++tk) {
-                if (NT > 8 && tk >= nt) break;
+                if (NT > 1 && tk >= nt) break;
                 float s = 0.0f;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[c][j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[tk][idx0 + j];
@@ -1000,7 +1002,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_exact_n(const float* __restri
         if (lane == 0) {
 #pragma unroll
             for (int tk = 0; tk < NT; ++tk)
-                if (NT <= 8 || tk < nt) x_all[static_cast<size_t>(t0 + tk) * D + d] = sum[tk] / static_cast<float>(hc);
+                if (NT == 1 || tk < nt) x_all[static_cast<size_t>(t0 + tk) * D + d] = sum[tk] / static_cast<float>(hc);
         }
     }
 }
@@ -1094,21 +1096,15 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_q8_n(const float* __restrict_
 
 void launch_hc_up_mfn(const float* t, const uint8_t* w_up, const float* hn, int hc, int D, int N, float inv_hc, float* x, cudaStream_t s) {
 #if defined(STRATA_USE_HIP)
-    if (halo_q4_is_gfx1103() && (D & 31) == 0 && hc == 4) {
+    if ((D & 31) == 0 && hc == 4) {
         constexpr int kDpb = 32;
-        switch (N) {
-            case 1: k_hc_up_mix_exact_n<kDpb, 1><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 1, inv_hc, x); return;
-            case 2: k_hc_up_mix_exact_n<kDpb, 2><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 2, inv_hc, x); return;
-            case 3: k_hc_up_mix_exact_n<kDpb, 3><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 3, inv_hc, x); return;
-            case 4: k_hc_up_mix_exact_n<kDpb, 4><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 4, inv_hc, x); return;
-            case 5: k_hc_up_mix_exact_n<kDpb, 5><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 5, inv_hc, x); return;
-            case 6: k_hc_up_mix_exact_n<kDpb, 6><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 6, inv_hc, x); return;
-            case 7: k_hc_up_mix_exact_n<kDpb, 7><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 7, inv_hc, x); return;
-            case 8: k_hc_up_mix_exact_n<kDpb, 8><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 8, inv_hc, x); return;
-            default: k_hc_up_mix_exact_n<kDpb, 16><<<dim3(D / kDpb, (N + 15) / 16), 256, 0, s>>>(t, w_up, hn, hc, D, N, inv_hc, x); return;
-        }
+        if (N == 1) { k_hc_up_mix_exact_n<kDpb, 1><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 1, inv_hc, x); return; }
+        if (N <= 8) { k_hc_up_mix_exact_n<kDpb, 8><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, N, inv_hc, x); return; }
+        k_hc_up_mix_exact_n<kDpb, 16><<<dim3(D / kDpb, (N + 15) / 16), 256, 0, s>>>(t, w_up, hn, hc, D, N, inv_hc, x);
+        return;
     }
-#endif
+    k_hc_up_mix_mf<4><<<dim3(D / 4, N), 256, 0, s>>>(t, w_up, hn, hc, D, inv_hc, x);
+#else
     switch (N) {
         case 1: k_hc_up_mix_mf<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, w_up, hn, hc, D, inv_hc, x); break;
         case 2: k_hc_up_mix_mfn<4, 2><<<dim3(D / 4, 1), 256, 0, s>>>(t, w_up, hn, hc, D, N, inv_hc, x); break;
@@ -1120,6 +1116,7 @@ void launch_hc_up_mfn(const float* t, const uint8_t* w_up, const float* hn, int 
         case 8: k_hc_up_mix_mfn<4, 8><<<dim3(D / 4, 1), 256, 0, s>>>(t, w_up, hn, hc, D, N, inv_hc, x); break;
         default: k_hc_up_mix_mfn<4, 16><<<dim3(D / 4, (N + 15) / 16), 256, 0, s>>>(t, w_up, hn, hc, D, N, inv_hc, x); break;
     }
+#endif
 }
 
 void launch_hc_up_q8(const float* t, const uint8_t* w_up, const float* hn, int hc, int D, int N, float inv_hc, float* x, cudaStream_t s) {
@@ -2223,12 +2220,14 @@ template <int NT>
 void launch_s8f_q8(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, int nv, float* out, int out_stride, cudaStream_t s) {
     const int nsb = K >> 8;
 #if defined(STRATA_USE_HIP)
-    // On 12-CU (6-WGP) gfx1103: RB=1 WPR=1 gives low VGPRs (<=52, 0 spills), 4-warp lockstep L1 sharing of xq, and ZERO LDS/barriers!
-    if (halo_q4_is_gfx1103() && rows >= 192) {
-        k_s8f_q8_halo<1, NT, 1><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, xq, nv, out, out_stride);
+    // On 12-CU (6-WGP) gfx1103: RB=1 WPR=1 gives low VGPRs (<=52, 0 spills), 4-warp lockstep L1 sharing of xq, and ZERO LDS/barriers;
+    // small-row long-K projections (rows < 192, nsb >= 16, e.g. hc_inj) use WPR=4, RB=1 for maximum CU utilization.
+    if (rows < 192 && nsb >= 16) {
+        k_s8f_q8_halo<4, NT, 1><<<rows, 128, 0, s>>>(W, rows, K, xq, nv, out, out_stride);
         return;
     }
-#endif
+    k_s8f_q8_halo<1, NT, 1><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, xq, nv, out, out_stride);
+#else
     constexpr int RB = (NT <= 2) ? 1 : 2;
     if (nsb >= 32) {
         k_s8f_q8_halo<4, NT, RB><<<(rows + RB - 1) / RB, 128, 0, s>>>(W, rows, K, xq, nv, out, out_stride);
@@ -2237,6 +2236,7 @@ void launch_s8f_q8(const uint8_t* W, int rows, int K, const strata::ling32::gpu:
     } else {
         k_s8f_q8_halo<1, NT, RB><<<(rows + 4 * RB - 1) / (4 * RB), 128, 0, s>>>(W, rows, K, xq, nv, out, out_stride);
     }
+#endif
 }
 
 // Sparse row-indexed S8_K Q8_1 + v_dot4 GEMV: reads src_row = row_ids[out_row] once per warp (scalar SGPR)
@@ -2564,9 +2564,6 @@ void hc_inject_read_fused_fn_halo(float* h, const float* y_prev, const float* ra
                                   const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj,
                                   int hc, int D, int rank, float eps, int N, float* hn, float* rot,
                                   float* t, float* raw, float* x, cudaStream_t s) {
-    using Fn = void (*)(const uint8_t*, int, const uint8_t*, int, int, const float*, float*, float*, cudaStream_t);
-    static constexpr Fn kSplit[9] = {nullptr,          run_split2f_halo_n<1>, run_split2f_halo_n<2>, run_split2f_halo_n<3>, run_split2f_halo_n<4>,
-                                     run_split2f_halo_n<5>, run_split2f_halo_n<6>, run_split2f_halo_n<7>, run_split2f_halo_n<8>};
     if (N < 1) return;
     if (N > 64) N = 64;
     if (y_prev && raw_prev) {
@@ -2574,7 +2571,7 @@ void hc_inject_read_fused_fn_halo(float* h, const float* y_prev, const float* ra
     } else {
         k_hc_norm_rot<<<dim3(hc, N), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
     }
-    if (N <= 8) kSplit[N](w_down, rank, w_inj, hc, hc * D, rot, t, raw, s);
+    if (N == 1) run_split2f_halo_n<1>(w_down, rank, w_inj, hc, hc * D, rot, t, raw, s);
     else k_s8_split2f_tile16<<<dim3(rank + (w_inj ? hc : 0), (N + 15) / 16), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, hc, hc * D, N, rot, t, raw);
     launch_hc_up_mfn(t, w_up, hn, hc, D, N, 1.0f / static_cast<float>(hc), x, s);
 }

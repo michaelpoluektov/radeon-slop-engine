@@ -48,7 +48,7 @@ constexpr int kFRB = Q4_FRB;
 constexpr int kRB = Q4_RB;
 constexpr int kSbUnroll = Q4_SB_UNROLL;
 constexpr int kGRB = 2;
-constexpr int kGNT = 16;
+constexpr int kGNT = 8;
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- StaticPool::Scratch helpers
 constexpr size_t moe_align256(size_t n) noexcept { return (n + 255u) & ~size_t(255u); }
@@ -357,6 +357,7 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- per-pair gate/up and down (N = 1 decode)
+#if !defined(STRATA_USE_HIP)
 template <bool DN, bool Q8, int RB = kRB, int UNR = kSbUnroll>
 __global__ void __launch_bounds__(128) k_gemv(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int rows, int K, int I,
                                               const void* __restrict__ act, float* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs, const uint32_t* __restrict__ e8p) {
@@ -387,6 +388,7 @@ __global__ void __launch_bounds__(128) k_gemv(const uint8_t* __restrict__ sec4, 
         }
     });
 }
+#endif
 
 // gfx1103 32-row/block chunked MoE GEMV: amortizes 1-inst uint4 LDS table copy across 32 rows for C=1,7; 0 barriers for C=2..6,8.
 template <bool DN, bool Q8>
@@ -455,6 +457,7 @@ __global__ void k_act(const uint8_t* __restrict__ sec4, const ExpertDesc* __rest
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- one token, all three stages (opt-in STRATA_Q4_FUSED)
+#if !defined(STRATA_USE_HIP)
 __device__ __forceinline__ int ld_volatile_int(const int* p) { return *reinterpret_cast<const volatile int*>(p); }
 
 template <int C>
@@ -570,6 +573,7 @@ __global__ void __launch_bounds__(256) k_fused(const uint8_t* __restrict__ sec4,
         }
     }
 }
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- grouped routing (parallel E<=256 + generic E>256)
 __device__ __forceinline__ int scan256_excl(int val, int* wsum, int& total_out) {
@@ -833,8 +837,8 @@ __global__ void __launch_bounds__(256) k_route_rdna23(const int* __restrict__ id
     }
 }
 
-// Exact FP32 grouped kernel (and generic Q8 fallback when q8_tile_e is null)
-template <bool DN, bool Q8 = false>
+// Exact FP32 grouped kernel (Q8 grouped path always uses k_grp_q8_unified via grouped_alloc's q8_tile_e)
+template <bool DN>
 __global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                  const int* __restrict__ perm, const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start,
                                                  const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const void* __restrict__ act,
@@ -856,8 +860,7 @@ __global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec
     for (int t = 0; t < kGNT; ++t) {
         pp[t] = t < cnt ? perm[start + t] : perm[start];
         const size_t idx_r = static_cast<size_t>(DN ? pp[t] : pp[t] / top_k);
-        if constexpr (Q8) ap[t] = static_cast<const Q8Blk*>(act) + idx_r * static_cast<size_t>(K >> 6);
-        else ap[t] = static_cast<const float*>(act) + idx_r * static_cast<size_t>(K);
+        ap[t] = static_cast<const float*>(act) + idx_r * static_cast<size_t>(K);
     }
     const int code = DN ? d.dn_code : d.gu_code;
     const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
@@ -870,7 +873,7 @@ __global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec
 #pragma unroll
         for (int r = 0; r < kGRB; ++r) rp[r] = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
         float acc[kGRB][kGNT];
-        row_dot<C, Q8, kGRB, kGNT>(rp, nsb, ap, cnt, lane, s_tab, acc);
+        row_dot<C, false, kGRB, kGNT, 1>(rp, nsb, ap, cnt, lane, s_tab, acc);
         if (lane == 0) {
 #pragma unroll
             for (int r = 0; r < kGRB; ++r)
@@ -911,6 +914,7 @@ __global__ void k_fwht128(const float* __restrict__ x, float* __restrict__ y, in
     *reinterpret_cast<float4*>(y + static_cast<size_t>(blk) * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
 }
 
+#ifdef Q4_DEBUG_KERNELS
 __global__ void __launch_bounds__(32) k_debug_decode(int code, const uint8_t* __restrict__ blocks, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
     __shared__ __align__(16) uint32_t s_tab[512];
     const int lane = threadIdx.x;
@@ -944,6 +948,7 @@ __global__ void __launch_bounds__(128) k_debug_dot(int code, const uint8_t* __re
         if (lane == 0 && row < rows) out[row] = acc[0][0];
     });
 }
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- host side: static device E8P/trit tables (0 cudaMalloc)
 std::mutex g_mu;
@@ -1030,6 +1035,11 @@ void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t 
 void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,
             const uint8_t* const* slab_ptrs) {
     (void) E;
+#if defined(STRATA_USE_HIP)
+    const dim3 grid4((2 * I + 31) / 32, N * top_k);
+    if (act_q8) k_gemv_ch4<false, true><<<grid4, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
+    else k_gemv_ch4<false, false><<<grid4, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
+#else
     if (halo_q4_is_gfx1103()) {
         const dim3 grid4((2 * I + 31) / 32, N * top_k);
         if (act_q8) k_gemv_ch4<false, true><<<grid4, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
@@ -1039,6 +1049,7 @@ void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
     const dim3 grid((2 * I + 4 * kRB - 1) / (4 * kRB), N * top_k);
     if (act_q8) k_gemv<false, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
     else k_gemv<false, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
+#endif
 }
 
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu, void* out, bool out_q8,
@@ -1050,6 +1061,11 @@ void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const 
 void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s,
             const uint8_t* const* slab_ptrs) {
     (void) E;
+#if defined(STRATA_USE_HIP)
+    const dim3 grid4((D + 31) / 32, N * top_k);
+    if (act_q8) k_gemv_ch4<true, true><<<grid4, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
+    else k_gemv_ch4<true, false><<<grid4, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
+#else
     if (halo_q4_is_gfx1103()) {
         const dim3 grid4((D + 31) / 32, N * top_k);
         if (act_q8) k_gemv_ch4<true, true><<<grid4, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
@@ -1059,12 +1075,24 @@ void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
     const dim3 grid((D + 4 * kRB - 1) / (4 * kRB), N * top_k);
     if (act_q8) k_gemv<true, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
     else k_gemv<true, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
+#endif
 }
 
-bool moe_experts_fused_ok(int top_k, int D, int I) { return top_k == 8 && I >= 128 && I <= 1024 && (I % 128) == 0 && (D & 255) == 0 && (I & 255) == 0; }
+bool moe_experts_fused_ok(int top_k, int D, int I) {
+#if defined(STRATA_USE_HIP)
+    (void)top_k; (void)D; (void)I;
+    return false;
+#else
+    return top_k == 8 && I >= 128 && I <= 1024 && (I % 128) == 0 && (D & 255) == 0 && (I & 255) == 0;
+#endif
+}
 
 void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int top_k, int D, int I, const float* act_in, float lim, bool post_silu, float* gu, float* ye, int* ctr,
                        const uint8_t* const* slab_ptrs, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    (void)sec4; (void)desc; (void)layer_base; (void)idx; (void)top_k; (void)D; (void)I; (void)act_in; (void)lim; (void)post_silu; (void)gu; (void)ye; (void)ctr; (void)slab_ptrs; (void)s;
+    std::abort();
+#else
     static std::atomic<int> sms[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -1078,6 +1106,7 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
     static const int mult = std::getenv("Q4_FUSED_BLK") ? std::atoi(std::getenv("Q4_FUSED_BLK")) : 4;
     const int blocks = std::min(units, mult * n);
     k_fused<<<blocks, nw * 32, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, act_in, lim, post_silu ? 1 : 0, gu, ye, ctr, slab_ptrs, e8p_dev());
+#endif
 }
 
 size_t grouped_act_q8_bytes(size_t max_x_elems) {
@@ -1213,7 +1242,7 @@ void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
     }
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
     const dim3 grid((2 * I + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
-    k_grouped<false, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
+    k_grouped<false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
 }
 
 void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye,
@@ -1227,7 +1256,7 @@ void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
     }
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
     const dim3 grid((D + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
-    k_grouped<true, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
+    k_grouped<true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
 }
 
 void grouped_gu_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const Q8Blk* x, float* gu,
@@ -1236,9 +1265,7 @@ void grouped_gu_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* de
         launch_grouped_q8_gfx11<false>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, I, x, gu, s);
         return;
     }
-    const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
-    const dim3 grid((2 * I + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
-    k_grouped<false, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
+    std::abort();
 }
 
 void grouped_dn_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const Q8Blk* act, float* ye,
@@ -1247,39 +1274,12 @@ void grouped_dn_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* de
         launch_grouped_q8_gfx11<true>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, I, act, ye, s);
         return;
     }
-    const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
-    const dim3 grid((D + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
-    k_grouped<true, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
+    std::abort();
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- host side of the tensor-core grouped kernels
 namespace {
-struct TcArgs {
-    const GroupWork* w;
-    const uint8_t* sec4;
-    const ExpertDesc* desc;
-    int layer_base;
-    const uint8_t* const* slab_ptrs;
-    int P, top_k, rows, K, I;
-    float* out;
-    unsigned mask;
-    cudaStream_t s;
-};
-
 #include "q4_moe_i8_host.inc"
-
-bool tc_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* out, int mode,
-           unsigned mask, cudaStream_t s) {
-    (void)mode;
-    if (w.tn == 0) return false;
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (g_pf_i8_moe > 0 && tc8_available(dev)) {
-        const int ns_moe = tc8_ns(g_pf_i8_moe);
-        return tc8_go(dn, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, out, ns_moe, mask, s);
-    }
-    return false;   // caller falls back to exact scalar k_grouped (all 8 codecs)
-}
 }  // namespace
 
 bool grouped_tc_available(int device) {
@@ -1305,6 +1305,7 @@ int g_pf_i8_dense = 0;
 int g_moe_unified_override = -1;
 
 namespace {
+#if !defined(STRATA_USE_HIP)
 template <int R>
 __global__ void __launch_bounds__(128) k_s8_rows_tok(const int8_t* __restrict__ q, const float* __restrict__ ep, int K, int N, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
     const int t = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
@@ -1337,6 +1338,7 @@ __global__ void __launch_bounds__(128) k_s8_rows_tok(const int8_t* __restrict__ 
         if (lane == 0) out[static_cast<size_t>(t) * out_stride + r] = v;
     }
 }
+#endif
 
 // Fixed-capacity stream workspace table (ZERO std::map heap allocs, ZERO post-seal cudaMalloc!).
 constexpr int kMaxDenseStreams = 4;
@@ -1487,26 +1489,15 @@ bool dense_reserve(size_t max_elems, size_t max_part_floats, int max_streams,
 // split_mode: 0 = normal split, 1 = reuse existing split in ws, 2 = fused FWHT-128 + split (FP32), 3 = fused FP16->FWHT-128 + split
 static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep,
                                 const void* x_in, int N, float* out, int out_stride, cudaStream_t s, int split_mode) {
-    if ((!W && !(code == 8 && qp && ep)) || (K & 255) || N < 1 || rows < 1) return false;
+    (void)qp; (void)ep;
+    if (!W || (K & 255) || N < 1 || rows < 1) return false;
     int dev = 0;
     cudaGetDevice(&dev);
-    if (rows <= 8 && split_mode == 0 && code == 8 && qp && ep && (!W || ::strata::core::q4_arch_flag("STRATA_Q4_PACK_S8"))) {
-        const unsigned blocks = static_cast<unsigned>((N + 3) / 4);
-        const float* xf = static_cast<const float*>(x_in);
-        switch (rows) {
-        case 1: k_s8_rows_tok<1><<<blocks, 128, 0, s>>>(qp, ep, K, N, xf, out, out_stride); break;
-        case 2: k_s8_rows_tok<2><<<blocks, 128, 0, s>>>(qp, ep, K, N, xf, out, out_stride); break;
-        case 3: k_s8_rows_tok<3><<<blocks, 128, 0, s>>>(qp, ep, K, N, xf, out, out_stride); break;
-        case 4: k_s8_rows_tok<4><<<blocks, 128, 0, s>>>(qp, ep, K, N, xf, out, out_stride); break;
-        default: k_s8_rows_tok<8><<<blocks, 128, 0, s>>>(qp, ep, K, N, xf, out, out_stride); break;
-        }
-        return true;
-    }
     if (g_pf_i8_dense <= 0) return false;
     const int halo_m = halo_q4_mode(dev);
     if (rows <= 8) {
         // Exact wire-direct FP32 small-row S8_K GEMM (e.g. hc_pre inject 4x8192): enabled on gfx1103 too (zero untracked allocs, zero 16x WMMA padding!).
-        if (W && split_mode == 0 && halo_m >= 1 && code == 8 && N >= 9) {
+        if (split_mode == 0 && halo_m >= 1 && code == 8 && N >= 9) {
             const unsigned blocks = static_cast<unsigned>((N + 3) / 4);
             const float* xf = static_cast<const float*>(x_in);
             switch (rows) {
@@ -1526,144 +1517,78 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
 
     const auto& rcfg = Q4RuntimeConfig::get();
     const int i8 = (halo_m == 2 && (rcfg.halo_pf_i8_ns == 1 || rcfg.halo_pf_i8_ns == 2)) ? rcfg.halo_pf_i8_ns : tc8_ns(g_pf_i8_dense);
+    // NS=2 (only entered under STRATA_HALO_Q4_EXACT=1) falls back cleanly to bit-exact FP32 gemv_sk.
+    if (i8 != 1 || !rcfg.dir_wire) return false;
 
     DenseWsH* ws = dense_ws_for_stream(s);
     const size_t elems = static_cast<size_t>(N) * static_cast<size_t>(K);
-    if (elems > ws->x_cap || !ws->x1 || (i8 >= 2 && !ws->x2) || !ws->xs) {
+    if (elems > ws->x_cap || !ws->x1 || !ws->xs) {
         std::lock_guard<std::mutex> lk(g_dw_mu);
-        if (!dense_ws_alloc_locked(*ws, elems, ws->part_cap ? ws->part_cap : moe_default_part_floats(), i8 >= 2)) return false;
+        if (!dense_ws_alloc_locked(*ws, elems, ws->part_cap ? ws->part_cap : moe_default_part_floats(), false)) return false;
     }
 
     if (split_mode == 1) {
         if (halo_m == 0) {
             const size_t n_groups = elems / 64;
             const unsigned blocks = static_cast<unsigned>((n_groups + 15) / 16);
-            if (i8 >= 2) k_split_act_i8<2><<<blocks, 256, 0, s>>>(static_cast<const float*>(x_in), n_groups, ws->x1, ws->x2, ws->xs);
-            else k_split_act_i8<1><<<blocks, 256, 0, s>>>(static_cast<const float*>(x_in), n_groups, ws->x1, ws->x2, ws->xs);
+            k_split_act_i8<1><<<blocks, 256, 0, s>>>(static_cast<const float*>(x_in), n_groups, ws->x1, nullptr, ws->xs);
         }
     } else if (split_mode == 2 || split_mode == 3) {
         const size_t n128 = elems / 128;
         const unsigned blocks = static_cast<unsigned>((n128 + 3) / 4);
-        if (split_mode == 3) {
-            if (i8 >= 2) k_halo_fwht_split_i8<true, 2><<<blocks, 128, 0, s>>>(x_in, n128, ws->x1, ws->x2, ws->xs);
-            else k_halo_fwht_split_i8<true, 1><<<blocks, 128, 0, s>>>(x_in, n128, ws->x1, ws->x2, ws->xs);
-        } else {
-            if (i8 >= 2) k_halo_fwht_split_i8<false, 2><<<blocks, 128, 0, s>>>(x_in, n128, ws->x1, ws->x2, ws->xs);
-            else k_halo_fwht_split_i8<false, 1><<<blocks, 128, 0, s>>>(x_in, n128, ws->x1, ws->x2, ws->xs);
-        }
+        if (split_mode == 3) k_halo_fwht_split_i8<true, 1><<<blocks, 128, 0, s>>>(x_in, n128, ws->x1, nullptr, ws->xs);
+        else k_halo_fwht_split_i8<false, 1><<<blocks, 128, 0, s>>>(x_in, n128, ws->x1, nullptr, ws->xs);
     } else {
         const size_t n_groups = elems / 64;
         const unsigned blocks = static_cast<unsigned>((n_groups + 15) / 16);
-        if (i8 >= 2) k_split_act_i8<2><<<blocks, 256, 0, s>>>(static_cast<const float*>(x_in), n_groups, ws->x1, ws->x2, ws->xs);
-        else k_split_act_i8<1><<<blocks, 256, 0, s>>>(static_cast<const float*>(x_in), n_groups, ws->x1, ws->x2, ws->xs);
+        k_split_act_i8<1><<<blocks, 256, 0, s>>>(static_cast<const float*>(x_in), n_groups, ws->x1, nullptr, ws->xs);
     }
 
     static const int use_dir = Q4RuntimeConfig::env_int("STRATA_Q4_PF_I8_DIR", 1);
-    if ((use_dir && N >= 2) || (!W && qp && ep)) {
+    if (use_dir && N >= 2) {
         const int nsb_d = K >> 8;
         const int nq = N >= 33 ? 4 : N >= 17 ? 2 : 1;
         const bool use_128 = rcfg.pf_i8_128;
-        const bool can_64x128 = (W && rcfg.dir_wire && i8 == 1 && use_128 && N >= 65 && rows >= 256);
-        if (W && rcfg.dir_wire) {
-            auto run_wire_slice = [&](int n_off, int n_len, int nq_s, bool is_64x128_s) {
-                const int blocks_s = is_64x128_s ? (((rows + 63) / 64) * ((n_len + 127) / 128))
-                                                  : (((rows + 127) / 128) * ((n_len + nq_s * 16 - 1) / (nq_s * 16)));
-                // On 12-CU (6-WGP) gfx1103, 32 blocks already fills 2.67 blocks/CU (~11 waves/CU); avoid wasteful split-K + k_sum_z DRAM round-trips on W.z (4096 rows = 32 blocks)!
-                const int z_target_s = halo_q4_is_gfx1103(dev) ? (is_64x128_s ? 24 : 32) : (halo_m == 2 ? 80 : 192);
-                int z_s = 1;
-                while (blocks_s * z_s < z_target_s && z_s < 8 && nsb_d % (z_s * 2) == 0 && nsb_d / (z_s * 2) >= 2) z_s *= 2;
-                float* out_s = out + static_cast<size_t>(n_off) * out_stride;
-                float* dst_s = out_s;
-                int stride_s = out_stride;
-                size_t zstride_s = 0;
+        const bool can_64x128 = (use_128 && N >= 65 && rows >= 256);
+        auto run_wire_slice = [&](int n_off, int n_len, int nq_s, bool is_64x128_s) {
+            const int blocks_s = is_64x128_s ? (((rows + 63) / 64) * ((n_len + 127) / 128))
+                                              : (((rows + 127) / 128) * ((n_len + nq_s * 16 - 1) / (nq_s * 16)));
+            // On 12-CU (6-WGP) gfx1103, 32 blocks already fills 2.67 blocks/CU (~11 waves/CU); avoid wasteful split-K + k_sum_z DRAM round-trips on W.z (4096 rows = 32 blocks)!
+            const int z_target_s = halo_q4_is_gfx1103(dev) ? (is_64x128_s ? 24 : 32) : (halo_m == 2 ? 80 : 192);
+            int z_s = 1;
+            while (blocks_s * z_s < z_target_s && z_s < 8 && nsb_d % (z_s * 2) == 0 && nsb_d / (z_s * 2) >= 2) z_s *= 2;
+            float* out_s = out + static_cast<size_t>(n_off) * out_stride;
+            float* dst_s = out_s;
+            int stride_s = out_stride;
+            size_t zstride_s = 0;
+            if (z_s > 1) {
+                size_t need = static_cast<size_t>(z_s) * n_len * rows;
+                if (need > ws->part_cap) {
+                    std::lock_guard<std::mutex> lk(g_dw_mu);
+                    if (!dense_ws_alloc_locked(*ws, ws->x_cap, need, false)) {
+                        while (z_s > 1 && static_cast<size_t>(z_s) * n_len * rows > ws->part_cap) z_s >>= 1;
+                    }
+                }
                 if (z_s > 1) {
-                    size_t need = static_cast<size_t>(z_s) * n_len * rows;
-                    if (need > ws->part_cap) {
-                        std::lock_guard<std::mutex> lk(g_dw_mu);
-                        if (!dense_ws_alloc_locked(*ws, ws->x_cap, need, i8 >= 2)) {
-                            while (z_s > 1 && static_cast<size_t>(z_s) * n_len * rows > ws->part_cap) z_s >>= 1;
-                        }
-                    }
-                    if (z_s > 1) {
-                        dst_s = ws->part;
-                        stride_s = rows;
-                        zstride_s = static_cast<size_t>(n_len) * rows;
-                    }
-                }
-                const int8_t* x1_s = ws->x1 + static_cast<size_t>(n_off) * K;
-                const int8_t* x2_s = ws->x2 ? (ws->x2 + static_cast<size_t>(n_off) * K) : nullptr;
-                const float* xs_s = ws->xs + static_cast<size_t>(n_off) * (K >> 6);
-                if (i8 >= 2) dir_wire_code<2>(code, nq_s, W, rows, K, n_len, x1_s, x2_s, xs_s, dst_s, stride_s, zstride_s, z_s, s, is_64x128_s);
-                else dir_wire_code<1>(code, nq_s, W, rows, K, n_len, x1_s, x2_s, xs_s, dst_s, stride_s, zstride_s, z_s, s, is_64x128_s);
-                if (z_s > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(n_len) * rows + 255) / 256), 256, 0, s>>>(ws->part, z_s, zstride_s, n_len, rows, out_s, out_stride);
-            };
-            const int n_rem = N & 127;
-            if (can_64x128 && N > 128 && n_rem > 0 && n_rem <= 64) {
-                const int n_main = N - n_rem;
-                const int nq_rem = (n_rem >= 33) ? 4 : (n_rem >= 17) ? 2 : 1;
-                run_wire_slice(0, n_main, 4, true);
-                run_wire_slice(n_main, n_rem, nq_rem, false);
-            } else {
-                run_wire_slice(0, N, nq, can_64x128);
-            }
-            return true;
-        }
-        const int blocks = ((rows + 127) / 128) * ((N + nq * 16 - 1) / (nq * 16));
-        const int z_target = halo_q4_is_gfx1103(dev) ? 36 : (halo_m == 2 ? 80 : 192);
-        int z = 1;
-        while (blocks * z < z_target && z < 8 && nsb_d % (z * 2) == 0 && nsb_d / (z * 2) >= 2) z *= 2;
-        float* dst_d = out;
-        int stride_d = out_stride;
-        size_t zstride_d = 0;
-        if (z > 1) {
-            size_t need = static_cast<size_t>(z) * N * rows;
-            if (need > ws->part_cap) {
-                std::lock_guard<std::mutex> lk(g_dw_mu);
-                if (!dense_ws_alloc_locked(*ws, ws->x_cap, need, i8 >= 2)) {
-                    while (z > 1 && static_cast<size_t>(z) * N * rows > ws->part_cap) z >>= 1;
+                    dst_s = ws->part;
+                    stride_s = rows;
+                    zstride_s = static_cast<size_t>(n_len) * rows;
                 }
             }
-            if (z > 1) {
-                dst_d = ws->part;
-                stride_d = rows;
-                zstride_d = static_cast<size_t>(N) * rows;
-            }
+            const int8_t* x1_s = ws->x1 + static_cast<size_t>(n_off) * K;
+            const float* xs_s = ws->xs + static_cast<size_t>(n_off) * (K >> 6);
+            dir_wire_code<1>(code, nq_s, W, rows, K, n_len, x1_s, nullptr, xs_s, dst_s, stride_s, zstride_s, z_s, s, is_64x128_s);
+            if (z_s > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(n_len) * rows + 255) / 256), 256, 0, s>>>(ws->part, z_s, zstride_s, n_len, rows, out_s, out_stride);
+        };
+        const int n_rem = N & 127;
+        if (can_64x128 && N > 128 && n_rem > 0 && n_rem <= 64) {
+            const int n_main = N - n_rem;
+            const int nq_rem = (n_rem >= 33) ? 4 : (n_rem >= 17) ? 2 : 1;
+            run_wire_slice(0, n_main, 4, true);
+            run_wire_slice(n_main, n_rem, nq_rem, false);
+        } else {
+            run_wire_slice(0, N, nq, can_64x128);
         }
-        const int8_t* q = qp;
-        const float* e = ep;
-        if (!q || !e) {
-            const size_t nq_b = static_cast<size_t>(rows) * K, ne = static_cast<size_t>(rows) * (K >> 6);
-            if (nq_b > ws->dq_cap) {
-                moe_scratch_free(ws->dq, ws->dq_from_pool);
-                ws->dq = static_cast<int8_t*>(moe_scratch_alloc(nq_b, "moe_dense_dq", ws->dq_from_pool));
-                ws->dq_cap = ws->dq ? nq_b : 0;
-                if (!ws->dq) return false;
-            }
-            if (ne > ws->de_cap) {
-                moe_scratch_free(ws->de, ws->de_from_pool);
-                ws->de = static_cast<float*>(moe_scratch_alloc(ne * sizeof(float), "moe_dense_de", ws->de_from_pool));
-                ws->de_cap = ws->de ? ne : 0;
-                if (!ws->de) return false;
-            }
-            const int nsb = K >> 8;
-            auto launch_dec = [&](auto cc) {
-                constexpr int C = decltype(cc)::value;
-                k_i8_decq<C><<<static_cast<unsigned>((static_cast<size_t>(rows) * nsb * 32 + 255) / 256), 256, 0, s>>>(W, rows, nsb, ws->dq);
-                k_i8_deceff<C><<<static_cast<unsigned>((static_cast<size_t>(rows) * nsb * 4 + 255) / 256), 256, 0, s>>>(W, rows, nsb, ws->de);
-            };
-            switch (code) {
-            case 3: launch_dec(std::integral_constant<int, 3>()); break;
-            case 4: launch_dec(std::integral_constant<int, 4>()); break;
-            case 5: launch_dec(std::integral_constant<int, 5>()); break;
-            case 6: launch_dec(std::integral_constant<int, 6>()); break;
-            default: launch_dec(std::integral_constant<int, 8>()); break;
-            }
-            q = ws->dq;
-            e = ws->de;
-        }
-        if (i8 >= 2) dir_nq_packed<2>(nq, q, e, rows, K, N, ws->x1, ws->x2, ws->xs, dst_d, stride_d, zstride_d, z, s);
-        else dir_nq_packed<1>(nq, q, e, rows, K, N, ws->x1, ws->x2, ws->xs, dst_d, stride_d, zstride_d, z, s);
-        if (z > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, z, zstride_d, N, rows, out, out_stride);
         return true;
     }
 
@@ -1712,43 +1637,29 @@ void dense_release() {
 }
 
 void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
-    static const int force = std::getenv("STRATA_Q4_TC_TN") ? std::atoi(std::getenv("STRATA_Q4_TC_TN")) : 0;
-    const int avg = P / std::max(1, w.n_exp);
-    const int auto_tn = avg >= 24 ? 64 : avg >= 10 ? 32 : 16;
-    w.tn = (force == 16 || force == 32 || force == 64) ? force : auto_tn;
+    w.tn = kGNT;
     w.use_code_lists = false;
     for (int i = 0; i < 18; ++i) w.h_code_ntiles[i] = -1;
-    if (w.n_exp <= 256) {
-        k_route_rdna23<<<1, 256, 0, s>>>(idx, P, w.n_exp, nullptr, 0, nullptr, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles,
-                                         nullptr, nullptr, 0, nullptr, nullptr, w.tn);
-    } else {
-        k_route<<<1, 1024, sizeof(int) * 2 * w.n_exp, s>>>(idx, P, w.n_exp, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, w.tn,
-                                                           nullptr, nullptr, nullptr, nullptr);
-    }
+    grouped_route(w, idx, P, s);
 }
 
 void grouped_tc_route_rdna23(GroupWork& w, const int* idx, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, cudaStream_t s) {
-    static const int force = std::getenv("STRATA_Q4_TC_TN") ? std::atoi(std::getenv("STRATA_Q4_TC_TN")) : 0;
-    const int avg = P / std::max(1, w.n_exp);
-    w.tn = (force == 16 || force == 32 || force == 64) ? force : avg >= 24 ? 64 : avg >= 10 ? 32 : 16;
-    if (w.n_exp > 256 || !desc || !w.code_tile_e || !w.code_ntiles) {
-        grouped_tc_route(w, idx, P, s);
-        return;
-    }
-    w.use_code_lists = true;
-    for (int i = 0; i < 18; ++i) w.h_code_ntiles[i] = -1;
-    k_route_rdna23<<<1, 256, 0, s>>>(idx, P, w.n_exp, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles,
-                                     w.code_tile_e, w.code_tile_j, w.code_stride, w.code_ntiles, w.code_cursor, w.tn);
+    (void)desc; (void)layer_base; (void)slab_ptrs;
+    grouped_tc_route(w, idx, P, s);
 }
 
 bool grouped_tc_gu(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, int mode,
                    unsigned code_mask, cudaStream_t s) {
-    return tc_go(false, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, gu, mode, code_mask, s);
+    (void)mode; (void)code_mask;
+    grouped_gu(w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, gu, s);
+    return true;
 }
 
 bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, int mode,
                    unsigned code_mask, cudaStream_t s) {
-    return tc_go(true, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, mode, code_mask, s);
+    (void)mode; (void)code_mask;
+    grouped_dn(w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, s);
+    return true;
 }
 
 bool grouped_tc_moe_v3_bf16(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs,
@@ -1782,12 +1693,28 @@ bool dense_gemm_gdn_in_fused(const uint8_t*, int, int, const uint8_t*, int, int,
 }
 
 namespace debug {
-void div255_all(float* out256, cudaStream_t s) { k_div255<<<1, 256, 0, s>>>(out256); }
-void decode_sb(int code, const uint8_t* blocks, int n_sb, float* out, cudaStream_t s) { k_debug_decode<<<n_sb, 32, 0, s>>>(code, blocks, out, e8p_dev()); }
+void div255_all(float* out256, cudaStream_t s) {
+#ifdef Q4_DEBUG_KERNELS
+    k_div255<<<1, 256, 0, s>>>(out256);
+#else
+    (void)out256; (void)s;
+#endif
+}
+void decode_sb(int code, const uint8_t* blocks, int n_sb, float* out, cudaStream_t s) {
+#ifdef Q4_DEBUG_KERNELS
+    k_debug_decode<<<n_sb, 32, 0, s>>>(code, blocks, out, e8p_dev());
+#else
+    (void)code; (void)blocks; (void)n_sb; (void)out; (void)s;
+#endif
+}
 void dot_rows(int code, const uint8_t* W, int rows, int K, const float* x, const Q8Blk* q8, float* out, cudaStream_t s) {
+#ifdef Q4_DEBUG_KERNELS
     const int grid = (rows + 3) / 4;
     if (q8) k_debug_dot<true><<<grid, 128, 0, s>>>(code, W, rows, K, q8, out, e8p_dev());
     else k_debug_dot<false><<<grid, 128, 0, s>>>(code, W, rows, K, x, out, e8p_dev());
+#else
+    (void)code; (void)W; (void)rows; (void)K; (void)x; (void)q8; (void)out; (void)s;
+#endif
 }
 }  // namespace debug
 
