@@ -64,4 +64,34 @@ void ple_hist_tree_commit(const float* gvn, float* hist, float* scratch, const i
 // On-device Eagle-2 tree acceptance walk from root slot 0: writes winning slot path d_path_slots[0..*d_keep-1], *d_keep (1..N), and *d_bonus_tok
 void spec_accept_tree(const int* am, const int* ids, const int* d_primary, const int* d_secondary, int N, int* d_path_slots, int* d_keep, int* d_bonus_tok, cudaStream_t s);
 
+// ---- Dynamic Tree16 (M <= 16) k-ary accept, winning-path refresh gather, batched MTP top-4+entropy, and ridx capture
+// General k-ary greedy tree acceptance using d_parent[16]: walks from root 0 along children matching am[cur].
+void spec_accept_tree_kary(const int* am, const int* ids, const int* d_parent, int N, int* d_win_slots, int* d_keep, int* d_bonus_tok, cudaStream_t s);
+// Winning-path MTP refresh ids: out[i] = (i < keep-1) ? win_ids[win_slots[i+1]] : (i == keep-1 ? bonus_tok : 0)
+void build_refresh_tree_ids(const int* win_ids, const int* d_bonus_tok, const int* d_win_slots, const int* keep, int n, int* out_ids, cudaStream_t s);
+// Gather contiguous [n][width] rows along d_win_slots[min(i, *keep-1)] into dst
+void gather_rows_by_slots(const float* src, const int* d_win_slots, const int* keep, int n, int width, float* dst, cudaStream_t s);
+// Select single winning leaf row d_win_slots[clamp(*keep-1, 0, n-1)] of width floats into dst
+void select_slot_row(const float* src, const int* d_win_slots, const int* keep, int n, int width, float* dst, cudaStream_t s);
+// Gather [B][width] rows for batched MTP frontier drafting: dst[i] = src[d_parent_slots[i]]
+void gather_batch_rows(const float* src, const int* d_parent_slots, int B, int width, float* dst, cudaStream_t s);
+// Scatter [B][width] rows after batched MTP frontier drafting: dst[d_dst_slots[i]] = src[i]
+void scatter_batch_rows(const float* src, const int* d_dst_slots, int B, int width, float* dst, cudaStream_t s);
+
+// Single-pass batched (B <= 4) draft-head top-4 ids/logits/probs + exact Shannon entropy H (48 B POD per row)
+struct MtpDraftTop4Dev {
+    int32_t ids[4];
+    float logits[4];
+    float probs[4];
+    float entropy;
+    float lse;
+    int32_t count;
+    int32_t pad;
+};
+void mtp_top4_prob_entropy(const float* logits, const int* screen_ids, int B, int V, MtpDraftTop4Dev* out, cudaStream_t s);
+
+// Compact routed expert IDs (0..255) for ExpertCostModel::on_commit_ridx (5 KiB total for 16 x 40 x 8)
+void pack_layer_ridx_u8(const int32_t* ridx, uint8_t* dst, int N, int top_k, int il, int n_layers, cudaStream_t s);
+void gather_commit_ridx_u8(const uint8_t* src, const int32_t* d_win_slots, const int32_t* keep, int max_n, int stride_bytes, uint8_t* dst, cudaStream_t s);
+
 }  // namespace strata::q4lite::gpu

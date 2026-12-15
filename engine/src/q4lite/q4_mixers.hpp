@@ -80,9 +80,9 @@ public:
     virtual bool attn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)n; (void)y; (void)s; err = "windows: not supported"; return false; }
     virtual bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) { (void)n; (void)keep_dev; (void)s; err = "windows: not supported"; return false; }
     virtual void window_committed(int pos0, int n_keep) { (void)pos0; (void)n_keep; }
-    // Blackwell Stage 9: graph-capturable m<=16 tree verify + commit (100% greedy bit-identical to T=1)
-    virtual bool set_window_tree_dev(const int32_t* pos0_dev, const int32_t* d_depth, int n, cudaStream_t s, std::string& err) {
-        (void)pos0_dev; (void)d_depth; (void)n; (void)s; err = "tree windows: not supported"; return false;
+    // Blackwell Stage 9 / Dynamic Tree16: graph-capturable m<=16 tree verify + commit (100% bit-exact to T=1)
+    virtual bool set_window_tree_dev(const int32_t* pos0_dev, const int32_t* d_depth, int n, cudaStream_t s, std::string& err, int pos0_host = -1) {
+        (void)pos0_dev; (void)d_depth; (void)n; (void)s; (void)pos0_host; err = "tree windows: not supported"; return false;
     }
     virtual bool gdn_window_tree(int il, const float* x, const float* xr, int n, const int32_t* d_parent, const int32_t* d_gdn_save, const int32_t* d_gdn_load, float* y, cudaStream_t s, std::string& err) {
         (void)il; (void)x; (void)xr; (void)n; (void)d_parent; (void)d_gdn_save; (void)d_gdn_load; (void)y; (void)s; err = "tree windows: not supported"; return false;

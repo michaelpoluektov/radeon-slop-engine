@@ -298,6 +298,235 @@ __global__ void accept_tree_kernel(const int* __restrict__ am, const int* __rest
     *keep = k;
     if (bonus_tok) *bonus_tok = am[cur];
 }
+__global__ void ple_hist_keep_tree_inplace_kernel(const float* __restrict__ gvn, float* __restrict__ hist,
+                                                  const int* __restrict__ d_win_slots, const int* __restrict__ keep, int ch, int H) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    const int kp = *keep;
+    float* hc = hist + static_cast<size_t>(c) * H;
+    float nh[16];
+    for (int k = 0; k < H; ++k) {
+        const int p = kp + k - H;
+        nh[k] = p >= 0 ? gvn[static_cast<size_t>(d_win_slots[p]) * ch + c] : hc[H + p];
+    }
+    for (int k = 0; k < H; ++k) hc[k] = nh[k];
+}
+
+__global__ void accept_tree_kary_kernel(const int* __restrict__ am, const int* __restrict__ ids,
+                                        const int* __restrict__ d_parent, int N,
+                                        int* __restrict__ win_slots, int* __restrict__ keep, int* __restrict__ bonus_tok) {
+    if (threadIdx.x != 0) return;
+    int cur = 0, k = 1;
+    win_slots[0] = 0;
+    while (k < N) {
+        const int pred = am[cur];
+        int match = -1;
+        for (int v = cur + 1; v < N; ++v) {
+            if (d_parent[v] == cur && ids[v] == pred) { match = v; break; }
+        }
+        if (match < 0) break;
+        cur = match;
+        win_slots[k++] = cur;
+    }
+    *keep = k;
+    if (bonus_tok) *bonus_tok = am[cur];
+}
+
+__global__ void build_refresh_tree_ids_kernel(const int* __restrict__ win_ids, const int* __restrict__ bonus_tok,
+                                              const int* __restrict__ win_slots, const int* __restrict__ keep,
+                                              int n, int* __restrict__ out_ids) {
+    const int i = threadIdx.x;
+    if (i >= n) return;
+    const int k = *keep;
+    if (i + 1 < k) out_ids[i] = win_ids[win_slots[i + 1]];
+    else if (i + 1 == k) out_ids[i] = *bonus_tok;
+    else out_ids[i] = 0;
+}
+
+__global__ void gather_rows_by_slots_kernel(const float* __restrict__ src, const int* __restrict__ win_slots,
+                                            const int* __restrict__ keep, int n, int width, float* __restrict__ dst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    if (i >= width || row >= n) return;
+    const int k = max(1, min(*keep, n));
+    const int s = win_slots[min(row, k - 1)];
+    dst[static_cast<size_t>(row) * width + i] = src[static_cast<size_t>(s) * width + i];
+}
+
+__global__ void select_slot_row_kernel(const float* __restrict__ src, const int* __restrict__ win_slots,
+                                       const int* __restrict__ keep, int n, int width, float* __restrict__ dst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) return;
+    const int k = max(1, min(*keep, n));
+    const int s = win_slots[k - 1];
+    dst[i] = src[static_cast<size_t>(s) * width + i];
+}
+
+__global__ void gather_batch_rows_kernel(const float* __restrict__ src, const int* __restrict__ slots,
+                                         int B, int width, float* __restrict__ dst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = blockIdx.y;
+    if (i >= width || b >= B) return;
+    const int s = slots[b];
+    dst[static_cast<size_t>(b) * width + i] = src[static_cast<size_t>(s) * width + i];
+}
+
+__global__ void scatter_batch_rows_kernel(const float* __restrict__ src, const int* __restrict__ slots,
+                                          int B, int width, float* __restrict__ dst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = blockIdx.y;
+    if (i >= width || b >= B) return;
+    const int s = slots[b];
+    dst[static_cast<size_t>(s) * width + i] = src[static_cast<size_t>(b) * width + i];
+}
+
+__device__ __forceinline__ bool top4_better(float av, int ai, float bv, int bi) {
+    return av > bv || (av == bv && ai < bi);
+}
+
+__device__ __forceinline__ void top4_insert(float v[4], int id[4], float x, int ix) {
+    if (ix < 0) return;
+    // Skip duplicate ids when merging across lanes
+#pragma unroll
+    for (int k = 0; k < 4; ++k) if (id[k] == ix) return;
+    if (!top4_better(x, ix, v[3], id[3])) return;
+    int pos = 3;
+    while (pos > 0 && top4_better(x, ix, v[pos - 1], id[pos - 1])) {
+        v[pos] = v[pos - 1];
+        id[pos] = id[pos - 1];
+        --pos;
+    }
+    v[pos] = x;
+    id[pos] = ix;
+}
+
+__global__ void __launch_bounds__(256)
+k_mtp_top4_prob_entropy(const float* __restrict__ logits, const int* __restrict__ screen_ids,
+                        int V, MtpDraftTop4Dev* __restrict__ out) {
+    __shared__ float s_v[8][4];
+    __shared__ int s_id[8][4];
+    __shared__ float s_esum[8];
+    __shared__ float s_xsum[8];
+    __shared__ float s_max;
+
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const bool mask_nul = (screen_ids != nullptr);
+    const float* lg = logits + static_cast<size_t>(row) * V;
+
+    float tv[4] = {-3.0e38f, -3.0e38f, -3.0e38f, -3.0e38f};
+    int ti[4] = {-1, -1, -1, -1};
+    for (int r = tid; r < V; r += 256) {
+        const int tok = screen_ids ? screen_ids[r] : r;
+        if (mask_nul && tok == 188) continue;
+        const float x = lg[r];
+        if (top4_better(x, tok, tv[3], ti[3])) {
+            int pos = 3;
+            while (pos > 0 && top4_better(x, tok, tv[pos - 1], ti[pos - 1])) {
+                tv[pos] = tv[pos - 1];
+                ti[pos] = ti[pos - 1];
+                --pos;
+            }
+            tv[pos] = x;
+            ti[pos] = tok;
+        }
+    }
+    // Warp merge of top-4
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float ov = __shfl_xor_sync(0xffffffffu, tv[k], off);
+            const int oi = __shfl_xor_sync(0xffffffffu, ti[k], off);
+            top4_insert(tv, ti, ov, oi);
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { s_v[warp][k] = tv[k]; s_id[warp][k] = ti[k]; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float gv[4] = {-3.0e38f, -3.0e38f, -3.0e38f, -3.0e38f};
+        int gi[4] = {-1, -1, -1, -1};
+        for (int w = 0; w < 8; ++w) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) top4_insert(gv, gi, s_v[w][k], s_id[w][k]);
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { s_v[0][k] = gv[k]; s_id[0][k] = gi[k]; }
+        s_max = gv[0];
+    }
+    __syncthreads();
+
+    const float mval = s_max;
+    float es = 0.0f, xs = 0.0f;
+    for (int r = tid; r < V; r += 256) {
+        const int tok = screen_ids ? screen_ids[r] : r;
+        if (mask_nul && tok == 188) continue;
+        const float dx = lg[r] - mval;
+        const float ex = __expf(dx);
+        es += ex;
+        xs += dx * ex;
+    }
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        es += __shfl_xor_sync(0xffffffffu, es, off);
+        xs += __shfl_xor_sync(0xffffffffu, xs, off);
+    }
+    if (lane == 0) { s_esum[warp] = es; s_xsum[warp] = xs; }
+    __syncthreads();
+
+    if (tid == 0) {
+        float tot_e = 0.0f, tot_x = 0.0f;
+        for (int w = 0; w < 8; ++w) { tot_e += s_esum[w]; tot_x += s_xsum[w]; }
+        MtpDraftTop4Dev res{};
+        const float inv_e = tot_e > 0.0f ? (1.0f / tot_e) : 0.0f;
+        int cnt = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            res.ids[k] = s_id[0][k];
+            res.logits[k] = s_v[0][k];
+            if (s_id[0][k] >= 0) {
+                res.probs[k] = __expf(s_v[0][k] - mval) * inv_e;
+                ++cnt;
+            } else {
+                res.probs[k] = 0.0f;
+            }
+        }
+        const float log_e = tot_e > 0.0f ? logf(tot_e) : 0.0f;
+        res.entropy = fmaxf(0.0f, log_e - tot_x * inv_e);
+        res.lse = mval + log_e;
+        res.count = cnt;
+        res.pad = 0;
+        out[row] = res;
+    }
+}
+
+__global__ void pack_layer_ridx_u8_kernel(const int32_t* __restrict__ ridx, uint8_t* __restrict__ dst,
+                                          int N, int top_k, int il, int n_layers) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tot = N * top_k;
+    if (i >= tot) return;
+    const int t = i / top_k;
+    const int k = i - t * top_k;
+    dst[(t * n_layers + il) * top_k + k] = static_cast<uint8_t>(ridx[i] & 255);
+}
+
+__global__ void gather_commit_ridx_u8_kernel(const uint8_t* __restrict__ src, const int32_t* __restrict__ win_slots,
+                                             const int32_t* __restrict__ keep, int max_n, int stride_bytes,
+                                             uint8_t* __restrict__ dst) {
+    const int k = max(0, min(*keep, max_n));
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= k * stride_bytes) return;
+    const int t = i / stride_bytes;
+    const int b = i - t * stride_bytes;
+    const int slot = win_slots ? win_slots[t] : t;
+    dst[i] = src[slot * stride_bytes + b];
+}
+
 }  // namespace
 
 void tail_prep(const int* win, const int* am, const int* keep, const float* R, int N, int T, int HD, const int* p0, int* ids_out, float* R_out, int* aux, cudaStream_t s) {
@@ -322,6 +551,10 @@ void ple_conv_only_tree(float* h, const float* gv, const float* gvn, const float
 }
 void ple_hist_commit_tree(const float* gvn, float* hist, float* scratch, const int* d_win_slots, const int* keep, int ch, int K, int dil, cudaStream_t s) {
     const int H = (K - 1) * dil;
+    if (H > 0 && H <= 16) {
+        ple_hist_keep_tree_inplace_kernel<<<(ch + 255) / 256, 256, 0, s>>>(gvn, hist, d_win_slots, keep, ch, H);
+        return;
+    }
     ple_hist_keep_tree_kernel<<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist, scratch, d_win_slots, keep, ch, H);
     cudaMemcpyAsync(hist, scratch, static_cast<size_t>(ch) * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
 }
@@ -392,6 +625,44 @@ void ple_hist_tree_commit(const float* gvn, float* hist, float* scratch, const i
 
 void spec_accept_tree(const int* am, const int* ids, const int* d_primary, const int* d_secondary, int N, int* d_path_slots, int* d_keep, int* d_bonus_tok, cudaStream_t s) {
     accept_tree_kernel<<<1, 32, 0, s>>>(am, ids, d_primary, d_secondary, N, d_path_slots, d_keep, d_bonus_tok);
+}
+
+void spec_accept_tree_kary(const int* am, const int* ids, const int* d_parent, int N, int* d_win_slots, int* d_keep, int* d_bonus_tok, cudaStream_t s) {
+    accept_tree_kary_kernel<<<1, 32, 0, s>>>(am, ids, d_parent, N, d_win_slots, d_keep, d_bonus_tok);
+}
+
+void build_refresh_tree_ids(const int* win_ids, const int* d_bonus_tok, const int* d_win_slots, const int* keep, int n, int* out_ids, cudaStream_t s) {
+    build_refresh_tree_ids_kernel<<<1, 32, 0, s>>>(win_ids, d_bonus_tok, d_win_slots, keep, n, out_ids);
+}
+
+void gather_rows_by_slots(const float* src, const int* d_win_slots, const int* keep, int n, int width, float* dst, cudaStream_t s) {
+    gather_rows_by_slots_kernel<<<dim3((width + 255) / 256, n), 256, 0, s>>>(src, d_win_slots, keep, n, width, dst);
+}
+
+void select_slot_row(const float* src, const int* d_win_slots, const int* keep, int n, int width, float* dst, cudaStream_t s) {
+    select_slot_row_kernel<<<(width + 255) / 256, 256, 0, s>>>(src, d_win_slots, keep, n, width, dst);
+}
+
+void gather_batch_rows(const float* src, const int* d_parent_slots, int B, int width, float* dst, cudaStream_t s) {
+    gather_batch_rows_kernel<<<dim3((width + 255) / 256, B), 256, 0, s>>>(src, d_parent_slots, B, width, dst);
+}
+
+void scatter_batch_rows(const float* src, const int* d_dst_slots, int B, int width, float* dst, cudaStream_t s) {
+    scatter_batch_rows_kernel<<<dim3((width + 255) / 256, B), 256, 0, s>>>(src, d_dst_slots, B, width, dst);
+}
+
+void mtp_top4_prob_entropy(const float* logits, const int* screen_ids, int B, int V, MtpDraftTop4Dev* out, cudaStream_t s) {
+    k_mtp_top4_prob_entropy<<<static_cast<unsigned>(B), 256, 0, s>>>(logits, screen_ids, V, out);
+}
+
+void pack_layer_ridx_u8(const int32_t* ridx, uint8_t* dst, int N, int top_k, int il, int n_layers, cudaStream_t s) {
+    const int tot = N * top_k;
+    pack_layer_ridx_u8_kernel<<<(tot + 127) / 128, 128, 0, s>>>(ridx, dst, N, top_k, il, n_layers);
+}
+
+void gather_commit_ridx_u8(const uint8_t* src, const int32_t* d_win_slots, const int32_t* keep, int max_n, int stride_bytes, uint8_t* dst, cudaStream_t s) {
+    const int tot = max_n * stride_bytes;
+    gather_commit_ridx_u8_kernel<<<(tot + 255) / 256, 256, 0, s>>>(src, d_win_slots, keep, max_n, stride_bytes, dst);
 }
 
 }  // namespace strata::q4lite::gpu

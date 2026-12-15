@@ -109,6 +109,21 @@ public:
     bool spec_logits(float* host, int N, std::string& err);                  // blocking: the N x V logits of the sampling window
     bool spec_commit_keep(int keep, int next_tok, std::string& err);       // commit graph with the host's accepted count (keep in 1..N, next_tok: the token that follows the kept rows)
     bool spec_commit_dev(std::string& err);                                // commit graph when d_keep and d_argmax[keep - 1] were already written on device
+    // ---- Dynamic Tree16 (M <= 16) graph-based speculative verify & commit (100% bit-exact along every root-to-leaf path)
+    bool spec_launch_tree(const int* ids, const int* parent, const int* depth,
+                          const int* gdn_save, const int* gdn_load, const int* anc256,
+                          int N, std::string& err, bool sample = false);
+    bool spec_commit_tree_dev(std::string& err);                           // commit tree graph when d_win_slots, d_keep, d_bonus_tok were written on device
+    void spec_finish_tree(const int* win_slots, int keep);
+    struct TreeDev { const int* parent; const int* depth; const int* anc; int* win_slots; int* bonus_tok; };
+    TreeDev tree_dev() const;
+    // ExpertCostModel TierC_Full_Lazy online ridx capture (5 KiB pinned HostControl D2H per verified window; 0 overhead when off)
+    void set_capture_win_ridx(bool on);
+    bool capture_win_ridx() const;
+    const uint8_t* commit_ridx_host() const;
+    // P4 incremental O_DIRECT PLE prefetch during MTP drafting (non-blocking, zero alloc)
+    void prefetch_ple_node(const int32_t* tree_toks, const int32_t* tree_parent, int slot_idx);
+    void wait_ple_prefetches();
     const float* logits_dev() const;                                       // device [N][V] logits of the open window
     int* keep_dev();
     int* argmax_dev();

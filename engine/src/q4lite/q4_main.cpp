@@ -67,6 +67,11 @@ struct Opts {
     int mtp_tail = 0;                   // --mtp-tail T: drafter refresh of the last T kept rows only
     int lookup = 0, lookup_max_t = 16, num_digit0 = -1;   // --lookup N (suffix lookup min match, 0 = off), --lookup-max-t T, --num-draft DIGIT0 (numeric progression drafter)
     bool lookup_set = false;
+    int mtp_dynamic = -1;               // --mtp-dynamic / --no-mtp-dynamic (env STRATA_MTP_DYNAMIC; default ON when --mtp without explicit --spec/--mtp-conf)
+    int mtp_tree = -1;                  // --mtp-tree / --no-mtp-tree (env STRATA_MTP_TREE; default OFF, opt-in)
+    int mtp_max_n = -1;                 // --mtp-max-n N (2..16; default 16 when dynamic)
+    std::string mtp_expert_model;       // --mtp-expert-model auto|tierc|tierb|tiera|uniform
+    bool tree_selftest = false;         // --tree-selftest: GPU bit-exact 12-node tree verify + commit parity check
     // pictures (q4_vision.hpp): --vision Vision.strata; loaded on demand and released when idle
     std::string vision, vision_device = "auto", encode_image;
     long long vision_max_pixels = 0;    // --vision-max-pixels N (default budget 1024 picture tokens = 1,048,576 pixels)
@@ -176,6 +181,13 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--num-draft") o.num_digit0 = std::atoi(next());
         else if (a == "--mtp-screen") o.mtp_screen = 1;
         else if (a == "--no-mtp-screen") o.mtp_screen = 0;
+        else if (a == "--mtp-dynamic") o.mtp_dynamic = 1;
+        else if (a == "--no-mtp-dynamic") o.mtp_dynamic = 0;
+        else if (a == "--mtp-tree") o.mtp_tree = 1;
+        else if (a == "--no-mtp-tree") o.mtp_tree = 0;
+        else if (a == "--mtp-max-n") o.mtp_max_n = std::atoi(next());
+        else if (a == "--mtp-expert-model") o.mtp_expert_model = next();
+        else if (a == "--tree-selftest") o.tree_selftest = true;
         else if (a == "--temp") o.temp = static_cast<float>(std::atof(next()));
         else if (a == "--top-p") o.top_p = static_cast<float>(std::atof(next()));
         else if (a == "--top-k") o.top_k = std::atoi(next());
@@ -262,7 +274,7 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, o)) return 2;
     if (o.qsa_lsa) strata::kernels::qsa_ward_lsa_set(true);
     if (!o.mtp.empty() && o.vram_reserve_mb < 1000) o.vram_reserve_mb = 1000;
-    if (o.serve && !o.mtp.empty() && o.spec > 0) {
+    if ((o.serve && !o.mtp.empty() && (o.spec > 0 || o.mtp_dynamic == 1)) || o.mtp_dynamic == 1 || o.tree_selftest) {
         setenv("STRATA_Q4_GRAPH", "1", 0);
         if (!strata::core::q4_arch_enabled()) setenv("STRATA_Q4_ONE_STREAM", "1", 0);
     }
@@ -470,7 +482,7 @@ int main(int argc, char** argv) {
     eo.slots = slots_asked;
     if (slots_asked > 1 && eo.logits_rows < slots_asked) eo.logits_rows = std::max(16, slots_asked);
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
-    eo.enable_verify = !o.mtp.empty() || !o.bench_win.empty() || o.lookup > 0 || o.num_digit0 >= 0;
+    eo.enable_verify = !o.mtp.empty() || !o.bench_win.empty() || o.lookup > 0 || o.num_digit0 >= 0 || o.tree_selftest;
     {
         // Reserve deferred Section 4 experts + reserve_mb so StrixRadixPagedArena never starves resident experts on large custom checkpoints.
         uint64_t exp_res = f.section_bytes(4);
@@ -572,6 +584,55 @@ int main(int argc, char** argv) {
         std::printf("%s\n", mtp.report().c_str());
         if (global_pool().active()) std::fprintf(stderr, "%s\n", eng.format_mem_stats().c_str());
     }
+    auto env_flag = [](const char* k, bool def) -> bool {
+        const char* v = std::getenv(k);
+        if (!v || !v[0]) return def;
+        return v[0] != '0' && v[0] != 'f' && v[0] != 'F' && v[0] != 'n' && v[0] != 'N';
+    };
+    DynamicMtpCfg dcfg;
+    if (use_mtp) {
+        const bool explicit_static = (o.spec_set || o.mtp_conf_set);
+        const char* dyn_env = std::getenv("STRATA_MTP_DYNAMIC");
+        const bool dyn_env_set = (dyn_env != nullptr && dyn_env[0] != '\0');
+        if (o.mtp_dynamic >= 0) {
+            dcfg.enabled = (o.mtp_dynamic != 0);
+        } else if (dyn_env_set) {
+            dcfg.enabled = env_flag("STRATA_MTP_DYNAMIC", true);
+        } else {
+            // Default: dynamic linear MTP (M<=16) when --mtp is enabled, unless explicit legacy --spec / --mtp-conf is passed.
+            dcfg.enabled = !explicit_static;
+        }
+        dcfg.allow_branching = (o.mtp_tree >= 0) ? (o.mtp_tree != 0) : env_flag("STRATA_MTP_TREE", false);
+        int max_n_env = 16;
+        if (const char* e = std::getenv("STRATA_MTP_MAX_N"); e && e[0]) max_n_env = std::atoi(e);
+        dcfg.max_n = std::clamp(o.mtp_max_n > 0 ? o.mtp_max_n : max_n_env, 2, 16);
+        std::string em_m = o.mtp_expert_model;
+        if (em_m.empty()) {
+            if (const char* e = std::getenv("STRATA_MTP_EXPERT_MODEL"); e && e[0]) em_m = e;
+            else em_m = "auto";
+        }
+        dcfg.expert_model_mode = em_m;
+        dcfg.direct_ple = (o.ple_io == "direct");
+        if (dcfg.enabled) {
+            if (!mtp.init_expert_model(&f, model.embed_disk.active() ? &model.embed_disk : nullptr, model.h_embed, dcfg.expert_model_mode, err)) {
+                std::fprintf(stderr, "MTP ExpertCostModel: %s\n", err.c_str());
+                return 1;
+            }
+            eng.set_capture_win_ridx(mtp.expert_model_want_ridx());
+            std::fprintf(stderr, "MTP dynamic policy: tree=%d max_n=%d expert_model=%s (tier=%d, capture_ridx=%d)\n",
+                         dcfg.allow_branching ? 1 : 0, dcfg.max_n, dcfg.expert_model_mode.c_str(),
+                         static_cast<int>(mtp.expert_model().active_tier()),
+                         eng.capture_win_ridx() ? 1 : 0);
+        }
+    }
+    if (o.tree_selftest) {
+        if (global_pool().active()) global_pool().seal();
+        std::string rep;
+        const bool ok = tree_verify_selftest(eng, rep);
+        std::printf("%stree-selftest: %s\n", rep.c_str(), ok ? "PASS" : "FAIL");
+        if (global_pool().active()) std::fprintf(stderr, "%s\n", eng.format_mem_stats().c_str());
+        return ok ? 0 : 1;
+    }
     if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
         std::vector<int> ids = parse_ids(o.ids_csv);
         if (ids.empty() && !o.prompts.empty()) { std::ifstream pf(o.prompts); std::string line; if (std::getline(pf, line)) ids = parse_ids(line); }
@@ -665,6 +726,7 @@ int main(int argc, char** argv) {
             sc.lookup.cons_single = o.lookup_cons;
             sc.lookup.mtp_tau = eff_tau;
             if (eff_tau > 0.0f) sc.lookup.max_t = std::max(sc.lookup.max_t, sc.spec_k + 1);
+            sc.dynamic_mtp = dcfg;
         }
         sc.slots = eng.slots();
         // STRATA_PREFILL_YIELD_TOKENS / --prefill-yield-tokens (opt-in; off = the passes read cfg.chunk tokens, as before)
@@ -715,6 +777,7 @@ int main(int argc, char** argv) {
                 if (!v.empty()) plist.push_back(std::move(v));
             }
         }
+        if (global_pool().active()) global_pool().seal();
         int n_same = 0, n_run = 0;
         double sum_plain_ms = 0, sum_spec_ms = 0;
         long plain_toks = 0, spec_toks = 0;
@@ -757,7 +820,16 @@ int main(int argc, char** argv) {
             if (eo.profile) eng.profile_report(true);
             auto t2 = std::chrono::steady_clock::now();
             const bool sampled = o.temp > 0.0f || o.spec_host;
-            if (sampled) {
+            if (dcfg.enabled) {
+                SpecSampling sp;
+                sp.temperature = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
+                LookupCfg lk;
+                lk.min_match = o.lookup; lk.max_t = dcfg.max_n; lk.digit0 = o.num_digit0; lk.cons_single = o.lookup_cons;
+                if (!spec_generate_dynamic(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, dcfg, lk, sp, sout, st, err, o.spec_host)) {
+                    std::fprintf(stderr, "spec dynamic: %s\n", err.c_str());
+                    return 1;
+                }
+            } else if (sampled) {
                 SpecSampling sp;
                 sp.temperature = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
                 if (!spec_generate_sampled(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sp, sout, st, err, o.spec_host)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
@@ -775,7 +847,13 @@ int main(int argc, char** argv) {
                         st.rounds ? st.verify_ms / st.rounds : 0.0, st.rounds ? st.mtp_ms / st.rounds : 0.0, st.rounds ? st.launch_ms / st.rounds : 0.0, sp, same ? "IDENTICAL" : "DIFFERENT");
             if (!same) std::printf(" (first difference at token %zu: plain %d, spec %d)", first_diff, first_diff < out.size() ? out[first_diff] : -1, first_diff < sout.size() ? sout[first_diff] : -1);
             std::printf("\n  acceptance per step:");
-            for (int j = 0; j < show_k; ++j) std::printf(" step%d %.3f (%ld/%ld)", j + 1, st.tried[j] ? double(st.accepted[j]) / st.tried[j] : 0.0, st.accepted[j], st.tried[j]);
+            for (int j = 0; j < show_k && (j < 4 || st.tried[j] > 0); ++j) std::printf(" step%d %.3f (%ld/%ld)", j + 1, st.tried[j] ? double(st.accepted[j]) / st.tried[j] : 0.0, st.accepted[j], st.tried[j]);
+            if (dcfg.enabled) {
+                std::printf("\n  dynamic: avg_n=%.2f max_n=%d tree_rounds=%ld branches=%ld plain_fb=%ld batches=%ld rows=%ld pruned=%ld em_tier=%d",
+                            st.rounds ? double(st.width_sum) / st.rounds : 0.0, st.max_n_seen, st.tree_rounds,
+                            st.branch_taken_rounds, st.plain_fallback_rounds, st.mtp_batch_calls, st.mtp_rows_drafted,
+                            st.pruned_nodes, st.expert_model_tier);
+            }
             std::printf("\n");
             if (plist.size() == 1) {
                 std::printf("ids:");
@@ -788,7 +866,7 @@ int main(int argc, char** argv) {
             plain_toks += o.gen - 1;
             sum_spec_ms += st.total_ms;
             spec_toks += st.emitted - 1;
-            for (int j = 0; j < 8; ++j) { tot.accepted[j] += st.accepted[j]; tot.tried[j] += st.tried[j]; }
+            for (int j = 0; j < 16; ++j) { tot.accepted[j] += st.accepted[j]; tot.tried[j] += st.tried[j]; }
             tot.rounds += st.rounds;
             tot.emitted += st.emitted - 1;
             std::fflush(stdout);

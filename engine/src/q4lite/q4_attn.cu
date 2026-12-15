@@ -979,6 +979,138 @@ k_q4_qsa_block_scores_tail(const float* __restrict__ ix_dead, const float* __res
 // exact FP32 arithmetic, online softmax per split, and fused sigmoid output gate.
 constexpr int kVerifyUnionSplits = 16;
 
+// Tree16 exact-union builder for provisional physical KV cells pos0 + 0..n-1 (pos0 <= 32K).
+// Computes per-cell N-bit query membership mask from remapped sel_ids (sparse path) or d_anc (causal prefix).
+__global__ void __launch_bounds__(256)
+k_q4_tree_verify_union_build(const int32_t* __restrict__ sel_ids, const int32_t* __restrict__ steps,
+                             const int32_t* __restrict__ pos0p, const int32_t* __restrict__ d_anc,
+                             int n, int cap, int32_t* __restrict__ union_ids, uint32_t* __restrict__ union_mask,
+                             int32_t* __restrict__ d_union_n) {
+    constexpr int kFastMaxBlocks = 8192;
+    __shared__ uint32_t s_bmask[kFastMaxBlocks];
+    __shared__ uint32_t s_tail_cmask[32];
+    __shared__ uint32_t s_desc_mask[16];
+    __shared__ int s_wcnt[8];
+    __shared__ int s_woff[8];
+    __shared__ int s_total;
+
+    const int t = static_cast<int>(threadIdx.x);
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const int p0 = __ldg(pos0p);
+    const uint32_t all_mask = (n >= 32) ? 0xffffffffu : ((1u << n) - 1u);
+
+    // Check whether ALL n tree nodes lie inside the contiguous causal prefix (n_kv <= width).
+    bool all_causal = true;
+    for (int m = 0; m < n; ++m) {
+        const int nkv_m = __ldg(steps + static_cast<size_t>(m) * K::kStepCount + K::kStepNKv);
+        const int w_m = __ldg(steps + static_cast<size_t>(m) * K::kStepCount + K::kStepWidth);
+        if (nkv_m > w_m) { all_causal = false; break; }
+    }
+
+    // Fast path 1: contiguous causal prefix -> committed [0, p0) seen by all; provisional p0+j seen by desc_mask[j]
+    if (all_causal) {
+        if (t < 16) s_desc_mask[t] = 0u;
+        __syncthreads();
+        if (t < n) {
+            const int dep = __ldg(steps + static_cast<size_t>(t) * K::kStepCount + K::kStepPos) - p0;
+            const int32_t* anc_row = d_anc + t * 16;
+            const uint32_t bit = 1u << t;
+            for (int d = 0; d <= dep && d < 16; ++d) {
+                const int node = __ldg(anc_row + d);
+                if (node >= 0 && node < 16) atomicOr(&s_desc_mask[node], bit);
+            }
+        }
+        __syncthreads();
+        const int total = p0 + n;
+        for (int c = t; c < total; c += 256) {
+            union_ids[c] = c;
+            union_mask[c] = (c < p0) ? all_mask : s_desc_mask[c - p0];
+        }
+        if (t == 0) *d_union_n = total;
+        return;
+    }
+
+    // Fast path 2: 256-thread parallel LDS bitmask compaction for pos0 <= 32K (tail_blk0 <= 8192).
+    // Committed blocks < tail_blk0 stay 4-aligned contiguous; any block >= tail_blk0 has its 4 cells
+    // inserted individually into s_tail_cmask (exact for non-contiguous remapped tree cells!).
+    const int tail_blk0 = p0 >> 2;
+    const int tail_cell0 = tail_blk0 << 2;
+    const int tail_span = (p0 + n) - tail_cell0;   // <= n + 3 <= 19 < 32
+    for (int b = t; b < tail_blk0; b += 256) s_bmask[b] = 0u;
+    if (t < 32) s_tail_cmask[t] = 0u;
+    if (t == 0) s_total = 0;
+    __syncthreads();
+
+    for (int m = 0; m < n; ++m) {
+        const int n_ids = __ldg(steps + static_cast<size_t>(m) * K::kStepCount + K::kStepWidth);
+        const int n_full = n_ids >> 2;
+        const int tail = n_ids & 3;
+        const int32_t* ids_m = sel_ids + static_cast<size_t>(m) * cap;
+        const uint32_t bit = 1u << m;
+        for (int k = t; k < n_full; k += 256) {
+            const int c0 = __ldg(ids_m + k * 4);
+            const int bid = c0 >> 2;
+            if (bid < tail_blk0) {
+                atomicOr(&s_bmask[bid], bit);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int cell = __ldg(ids_m + k * 4 + j);
+                    const int off = cell - tail_cell0;
+                    if (off >= 0 && off < 32) atomicOr(&s_tail_cmask[off], bit);
+                }
+            }
+        }
+        if (t < tail) {
+            const int cell = __ldg(ids_m + n_full * 4 + t);
+            const int off = cell - tail_cell0;
+            if (off >= 0 && off < 32) atomicOr(&s_tail_cmask[off], bit);
+        }
+    }
+    __syncthreads();
+
+    for (int b0 = 0; b0 < tail_blk0; b0 += 256) {
+        const int b = b0 + t;
+        const uint32_t bm = (b < tail_blk0) ? s_bmask[b] : 0u;
+        const uint64_t bal = __ballot(bm != 0u);
+        const int r_in_w = __popcll(bal & ((1ULL << lane) - 1ULL));
+        if (lane == 0) s_wcnt[warp] = __popcll(bal);
+        __syncthreads();
+        if (t == 0) {
+            int acc = s_total;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                s_woff[w] = acc;
+                acc += s_wcnt[w];
+            }
+            s_total = acc;
+        }
+        __syncthreads();
+        if (bm != 0u) {
+            const int dst = (s_woff[warp] + r_in_w) * 4;
+            union_ids[dst + 0] = b * 4 + 0; union_mask[dst + 0] = bm;
+            union_ids[dst + 1] = b * 4 + 1; union_mask[dst + 1] = bm;
+            union_ids[dst + 2] = b * 4 + 2; union_mask[dst + 2] = bm;
+            union_ids[dst + 3] = b * 4 + 3; union_mask[dst + 3] = bm;
+        }
+        __syncthreads();
+    }
+
+    if (t == 0) {
+        int u_cnt = s_total * 4;
+        for (int off = 0; off < tail_span; ++off) {
+            const uint32_t cm = s_tail_cmask[off];
+            if (cm != 0u) {
+                union_ids[u_cnt] = tail_cell0 + off;
+                union_mask[u_cnt] = cm;
+                ++u_cnt;
+            }
+        }
+        *d_union_n = u_cnt;
+    }
+}
+
 __global__ void __launch_bounds__(256)
 k_q4_verify_union_build(const int32_t* __restrict__ sel_ids, const int32_t* __restrict__ steps,
                         int n, int cap, int32_t* __restrict__ union_ids, uint32_t* __restrict__ union_mask,
@@ -1704,8 +1836,10 @@ inline void launch_prefill_fa_wmma(const float* q, const K::QsaAttnPools& pools,
 inline bool launch_verify_union_attn(const AttnShape& s, const AttnState& st, AttnScratch& sc,
                                      const K::QsaAttnPools& pools, const int32_t* steps,
                                      const float* q_proj, float* out, int n, const K::QsaShapes& q,
-                                     bool exact_mode, cudaStream_t stream) {
+                                     bool exact_mode, cudaStream_t stream,
+                                     const int32_t* d_tree_anc = nullptr, const int32_t* d_tree_pos0 = nullptr) {
     if (!verify_union_enabled() || n < 2 || n > kAttnVerifyMax || s.hd != 256 || s.nh != s.nkv * 8) return false;
+    if (d_tree_anc && st.max_ctx > 32768) return false;
     if (st.kv_fmt != kKvInt8 && st.kv_fmt != kKvFp16) return false;
     if (st.kv_fmt == kKvInt8 && (!pools.k_q || !pools.v_q || !pools.k_scale || !pools.v_scale)) return false;
     if (st.kv_fmt == kKvFp16 && (!pools.k_pool || !pools.v_pool)) return false;
@@ -1726,7 +1860,12 @@ inline bool launch_verify_union_attn(const AttnShape& s, const AttnState& st, At
     float* part_m = base; base += part_ml_f;
     float* part_l = base;
 
-    k_q4_verify_union_build<<<1, 256, 0, stream>>>(sc.sel_ids, steps, n, sc.cap, union_ids, union_mask, d_union_n);
+    if (d_tree_anc && d_tree_pos0) {
+        k_q4_tree_verify_union_build<<<1, 256, 0, stream>>>(
+            sc.sel_ids, steps, d_tree_pos0, d_tree_anc, n, sc.cap, union_ids, union_mask, d_union_n);
+    } else {
+        k_q4_verify_union_build<<<1, 256, 0, stream>>>(sc.sel_ids, steps, n, sc.cap, union_ids, union_mask, d_union_n);
+    }
 
     // For N <= 4 on gfx1103, k_q4_verify_union_wmma (230 VGPR, 52 KiB LDS = 4 waves/SIMD) underperforms
     // k_q4_verify_union_split<KM, 2/3/4> (10 waves/SIMD) by 2.3-5.8 ms at 4K ctx; gate WMMA to N >= 5.
@@ -2798,6 +2937,7 @@ __global__ void win_tree_pos_dev_kernel(const AttnShape s,
                                         int32_t* __restrict__ pos0_save,
                                         const int32_t* __restrict__ pos0p,
                                         const int32_t* __restrict__ d_depth,
+                                        const int32_t* __restrict__ d_kv_slot,
                                         int n) {
     const int pos0 = *pos0p;
     const int i = threadIdx.x;
@@ -2820,13 +2960,26 @@ __global__ void win_tree_pos_dev_kernel(const AttnShape s,
         r[K::kStepNBid]  = n_kv / s.ixb;
         r[K::kStepWidth] = min(n_kv, s.ix_budget + n_kv % s.ixb);
 
-        // Provisional KV write places node i into unique cell pos0 + i (zero sibling collision)
+        // Provisional KV write places node i into unique cell pos0 + kv_slot (zero sibling/step collision)
+        const int kv_slot = d_kv_slot ? d_kv_slot[i] : i;
         int32_t* rk = steps_kv + (size_t) i * K::kStepCount;
-        rk[K::kStepPos]   = pos0 + i;
-        rk[K::kStepNKv]   = pos0 + i + 1;
-        rk[K::kStepNBid]  = (pos0 + i + 1) / s.ixb;
-        rk[K::kStepWidth] = min(pos0 + i + 1, s.ix_budget + (pos0 + i + 1) % s.ixb);
+        rk[K::kStepPos]   = pos0 + kv_slot;
+        rk[K::kStepNKv]   = pos0 + kv_slot + 1;
+        rk[K::kStepNBid]  = (pos0 + kv_slot + 1) / s.ixb;
+        rk[K::kStepWidth] = min(pos0 + kv_slot + 1, s.ix_budget + (pos0 + kv_slot + 1) % s.ixb);
     }
+}
+
+__global__ void scatter_raw_slots_kernel(const float* __restrict__ src,
+                                         float* __restrict__ dst,
+                                         const int32_t* __restrict__ slots,
+                                         int n, int ixd) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n * ixd) return;
+    const int r = idx / ixd;
+    const int c = idx - r * ixd;
+    const int s = slots[r];
+    if (s >= 0 && s < kAttnVerifyMax) dst[(size_t) s * ixd + c] = src[idx];
 }
 
 // Exact per-node intra-window indexer block score for completed 4-token blocks b in [pos0/4, n_bid[t]).
@@ -2942,14 +3095,15 @@ __global__ void k_tree_commit_meta(int32_t* __restrict__ posc,
     if (t >= n) return;
     const int pos0 = *pos0p;
     const int keep = max(1, min(*keep_dev, n));
-    posc[t] = (t < keep) ? (pos0 + t) : -1;
-    const int ct = min(t, keep - 1);
-    const int cpos = pos0 + ct;
+    const bool active = (t < keep);
+    posc[t] = active ? (pos0 + t) : -1;
+    const int cpos = active ? (pos0 + t) : -1;
+    const int nkv = active ? (pos0 + t + 1) : 0;
     int32_t* r = steps_win + (size_t) t * K::kStepCount;
     r[K::kStepPos]   = cpos;
-    r[K::kStepNKv]   = cpos + 1;
-    r[K::kStepNBid]  = (cpos + 1) / ixb;
-    r[K::kStepWidth] = min(cpos + 1, budget + (cpos + 1) % ixb);
+    r[K::kStepNKv]   = nkv;
+    r[K::kStepNBid]  = nkv / ixb;
+    r[K::kStepWidth] = min(nkv, budget + nkv % ixb);
 }
 
 __global__ void __launch_bounds__(256)
@@ -3008,12 +3162,16 @@ k_tree_commit_kv_fp16(uint16_t* __restrict__ kp,
 }  // namespace
 
 void attn_win_set_tree_dev(const AttnShape& s, const AttnWinDev& d, const int32_t* pos0_dev, const int32_t* d_depth, int n, cudaStream_t stream) {
-    win_tree_pos_dev_kernel<<<1, 256, 0, stream>>>(s, d.pos_q, d.pos_k, d.pos_i, d.steps, d.steps_kv, d.pos0_save, pos0_dev, d_depth, n);
+    win_tree_pos_dev_kernel<<<1, 256, 0, stream>>>(s, d.pos_q, d.pos_k, d.pos_i, d.steps, d.steps_kv, d.pos0_save, pos0_dev, d_depth, nullptr, n);
+}
+
+void attn_win_set_tree_slots_dev(const AttnShape& s, const AttnWinDev& d, const int32_t* pos0_dev, const int32_t* d_depth, const int32_t* d_kv_slot, int n, cudaStream_t stream) {
+    win_tree_pos_dev_kernel<<<1, 256, 0, stream>>>(s, d.pos_q, d.pos_k, d.pos_i, d.steps, d.steps_kv, d.pos0_save, pos0_dev, d_depth, d_kv_slot, n);
 }
 
 bool attn_window_tree_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnWinDev& d, const AttnVerifyBuf& vb, int n,
                           const int32_t* d_anc, const float* q_proj, const float* k_proj, const float* v_proj, const float* idx_qk, float* out,
-                          cudaStream_t stream, std::string& err) {
+                          cudaStream_t stream, std::string& err, const int32_t* d_kv_slot, bool allow_union) {
     if (!shape_ok(s, err)) return false;
     if (n < 1 || n > kAttnVerifyMax || n > sc.max_n || s.nh > 16 || s.nkv > 16 || s.ixh > 16) {
         err = "attn_window_tree_dev: n out of range";
@@ -3021,47 +3179,68 @@ bool attn_window_tree_dev(const AttnShape& s, const AttnWeights& w, const AttnSt
     }
     const K::QsaShapes q = qshapes(s);
     const int qw = s.ixh * s.ixd;
+    const bool provisional_slots = (d_kv_slot != nullptr);
     try {
-        // 1. Q/K/IXQ RMSNorm + RoPE at logical depth positions pos0 + depth[t]
-        K::native_qsa_rms_norm_rope(q_proj, 2 * s.hd, w.q_g, sc.q, n * s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_q, stream);
-        K::native_qsa_rms_norm_rope(k_proj, s.hd, w.k_g, sc.k, n * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_k, stream);
-        split_idx_kernel<<<(unsigned) (((size_t) n * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, sc.raw, n, qw, s.ixd);
-        K::native_qsa_rms_norm_rope(sc.qi, s.ixd, w.ixq_g, sc.qi, n * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), d.pos_i, stream);
-
-        // 2. Save unrotated K, raw V, raw indexer keys for commit (zero sibling collision)
-        cudaMemcpyAsync(vb.k_save, sc.k, (size_t) n * s.kv_width() * 4, cudaMemcpyDeviceToDevice, stream);
-        cudaMemcpyAsync(vb.v_save, v_proj, (size_t) n * s.kv_width() * 4, cudaMemcpyDeviceToDevice, stream);
-        cudaMemcpyAsync(vb.raw, sc.raw, (size_t) n * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
-
-        // 3. Provisional KV write into unique physical cells pos0 + t (t = 0..n-1)
-        if (st.kv_fmt == kKvFp16) {
-            const unsigned grid = (unsigned) (((size_t) n * s.kv_width() + 255) / 256);
-            if (st.paged)
-                kv_append_win_paged_kernel<<<grid, 256, 0, stream>>>(
-                    st.k_pool, st.v_pool, st.page_table, sc.k, v_proj, n, s.nkv, s.hd, d.steps_kv);
-            else
-                kv_append_win_kernel<<<grid, 256, 0, stream>>>(
-                    st.k_pool, st.v_pool, sc.k, v_proj, n, s.nkv, s.hd, d.steps_kv);
-        } else {
-            kv_append_fmt(s, st, sc, sc.k, v_proj, n, d.steps_kv, stream);
+        // 1. Q/K RMSNorm + RoPE at logical depth positions pos0 + depth[t], split idx_qk, save raw V (target commit path only)
+        {
+            q4kfd::ConcurrentScope conc(stream);
+            K::native_qsa_rms_norm_rope(q_proj, 2 * s.hd, w.q_g, sc.q, n * s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_q, stream);
+            K::native_qsa_rms_norm_rope(k_proj, s.hd, w.k_g, sc.k, n * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_k, stream);
+            split_idx_kernel<<<(unsigned) (((size_t) n * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(
+                idx_qk, sc.qi, sc.raw, n, qw, s.ixd, provisional_slots ? nullptr : vb.raw);
+            if (!provisional_slots)
+                cudaMemcpyAsync(vb.v_save, v_proj, (size_t) n * s.kv_width() * 4, cudaMemcpyDeviceToDevice, stream);
         }
-        if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) n * s.nh, stream);
 
-        // 4. Indexer block scores WITHOUT mutating st.ix_tail / st.ix_pooled:
+        // 2. Save unrotated K (target commit path), scatter raw indexer keys (MTP slot path), provisional KV write, IXQ norm+rope
+        // Guard ConcurrentScope to single-kernel read-only-on-sc.k formats (Q4 rotates sc.k in-place!).
+        const bool kv_one_kernel = (st.kv_fmt == kKvFp16 || st.kv_fmt == kKvInt8 || st.kv_fmt == kKvFp8);
+        {
+            q4kfd::ConcurrentScope conc(stream, kv_one_kernel);
+            if (provisional_slots) {
+                scatter_raw_slots_kernel<<<(unsigned) (((size_t) n * s.ixd + 255) / 256), 256, 0, stream>>>(
+                    sc.raw, vb.raw, d_kv_slot, n, s.ixd);
+            } else {
+                cudaMemcpyAsync(vb.k_save, sc.k, (size_t) n * s.kv_width() * 4, cudaMemcpyDeviceToDevice, stream);
+            }
+            if (st.kv_fmt == kKvFp16) {
+                const unsigned grid = (unsigned) (((size_t) n * s.kv_width() + 255) / 256);
+                if (st.paged)
+                    kv_append_win_paged_kernel<<<grid, 256, 0, stream>>>(
+                        st.k_pool, st.v_pool, st.page_table, sc.k, v_proj, n, s.nkv, s.hd, d.steps_kv);
+                else
+                    kv_append_win_kernel<<<grid, 256, 0, stream>>>(
+                        st.k_pool, st.v_pool, sc.k, v_proj, n, s.nkv, s.hd, d.steps_kv);
+            } else {
+                kv_append_fmt(s, st, sc, sc.k, v_proj, n, d.steps_kv, stream);
+            }
+            if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) n * s.nh, stream);
+            K::native_qsa_rms_norm_rope(sc.qi, s.ixd, w.ixq_g, sc.qi, n * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), d.pos_i, stream);
+        }
+
+        // 3. Indexer block scores WITHOUT mutating st.ix_tail / st.ix_pooled:
         //    - committed blocks b < pos0/4 are already exact in st.ix_pooled
-        //    - intra-window blocks pos0/4 <= b < n_bid[t] are overwritten per-node along d_anc[t]
+        //    - intra-window blocks pos0/4 <= b < n_bid[t] are overwritten per-node along d_anc[t] (using vb.raw)
         K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, q, sc.sel_scores, stream);
         if (g_cos && g_sin) {
             k_tree_intra_block_scores<<<dim3(n, 5), 128, 0, stream>>>(
-                st.ix_tail, sc.raw, w.ixk_g, sc.qi, d.steps, d.pos0_save, d_anc, g_cos, g_sin, sc.max_blocks, sc.sel_scores);
+                st.ix_tail, vb.raw, w.ixk_g, sc.qi, d.steps, d.pos0_save, d_anc, g_cos, g_sin, sc.max_blocks, sc.sel_scores);
         }
         K::qsa_block_topk(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
 
-        // 5. Remap logical cells >= pos0 to provisional physical cells pos0 + d_anc[t][cell - pos0]
+        // 4. Remap logical cells >= pos0 to provisional physical cells pos0 + d_anc[t][cell - pos0]
         k_remap_tree_sel_ids<<<n, 256, 0, stream>>>(sc.sel_ids, d.steps, d.pos0_save, d_anc, sc.cap);
 
-        // 6. Standard attention over the remapped exact ancestor cells + output gate
-        K::qsa_decode_attn_batch(sc.q, pools_of(st), sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, n, stream);
+        // 5. Shared-KV exact-union tree attention (preserves n >= 5 WMMA guard!) with exact fallback
+        const K::QsaAttnPools pools = pools_of(st);
+#if defined(__HIPCC__)
+        const bool exact_mode = halo_q4_exact() || env_truthy_local("STRATA_EXACT");
+        if (allow_union && n >= 2 && n <= kAttnVerifyMax &&
+            launch_verify_union_attn(s, st, sc, pools, d.steps, q_proj, out, n, q, exact_mode, stream, d_anc, d.pos0_save)) {
+            return launch_ok(err, "attn_window_tree_dev");
+        }
+#endif
+        K::qsa_decode_attn_batch(sc.q, pools, sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, n, stream);
         if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) n * s.nh, stream);
         K::native_qsa_gate_apply(sc.attn, q_proj, out, n * s.nh, s.hd, stream);
     } catch (const std::exception& e) {
@@ -3080,7 +3259,7 @@ bool attn_window_commit_tree_dev(const AttnShape& s, const AttnWeights& w, const
         const int max_el = std::max(n * s.kv_width(), n * s.ixd);
         k_tree_gather_commit<<<(max_el + 255) / 256, 256, 0, stream>>>(
             vb.k_save, vb.v_save, vb.raw, vb.k_win, vb.v_win, vb.raw_win, d_win_slots, keep_dev, n, s.kv_width(), s.ixd);
-        // Write winning KV cells into contiguous positions pos0 .. pos0 + keep - 1
+        // Write winning KV cells into contiguous positions pos0 .. pos0 + keep - 1 (t >= keep skipped cleanly via pos < 0!)
         if (st.kv_fmt == kKvFp16) {
             k_tree_commit_kv_fp16<<<(unsigned) (((size_t) n * s.kv_width() + 255) / 256), 256, 0, stream>>>(
                 st.k_pool, st.v_pool, st.paged ? st.page_table : nullptr, vb.k_win, vb.v_win, d.pos0_save, keep_dev, n, s.nkv, s.hd);
@@ -3090,6 +3269,13 @@ bool attn_window_commit_tree_dev(const AttnShape& s, const AttnWeights& w, const
         // Append winning raw indexer keys at pos0 .. pos0 + keep - 1 (st.ix_tail was untouched during verify!)
         const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
         K::native_qsa_indexer_append_steps(vb.raw_win, d.posc, 1, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
+        // Bug #3 fix: sync INT8 two-pass indexer blocks & super-envelopes for newly committed blocks!
+        if (st.ix_i8 && st.ix_env) {
+            halo_qsa::k_halo_ix_sync_dev_win<<<1, 128, 0, stream>>>(
+                st.ix_pooled, d.pos0_save, keep_dev,
+                static_cast<halo_qsa::HaloIxBlockI8*>(st.ix_i8),
+                static_cast<halo_qsa::HaloIxSuperEnvI8*>(st.ix_env));
+        }
     } catch (const std::exception& e) {
         err = std::string("attn_window_commit_tree_dev: ") + e.what();
         return false;

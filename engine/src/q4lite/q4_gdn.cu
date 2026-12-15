@@ -88,9 +88,9 @@ __global__ void conv_hist_kernel(float* __restrict__ hist, const float* __restri
     for (int j = 0; j < 3; ++j) hist[(size_t) c * 3 + j] = nh[j];
 }
 
-// y[r] = oc[r] * rsqrt(mean(oc[r]^2) + eps) * gamma * sigmoid(z[r]) for rows of S (one block of S threads per row)
-__global__ void __launch_bounds__(S) out_norm_kernel(const float* __restrict__ oc, const float* __restrict__ z, const float* __restrict__ gamma,
-                                                     float* __restrict__ y, float eps) {
+// y[r] = oc[r] * rsqrt(mean(oc[r]^2) + eps) * gamma * sigmoid(z[r]) for rows of S (one block of S threads per row; supports in-place oc == y)
+__global__ void __launch_bounds__(S) out_norm_kernel(const float* oc, const float* __restrict__ z, const float* __restrict__ gamma,
+                                                     float* y, float eps) {
     __shared__ float part[S / kWarp];
     const size_t row = blockIdx.x;
     const float o = oc[row * S + threadIdx.x];
@@ -145,6 +145,29 @@ __global__ void k_bw_gdn_conv_commit_lin(float* __restrict__ hist, const float* 
     for (int j = 0; j < 3; ++j) {
         const int i = n + j;
         nh[j] = (i < 3) ? hist[static_cast<size_t>(c) * 3 + i] : qkv[static_cast<size_t>(i - 3) * C + c];
+    }
+#pragma unroll
+    for (int j = 0; j < 3; ++j) hist[static_cast<size_t>(c) * 3 + j] = nh[j];
+}
+
+// Device-count tree conv history commit along d_win_slots[0..*n_keep-1].
+__global__ void k_bw_gdn_conv_commit_tree(float* __restrict__ hist, const float* __restrict__ qkv,
+                                          int C, const int32_t* __restrict__ d_win_slots,
+                                          const int32_t* __restrict__ n_keep) {
+    const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int n = *n_keep;
+    if (n <= 0) return;
+    float nh[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = n + j;
+        if (i < 3) {
+            nh[j] = hist[static_cast<size_t>(c) * 3 + i];
+        } else {
+            const int slot = d_win_slots[i - 3];
+            nh[j] = qkv[static_cast<size_t>(slot) * C + c];
+        }
     }
 #pragma unroll
     for (int j = 0; j < 3; ++j) hist[static_cast<size_t>(c) * 3 + j] = nh[j];
@@ -429,15 +452,40 @@ bool gdn_verify_tree(const GdnShape& s, const GdnWeights& w, const GdnState& st,
                      const float* qkv, const float* z, const float* a, const float* b, int N,
                      const int32_t* d_parent, const int32_t* d_gdn_save, const int32_t* d_gdn_load,
                      float* y, cudaStream_t stream, std::string& err) {
-    (void)s; (void)w; (void)st; (void)sc; (void)vb; (void)qkv; (void)z; (void)a; (void)b;
-    (void)N; (void)d_parent; (void)d_gdn_save; (void)d_gdn_load; (void)y; (void)stream;
-    return fail(err, "gdn_verify_tree: unsupported");
+    if (!shape_ok(s, err)) return false;
+    if (N < 1 || N > kGdnVerifyMax || N > vb.cap) return fail(err, "gdn_verify_tree: N out of range");
+    const int C = s.conv_dim(), qk_heads = 2 * s.hk;
+    halo_gdn::k_halo_gdn_verify_gates_conv_tree<<<static_cast<unsigned>(C / S), S, 0, stream>>>(
+        st.hist, qkv, w.conv, a, b, w.dt_bias, w.ssm_a, d_parent, vb.qkv, vb.h, vb.gate, vb.beta, N, C, qk_heads, s.hv, kEps);
+    if (st.S_bf16) {
+        halo_gdn::k_halo_gdn_verify_tree_bf16x2<<<dim3(static_cast<unsigned>(s.hv), 4u), dim3(16, halo_gdn::kRG), 0, stream>>>(
+            st.S_bf16, vb.h, vb.gate, vb.beta, d_gdn_save, d_gdn_load, y, N, C, s.hk, s.hv);
+    } else {
+        halo_gdn::k_halo_gdn_verify_tree_f32<<<dim3(static_cast<unsigned>(s.hv), 8u), dim3(16, halo_gdn::kRG), 0, stream>>>(
+            st.S, vb.h, vb.gate, vb.beta, d_gdn_save, d_gdn_load, y, N, C, s.hk, s.hv);
+    }
+    out_norm_kernel<<<static_cast<unsigned>(N * s.hv), S, 0, stream>>>(y, z, w.norm, y, kEps);
+    vb.n = N;
+    (void) sc;
+    return launch_ok(err, "gdn_verify_tree");
 }
 
 bool gdn_commit_tree_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const GdnVerifyBuf& vb,
                          int n, const int32_t* d_win_slots, const int32_t* keep_dev, cudaStream_t stream, std::string& err) {
-    (void)s; (void)w; (void)st; (void)sc; (void)vb; (void)n; (void)d_win_slots; (void)keep_dev; (void)stream;
-    return fail(err, "gdn_commit_tree_dev: unsupported");
+    if (!shape_ok(s, err)) return false;
+    if (n < 1 || n > kGdnVerifyMax || n > vb.cap) return fail(err, "gdn_commit_tree_dev: n out of range");
+    (void) w;
+    (void) sc;
+    const int C = s.conv_dim();
+    k_bw_gdn_conv_commit_tree<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, vb.qkv, C, d_win_slots, keep_dev);
+    if (st.S_bf16) {
+        halo_gdn::k_halo_gdn_commit_bf16x2_tree<<<dim3(static_cast<unsigned>(s.hv), 2u), dim3(32, halo_gdn::kRG), 0, stream>>>(
+            st.S_bf16, vb.h, vb.gate, vb.beta, C, s.hk, s.hv, d_win_slots, keep_dev);
+        return launch_ok(err, "gdn_commit_tree_dev(bf16x2)");
+    }
+    halo_gdn::k_halo_gdn_commit_f32_tree<<<dim3(static_cast<unsigned>(s.hv), 4u), dim3(32, halo_gdn::kRG), 0, stream>>>(
+        st.S, vb.h, vb.gate, vb.beta, C, s.hk, s.hv, d_win_slots, keep_dev);
+    return launch_ok(err, "gdn_commit_tree_dev(f32)");
 }
 
 }  // namespace strata::q4lite

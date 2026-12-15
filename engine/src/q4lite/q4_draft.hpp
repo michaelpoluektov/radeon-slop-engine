@@ -45,6 +45,8 @@ public:
     void sync(const std::vector<int>& seq);
     // up to max_k draft tokens that continue the history; *src = DraftSrc of the winner, *match = its match length / confidence
     int propose(int max_k, int* out, int* src, int* match);
+    // same, continuing after `ext[0..ext_len-1]` appended hypothetically to the committed history (for mid-tree suffix grafting)
+    int propose_after(const int* ext, int ext_len, int max_k, int* out, int* src, int* match);
     const LookupCfg& cfg() const { return cfg_; }
 private:
     LookupCfg cfg_;

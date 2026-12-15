@@ -788,8 +788,14 @@ public:
         for (int il = 0; il < nl_ * T_; ++il) { pos_[il] = pos0 + n_keep; gdn_[il].pending = false; attn_[il].pending = false; }
     }
 
-    bool set_window_tree_dev(const int32_t* pos0_dev, const int32_t* d_depth, int n, cudaStream_t s, std::string& err) override {
+    bool set_window_tree_dev(const int32_t* pos0_dev, const int32_t* d_depth, int n, cudaStream_t s, std::string& err, int pos0_host = -1) override {
         if (!m_ || n < 1 || n > kGdnVerifyMax) { err = "set_window_tree_dev: out of range"; return false; }
+        if (pos0_host >= 0) {
+            if (pos0_host + n > max_ctx_) { err = "set_window_tree_dev: pos + n exceeds max_ctx"; return false; }
+            if (radix_arena_.active()) {
+                if (!radix_arena_.ensure_slot_writable_range(slot_, pos0_host, n, s, err)) return false;
+            }
+        }
         attn_win_set_tree_dev(as_, win_, pos0_dev, d_depth, n, s);
         return true;
     }
@@ -800,16 +806,26 @@ public:
         if (!gdn_state_present(g.st)) { err = "gdn_window_tree: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
+        const bool reuse_w = use_halo_ && n > d_gemv_nmax() && gpu::g_dense_tc_min_n > 0 && n >= gpu::g_dense_tc_min_n;
         const DevMat* const gmats[2] = {&W.qkv, &W.z};
-        const auto* q8x = prep_xr_q8(xr, n, s, gmats, 2);
-        gemv_dense_pre_q8(W.qkv, xr, q8x, n, pj_qkv_, c.conv_dim(), s);
-        gemv_dense_pre_q8(W.z, xr, q8x, n, pj_z_, c.val_dim(), s);
-        if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, n, pj_a_, pj_b_, s);
-        else if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);
-        else { L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s); }
+        const auto* q8x = (reuse_w || !xr) ? nullptr : prep_xr_q8(xr, n, s, gmats, 2);
+        const bool conc_wmma = reuse_w && !xr && halo_q4_is_gfx1103(device_) && (W.qkv.p != nullptr) && (W.z.p != nullptr) &&
+                               (W.qkv.rows >= 4096) && (W.z.rows >= 4096);
+        {
+            q4kfd::ConcurrentScope conc(s, conc_wmma || (!reuse_w && q8x != nullptr));
+            if (!(reuse_w && !xr && gpu::dense_gemm_reuse(W.qkv.p, W.qkv.code, W.qkv.rows, W.qkv.cols, W.qkv.qp, W.qkv.ep, nullptr, n, pj_qkv_, c.conv_dim(), s)))
+                gemv_dense_pre_q8(W.qkv, xr, q8x, n, pj_qkv_, c.conv_dim(), s);
+            if (!(reuse_w && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, n, pj_z_, c.val_dim(), s)))
+                gemv_dense_pre_q8(W.z, xr, q8x, n, pj_z_, c.val_dim(), s);
+            if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, n, pj_a_, pj_b_, s);
+            else if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);
+            else { L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s); }
+        }
         if (!gdn_verify_tree(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, d_parent, d_gdn_save, d_gdn_load, pj_y_, s, err)) return false;
-        L::fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
-        gemv_dense(W.out, pj_r_, n, y, D_, s);
+        if (!(reuse_w && gpu::dense_gemm_fwht(W.out.p, W.out.code, W.out.rows, W.out.cols, W.out.qp, W.out.ep, pj_y_, n, y, D_, s))) {
+            L::fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
+            gemv_dense(W.out, pj_r_, n, y, D_, s);
+        }
         return true;
     }
 
@@ -820,23 +836,47 @@ public:
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
         (void) x;
+        const bool reuse_w = use_halo_ && n > d_gemv_nmax() && gpu::g_dense_tc_min_n > 0 && n >= gpu::g_dense_tc_min_n;
         const DevMat* const amats[4] = {&W.q, &W.k, &W.v, &W.ix_qk};
-        const auto* q8x = prep_xr_q8(xr, n, s, amats, 4);
-        gemv_dense_pre_q8(W.q, xr, q8x, n, pj_q_, 2 * c.q_dim(), s);
-        gemv_dense_pre_q8(W.k, xr, q8x, n, pj_k_, c.kv_dim(), s);
-        gemv_dense_pre_q8(W.v, xr, q8x, n, pj_v_, c.kv_dim(), s);
-        gemv_dense_pre_q8(W.ix_qk, xr, q8x, n, pj_ix_, as_.ix_width(), s);
+        const auto* q8x = (reuse_w || !xr) ? nullptr : prep_xr_q8(xr, n, s, amats, 4);
+        if (reuse_w && !xr) {
+            if (!gpu::dense_gemm_reuse(W.q.p, W.q.code, W.q.rows, W.q.cols, W.q.qp, W.q.ep, nullptr, n, pj_q_, 2 * c.q_dim(), s))
+                gemv_dense_pre_q8(W.q, xr, q8x, n, pj_q_, 2 * c.q_dim(), s);
+            if (!gpu::dense_gemm_reuse(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, nullptr, n, pj_k_, c.kv_dim(), s))
+                gemv_dense_pre_q8(W.k, xr, q8x, n, pj_k_, c.kv_dim(), s);
+            if (!gpu::dense_gemm_reuse(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, nullptr, n, pj_v_, c.kv_dim(), s))
+                gemv_dense_pre_q8(W.v, xr, q8x, n, pj_v_, c.kv_dim(), s);
+            if (!gpu::dense_gemm_reuse(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, nullptr, n, pj_ix_, as_.ix_width(), s))
+                gemv_dense_pre_q8(W.ix_qk, xr, q8x, n, pj_ix_, as_.ix_width(), s);
+        } else {
+            q4kfd::ConcurrentScope conc(s, !reuse_w && q8x != nullptr);
+            gemv_dense_pre_q8(W.q, xr, q8x, n, pj_q_, 2 * c.q_dim(), s);
+            if (!(reuse_w && gpu::dense_gemm_reuse(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, xr, n, pj_k_, c.kv_dim(), s)))
+                gemv_dense_pre_q8(W.k, xr, q8x, n, pj_k_, c.kv_dim(), s);
+            if (!(reuse_w && gpu::dense_gemm_reuse(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, xr, n, pj_v_, c.kv_dim(), s)))
+                gemv_dense_pre_q8(W.v, xr, q8x, n, pj_v_, c.kv_dim(), s);
+            if (!(reuse_w && gpu::dense_gemm_reuse(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, xr, n, pj_ix_, as_.ix_width(), s)))
+                gemv_dense_pre_q8(W.ix_qk, xr, q8x, n, pj_ix_, as_.ix_width(), s);
+        }
         if (!attn_window_tree_dev(as_, a.w, a.st, asc_, win_, a.vb, n, d_anc, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
-        L::fwht128(pj_o_, pj_r_, n, c.q_dim(), s);
-        gemv_dense(W.o, pj_r_, n, y, D_, s);
+        if (!(reuse_w && gpu::dense_gemm_fwht(W.o.p, W.o.code, W.o.rows, W.o.cols, W.o.qp, W.o.ep, pj_o_, n, y, D_, s))) {
+            L::fwht128(pj_o_, pj_r_, n, c.q_dim(), s);
+            gemv_dense(W.o, pj_r_, n, y, D_, s);
+        }
         return true;
     }
 
     bool commit_window_tree(int n, const int32_t* d_win_slots, const int32_t* keep_dev, cudaStream_t s, std::string& err) override {
+        {
+            q4kfd::ConcurrentScope conc(s);
+            for (int il = 0; il < nl_ * T_; ++il) {
+                if (gdn_state_present(gdn_[il].st)) {
+                    if (!gdn_commit_tree_dev(gs_, gdn_[il].w, gdn_[il].st, gsc_, gdn_[il].vb, n, d_win_slots, keep_dev, s, err)) return false;
+                }
+            }
+        }
         for (int il = 0; il < nl_ * T_; ++il) {
-            if (gdn_state_present(gdn_[il].st)) {
-                if (!gdn_commit_tree_dev(gs_, gdn_[il].w, gdn_[il].st, gsc_, gdn_[il].vb, n, d_win_slots, keep_dev, s, err)) return false;
-            } else if (attn_state_present(attn_[il].st)) {
+            if (attn_state_present(attn_[il].st)) {
                 if (!attn_window_commit_tree_dev(as_, attn_[il].w, attn_[il].st, asc_, win_, attn_[il].vb, n, d_win_slots, keep_dev, s, err)) return false;
             }
         }

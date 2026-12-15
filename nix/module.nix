@@ -45,7 +45,16 @@ let
       "--mtp"
       cfg.mtpPath
     ]
-    ++ lib.optionals (cfg.spec > 0) [
+    ++ lib.optionals cfg.mtpDynamic [
+      "--mtp-dynamic"
+      (if cfg.mtpTree then "--mtp-tree" else "--no-mtp-tree")
+      "--mtp-max-n"
+      (toString cfg.mtpMaxN)
+      "--mtp-expert-model"
+      cfg.mtpExpertModel
+    ]
+    ++ lib.optionals (!cfg.mtpDynamic && cfg.spec > 0) [
+      "--no-mtp-dynamic"
       "--spec"
       (toString cfg.spec)
       "--mtp-conf"
@@ -57,7 +66,7 @@ let
       "--lookup"
       (toString cfg.lookup)
     ]
-    ++ lib.optionals (cfg.lookupMaxT > 0) [
+    ++ lib.optionals (!cfg.mtpDynamic && cfg.lookupMaxT > 0) [
       "--lookup-max-t"
       (toString cfg.lookupMaxT)
     ]
@@ -184,16 +193,46 @@ in
       description = "Number of concurrent continuous-batching slots (`--parallel`).";
     };
 
+    mtpDynamic = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Enable dynamic cost-benefit variable-depth MTP (`--mtp-dynamic`, up to `mtpMaxN`) when `mtpPath` is set; set to `false` for legacy static `--spec` / `--mtp-conf`.";
+    };
+
+    mtpTree = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Opt-in branching tree speculative drafting & verification (`--mtp-tree`) when `mtpDynamic` is enabled.";
+    };
+
+    mtpMaxN = lib.mkOption {
+      type = lib.types.ints.between 2 16;
+      default = 16;
+      description = "Maximum dynamic verify window size (`--mtp-max-n`) when `mtpDynamic` is enabled.";
+    };
+
+    mtpExpertModel = lib.mkOption {
+      type = lib.types.enum [
+        "auto"
+        "tierc"
+        "tierb"
+        "tiera"
+        "uniform"
+      ];
+      default = "auto";
+      description = "Expected-unique-experts predictor tier (`--mtp-expert-model`) used by dynamic MTP.";
+    };
+
     spec = lib.mkOption {
       type = lib.types.ints.between 0 8;
       default = 3;
-      description = "MTP speculative draft depth (`--spec`), applied when `mtpPath` is set and `spec > 0`.";
+      description = "Legacy static MTP speculative draft depth (`--spec`), applied when `mtpPath` is set, `mtpDynamic = false`, and `spec > 0`.";
     };
 
     mtpConf = lib.mkOption {
       type = lib.types.numbers.between 0 1;
       default = 0.5;
-      description = "MTP cumulative confidence gate threshold (`--mtp-conf`); 0 disables gating.";
+      description = "Legacy static MTP cumulative confidence gate threshold (`--mtp-conf`); 0 disables gating.";
     };
 
     lookup = lib.mkOption {
@@ -205,7 +244,7 @@ in
     lookupMaxT = lib.mkOption {
       type = lib.types.ints.between 0 16;
       default = 8;
-      description = "Maximum verify window for suffix-lookup hits (`--lookup-max-t`).";
+      description = "Maximum verify window for legacy static suffix-lookup hits (`--lookup-max-t`, ignored when `mtpDynamic = true`).";
     };
 
     extraArgs = lib.mkOption {

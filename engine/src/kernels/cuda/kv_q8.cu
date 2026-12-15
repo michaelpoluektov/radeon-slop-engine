@@ -44,6 +44,7 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
         step += (size_t) j * step_stride; kcur += (size_t) j * cur_stride; vcur += (size_t) j * cur_stride;
     }
     const long long pos = (long long) __ldg(step + kStepPos);
+    if (pos < 0) return;
     const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
     const bool is_v = MULTI ? (blockIdx.z & 1) == 1 : blockIdx.z == 1;
     const int groups = head_dim / KV_Q8_GROUP;
@@ -85,6 +86,7 @@ __device__ __forceinline__ void kv_append_q8_body(int8_t* __restrict__ k_q, int8
                                     int head_dim, int page_size, KvHostPools host, bool is_v
                                     STRATA_KVF8_PARAM(fp8)) {
     const long long pos = (long long) __ldg(step + kStepPos);
+    if (pos < 0) return;
     const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
     const int groups = head_dim / KV_Q8_GROUP;
     const float x = (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t];

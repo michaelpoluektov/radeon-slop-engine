@@ -15,6 +15,7 @@
 
 #include "q4_draft.hpp"
 #include "q4_engine.hpp"
+#include "q4_spec_policy.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
 #include <cstdint>
@@ -33,14 +34,31 @@ struct SpecStats {
     int K = 0;
     long rounds = 0;
     long emitted = 0;                 // tokens produced (including the first one)
-    long accepted[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // accepted[j]: rounds in which draft j + 1 was accepted (all earlier ones too)
-    long tried[8] = {0, 0, 0, 0, 0, 0, 0, 0};     // tried[j]: rounds in which draft j + 1 was compared (all earlier ones accepted)
+    long accepted[16] = {};           // accepted[j]: rounds in which draft depth j + 1 was accepted (all earlier ones too)
+    long tried[16] = {};              // tried[j]: rounds in which draft depth j + 1 was compared (all earlier ones accepted)
     double verify_ms = 0, mtp_ms = 0, total_ms = 0, launch_ms = 0;   // graph mode: GPU time of the window + commit graphs (incl. the PLE gather idle), of the drafter graphs, host time of spec_launch
     // host draft sources (--lookup, LookupCfg): windows whose drafts did not come from the MTP chain
     long tokens = 0;                  // tokens kept over all rounds (accepted drafts + the target's own token of each round)
     long width_sum = 0;               // sum of the verify window widths N
     long ext_rounds = 0, ext_drafted = 0, ext_accepted = 0;   // rounds with an external window, its draft tokens, those accepted ("forced" tokens)
     long src_rounds[4] = {0, 0, 0, 0}, src_drafted[4] = {0, 0, 0, 0}, src_accepted[4] = {0, 0, 0, 0};   // per source: 0 = MTP chain, 1 = suffix lookup, 2 = numeric progression, 3 = grammar
+    // Dynamic cost-benefit MTP & branching tree telemetry (--mtp-dynamic / --mtp-tree)
+    long tree_rounds = 0;             // rounds verified with a branching tree (N >= 2 && !is_linear)
+    long branch_taken_rounds = 0;     // tree rounds where a non-primary sibling arm (sib_rank > 0) was accepted
+    long plain_fallback_rounds = 0;   // dynamic rounds that fell back to graphed B=1 decode (N == 1)
+    long mtp_batch_calls = 0;         // batched MTP(b) frontier calls across all dynamic rounds
+    long mtp_rows_drafted = 0;        // total frontier rows evaluated by batched MTP(b)
+    long pruned_nodes = 0;            // post-draft nodes pruned by finalize_and_prune()
+    int max_n_seen = 0;               // widest verified window/tree N observed
+    int expert_model_tier = 0;        // active ExpertModelTier enum value
+};
+
+struct DynamicMtpCfg {
+    bool enabled = false;             // --mtp-dynamic: dynamic cost-benefit variable depth (up to max_n)
+    bool allow_branching = true;      // --mtp-tree / --no-mtp-tree: allow k-ary tree splits
+    int max_n = 16;                   // --mtp-max-n N (2..16)
+    std::string expert_model_mode = "auto";  // --mtp-expert-model auto|tierc|tierb|tiera|uniform
+    bool direct_ple = false;          // true when PLE runs in PleIo::Direct mode (P4 prefetch active)
 };
 
 class Q4Mtp {
@@ -75,13 +93,33 @@ public:
     bool spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std::string& err);
     void set_graphs(bool on);
     bool load_screen(const Q4File& target, std::string& err);   // draft over the 65536 token ids of the target file's Section 2 screen head (S4_K)
+    bool using_screen() const;                                  // true when Section 2 S4_K screen head is active
     bool set_tail(int T, std::string& err);   // --mtp-tail T (0..8, 0 = off): windows wider than T refresh only the last T kept rows in the drafter (one pass of T rows)
     void set_head_rows(int n);          // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
     void set_need_conf(bool on);        // when false (default unless --mtp-conf > 0), skip top1_prob softmax so lossless bit-plane lm_head can run!
     void set_pos_offset(int off);       // logical -> MTP KV offset for bounded prompt-tail catch-up (keeps MTP KV cells contiguous at 0..)
     int pos_offset() const;
+    int max_ctx() const;
     int stream_width() const;           // hc * D (floats per residual-stream row)
     gpu::SpecGpuSamplerWs* spec_gpu_ws() const;   // pre-allocated StaticPool::Scratch workspace for on-GPU sampled rejection (null before init)
+
+    // Pre-seal initialization of ExpertCostModel slab in StaticPool::HostControl (zero untracked_allocs).
+    bool init_expert_model(const Q4File* target_file, EmbedDiskStore* embed_disk, const uint8_t* h_embed,
+                           const std::string& mode, std::string& err);
+    ExpertCostModel& expert_model();
+    const ExpertCostModel& expert_model() const;
+    bool expert_model_want_ridx() const;
+    bool expert_model_uniform() const;
+    const std::string& expert_model_mode() const;
+
+    // Dynamic batched tree drafting (b = 1..4) and winning-path refresh (linear & tree).
+    bool draft_seed_root(int pn, DraftTopK& root_out, std::string& err);
+    bool draft_frontier_batch(const int parent_slots[4], const int dst_slots[4], const int toks[4],
+                              const int mtp_depths[4], const int anc64[64], int b, DraftTopK out[4], std::string& err);
+    bool refresh_and_sync_linear(const Q4Engine::SpecDev& sd, int N, int& keep_out, int& next_tok_out,
+                                 DraftTopK& next_root_out, std::string& err);
+    bool refresh_and_sync_tree(const Q4Engine::SpecDev& sd, const Q4Engine::TreeDev& td, int N, int& keep_out,
+                               int win_slots_out[16], int& next_tok_out, DraftTopK& next_root_out, std::string& err);
 
     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
     std::string report() const;
@@ -140,9 +178,14 @@ public:
     // host draft sources (q4_draft.hpp): off unless set (`--lookup`, `--num-draft`).  capacity: history tokens the suffix index holds (max context + slack)
     void set_lookup(const LookupCfg& cfg, size_t capacity);
     const LookupCfg& lookup() const { return lk_; }
+    void set_dynamic(const DynamicMtpCfg& cfg);
+    const DynamicMtpCfg& dynamic_cfg() const { return dcfg_; }
     // runs every window size 2..lookup().max_t once (eager, capture, launch) on the empty engine so that no request pays for graph capture; leaves engine and drafter empty
     bool warm(std::string& err);
 private:
+    bool decode_dynamic(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng,
+                        const std::function<bool(int)>& emit, const std::function<bool()>& cancelled,
+                        SpecStats* st, DecodeEnd& end, std::string& err);
     Q4Engine& eng_;
     Q4Mtp& mtp_;
     int K_;
@@ -150,9 +193,21 @@ private:
     float dconf_[8] = {1, 1, 1, 1, 1, 1, 1, 1};   // the draft head's top-1 probability of each draft of the next window
     int mtp_pos_ = 0;
     LookupCfg lk_;
+    DynamicMtpCfg dcfg_;
+    DynamicMtpPolicy policy_;
+    DraftTopK root_draft_;
+    bool have_root_draft_ = false;
     std::unique_ptr<HostDrafter> hd_;
     std::unique_ptr<strata::spec::SuffixDrafter> halo_pld_;   // STRATA_HALO_Q4: 0-ms Zen 5 PLD suffix graft (N <= 16)
 };
+
+// Dynamic variable-depth / branching tree speculative generation (CLI --ids / --prompts).
+bool spec_generate_dynamic(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen,
+                           const DynamicMtpCfg& dcfg, const LookupCfg& lk, const SpecSampling& sp,
+                           std::vector<int>& out, SpecStats& st, std::string& err, bool force_host = false);
+
+// GPU bit-exact 12-node branching tree verify + commit parity self-test against sequential N=1 decode (--tree-selftest).
+bool tree_verify_selftest(Q4Engine& eng, std::string& report);
 
 // the Q4_G64 draft-head GEMV (Q8_1 activations) against the float-activation kernel and a host reference; random weights, no file (--mtp-q4-selftest)
 bool mtp_q4_selftest(int device, std::string& report);

@@ -186,9 +186,11 @@ bool attn_window_commit_dev(const AttnShape& s, const AttnWeights& w, const Attn
 
 // Blackwell Stage 9: graph-capturable m<=16 tree verify + commit (100% greedy bit-identical to T=1).
 void attn_win_set_tree_dev(const AttnShape& s, const AttnWinDev& d, const int32_t* pos0_dev, const int32_t* d_depth, int n, cudaStream_t stream);
+// Same, writing provisional KV cells at *pos0_dev + d_kv_slot[i] (for multi-step batched MTP tree drafting without overwriting earlier depths).
+void attn_win_set_tree_slots_dev(const AttnShape& s, const AttnWinDev& d, const int32_t* pos0_dev, const int32_t* d_depth, const int32_t* d_kv_slot, int n, cudaStream_t stream);
 bool attn_window_tree_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnWinDev& d, const AttnVerifyBuf& vb, int n,
                           const int32_t* d_anc, const float* q_proj, const float* k_proj, const float* v_proj, const float* idx_qk, float* out,
-                          cudaStream_t stream, std::string& err);
+                          cudaStream_t stream, std::string& err, const int32_t* d_kv_slot = nullptr, bool allow_union = true);
 bool attn_window_commit_tree_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnWinDev& d, const AttnVerifyBuf& vb, int n,
                                  const int32_t* d_win_slots, const int32_t* keep_dev, cudaStream_t stream, std::string& err);
 

@@ -26,6 +26,10 @@ struct PleHash {
     void rows(const int32_t* tok, int n, const int32_t* ctx, uint32_t* out) const;
     // SpecMoEOff++: preserves EOS context-cut rules AND substitutes `image_token_id` (>= 0) for any negative/placeholder token id
     void rows_spec(const int32_t* tok, int n, const int32_t* ctx, int32_t image_token_id, uint32_t* out) const;
+    // Tree16: hashes each node i along its ancestor chain parent[i], parent[parent[i]], ... (falling back to ctx), zero alloc!
+    void rows_tree(const int32_t* tok, const int32_t* parent, int n, const int32_t* ctx, uint32_t* out) const;
+    // Single tree node hash into out[n_heads] (zero alloc, for P4 incremental PLE prefetch during drafting)
+    void rows_tree_one(const int32_t* tok, const int32_t* parent, int node_idx, const int32_t* ctx, uint32_t* out) const;
 };
 
 }  // namespace strata::q4lite

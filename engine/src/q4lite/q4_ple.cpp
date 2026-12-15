@@ -127,4 +127,42 @@ void PleHash::rows_spec(const int32_t* tok, int n, const int32_t* ctx, int32_t i
     }
 }
 
+void PleHash::rows_tree_one(const int32_t* tok, const int32_t* parent, int node_idx, const int32_t* ctx, uint32_t* out) const {
+    const int c = ngram - 1;
+    int32_t chain[8];
+    int cur = node_idx;
+    int ctx_pos = c - 1;
+    for (int s = 0; s < ngram; ++s) {
+        if (cur >= 0) {
+            chain[s] = tok[cur];
+            cur = parent ? parent[cur] : (cur - 1);
+        } else if (ctx_pos >= 0) {
+            chain[s] = ctx[ctx_pos--];
+        } else {
+            chain[s] = eos;
+        }
+    }
+    int64_t sh[8];
+    sh[0] = chain[0];
+    bool eos_cut = false;
+    for (int s = 1; s < ngram; ++s) {
+        if (chain[s] == eos) eos_cut = true;
+        sh[s] = eos_cut ? eos : chain[s];
+    }
+    for (int g = 2; g <= ngram; ++g) {
+        uint64_t mixed = static_cast<uint64_t>(sh[0]) * mult[0];
+        for (int pos = 1; pos < g; ++pos) mixed ^= static_cast<uint64_t>(sh[pos]) * mult[pos];
+        for (int hh = 0; hh < heads_per; ++hh) {
+            const int head = (g - 2) * heads_per + hh;
+            out[head] = static_cast<uint32_t>(mixed % vocab[head] + offset[head]);
+        }
+    }
+}
+
+void PleHash::rows_tree(const int32_t* tok, const int32_t* parent, int n, const int32_t* ctx, uint32_t* out) const {
+    for (int i = 0; i < n; ++i) {
+        rows_tree_one(tok, parent, i, ctx, out + static_cast<size_t>(i) * n_heads);
+    }
+}
+
 }  // namespace strata::q4lite

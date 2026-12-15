@@ -44,4 +44,17 @@ int HostDrafter::propose(int max_k, int* out, int* src, int* match) {
     return n;
 }
 
+int HostDrafter::propose_after(const int* ext, int ext_len, int max_k, int* out, int* src, int* match) {
+    *src = kSrcMtp;
+    *match = 0;
+    if (max_k <= 0 || cfg_.min_match <= 0) return 0;
+    max_k = std::min(max_k, 15);
+    const int n = sfx_->propose_after(reinterpret_cast<const int32_t*>(ext), ext_len, max_k, reinterpret_cast<int32_t*>(out));
+    if (n < cfg_.min_len) return 0;
+    if (sfx_->last_source() == 1 && cfg_.min_match <= 0) return 0;
+    *src = sfx_->last_source() == 2 ? kSrcNumeric : kSrcLookup;
+    *match = sfx_->last_match();
+    return n;
+}
+
 }  // namespace strata::q4lite
