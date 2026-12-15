@@ -213,18 +213,21 @@ bool gdn_scratch_assign(const GdnShape& s, int max_n, void* base, GdnScratch& o)
 }
 size_t gdn_verify_bytes(const GdnShape& s, int max_n) {
     const size_t n = static_cast<size_t>(std::max(kGdnVerifyMax, max_n));
-    return 2 * al16(n * s.conv_dim() * 4) + 2 * al16(n * s.hv * 4);
+    const size_t k_dim = static_cast<size_t>(s.hk) * s.S;
+    const size_t v_dim = static_cast<size_t>(s.hv) * s.S;
+    return al16(n * s.conv_dim() * 4) + al16(n * k_dim * 4) + al16(n * v_dim * 4) + al16(n * s.hv * 4);
 }
 bool gdn_verify_assign(const GdnShape& s, void* base, GdnVerifyBuf& o, int max_n) {
     if (!base) return false;
     const int cap = std::max(kGdnVerifyMax, max_n);
     const size_t n = static_cast<size_t>(cap);
+    const size_t k_dim = static_cast<size_t>(s.hk) * s.S;
+    const size_t v_dim = static_cast<size_t>(s.hv) * s.S;
     uint8_t* p = (uint8_t*) base;
-    o.qkv = (float*) p;  p += al16(n * s.conv_dim() * 4);
-    o.h = (float*) p;    p += al16(n * s.conv_dim() * 4);
-    o.gate = (float*) p; p += al16(n * s.hv * 4);
-    o.beta = (float*) p;
-    o.z = nullptr;
+    o.qkv  = (float*) p; p += al16(n * s.conv_dim() * 4);
+    o.k    = (float*) p; p += al16(n * k_dim * 4);
+    o.u    = (float*) p; p += al16(n * v_dim * 4);
+    o.gate = (float*) p;
     o.n = 0;
     o.cap = cap;
     return true;
@@ -285,7 +288,7 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     if (st.S_bf16 && N < 64) {
         // Direct BF16x2 multi-token advance (zero S_tmp round-trip, bit-identical to N sequential B=1 decodes).
         halo_gdn::k_halo_gdn_verify_gates_conv<<<static_cast<unsigned>(C / S), S, 0, stream>>>(
-            st.hist, qkv, w.conv, a, b, w.dt_bias, w.ssm_a, nullptr, sc.h, sc.gate, sc.beta, N, C, qk_heads, s.hv, kEps);
+            st.hist, qkv, w.conv, a, b, w.dt_bias, w.ssm_a, nullptr, sc.h, nullptr, nullptr, sc.gate, sc.beta, N, C, qk_heads, s.hv, kEps);
         conv_hist_kernel<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, C);
         halo_gdn::k_halo_gdn_verify_bf16x2<true><<<static_cast<unsigned>(s.hv), dim3(S / 2, halo_gdn::kRG), 0, stream>>>(
             st.S_bf16, sc.h, sc.gate, sc.beta, z, w.norm, kEps, y, N, C, s.hk, s.hv);
@@ -388,64 +391,62 @@ bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState&
 bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb, const float* qkv, const float* z, const float* a,
                 const float* b, int N, float* y, cudaStream_t stream, std::string& err) {
     if (!shape_ok(s, err)) return false;
-    if (N < 1 || N > vb.cap) return fail(err, "gdn_verify: N out of range");
+    if (N < 1 || N > kGdnVerifyMax || N > vb.cap || N > sc.max_n) return fail(err, "gdn_verify: N out of range");
     const int C = s.conv_dim(), qk_heads = 2 * s.hk;
-    namespace K = strata::kernels;
-    // Fused gates + vb.qkv copy + sliding-window conv1d + SiLU + L2 (hist untouched, skips unused vb.z copy).
+    // Fused gates + vb.qkv copy + sliding-window conv1d + SiLU + L2 -> split (sc.h [q], vb.k [k], vb.u [v], vb.gate, sc.beta).
     halo_gdn::k_halo_gdn_verify_gates_conv<<<static_cast<unsigned>(C / S), S, 0, stream>>>(
-        st.hist, qkv, w.conv, a, b, w.dt_bias, w.ssm_a, vb.qkv, vb.h, vb.gate, vb.beta, N, C, qk_heads, s.hv, kEps);
+        st.hist, qkv, w.conv, a, b, w.dt_bias, w.ssm_a, vb.qkv, sc.h, vb.k, vb.u, vb.gate, sc.beta, N, C, qk_heads, s.hv, kEps);
     if (st.S_bf16) {
         halo_gdn::k_halo_gdn_verify_bf16x2_c64<<<dim3(static_cast<unsigned>(s.hv), 2u), dim3(32, halo_gdn::kRG), 0, stream>>>(
-            st.S_bf16, vb.h, vb.gate, vb.beta, y, N, C, s.hk, s.hv);
+            st.S_bf16, sc.h, vb.k, vb.u, vb.gate, sc.beta, y, N, s.hk, s.hv);
         out_norm_kernel<<<static_cast<unsigned>(N * s.hv), S, 0, stream>>>(y, z, w.norm, y, kEps);
         vb.n = N;
-        (void) sc;
         return launch_ok(err, "gdn_verify(bf16x2_c64)");
     }
-    if (N > kGdnVerifyMax) return fail(err, "gdn_verify: wide window requires BF16 GDN");
-    K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, z, w.norm, kEps, y, s.hk, s.hv, N, nullptr, stream);   // state NOT written
+    halo_gdn::k_halo_gdn_verify_f32_c128<<<dim3(static_cast<unsigned>(s.hv), 4u), dim3(32, halo_gdn::kRG), 0, stream>>>(
+        st.S, sc.h, vb.k, vb.u, vb.gate, sc.beta, y, N, s.hk, s.hv);
+    out_norm_kernel<<<static_cast<unsigned>(N * s.hv), S, 0, stream>>>(y, z, w.norm, y, kEps);
     vb.n = N;
-    (void) sc;
-    return launch_ok(err, "gdn_verify");
+    return launch_ok(err, "gdn_verify(f32_c128)");
 }
 
 // graph form of the commit: the window size n is a constant of the graph, the accepted count is read from DEVICE memory (0 .. n leaves nothing to do for 0)
 bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const GdnVerifyBuf& vb, int n, const int32_t* keep_dev, cudaStream_t stream,
                     std::string& err) {
     if (!shape_ok(s, err)) return false;
-    if (n < 1 || n > vb.cap) return fail(err, "gdn_commit_dev: n out of range");
+    if (n < 1 || n > kGdnVerifyMax || n > vb.cap) return fail(err, "gdn_commit_dev: n out of range");
     (void) w;
     (void) sc;
     const int C = s.conv_dim();
     k_bw_gdn_conv_commit_lin<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, vb.qkv, C, keep_dev);
     if (st.S_bf16) {
-        halo_gdn::k_halo_gdn_commit_bf16x2<<<dim3(static_cast<unsigned>(s.hv), 2u), dim3(32, halo_gdn::kRG), 0, stream>>>(
-            st.S_bf16, vb.h, vb.gate, vb.beta, C, s.hk, s.hv, keep_dev, 0);
-        return launch_ok(err, "gdn_commit_dev(bf16x2)");
+        halo_gdn::k_halo_gdn_commit_u_bf16x2<false><<<dim3(static_cast<unsigned>(s.hv), 2u), dim3(32, halo_gdn::kRG), 0, stream>>>(
+            st.S_bf16, vb.k, vb.u, vb.gate, s.hk, s.hv, nullptr, keep_dev, 0);
+        return launch_ok(err, "gdn_commit_dev(u_bf16x2)");
     }
-    halo_gdn::k_halo_gdn_commit_f32<<<dim3(static_cast<unsigned>(s.hv), 4u), dim3(32, halo_gdn::kRG), 0, stream>>>(
-        st.S, vb.h, vb.gate, vb.beta, C, s.hk, s.hv, keep_dev, 0);
-    return launch_ok(err, "gdn_commit_dev(f32)");
+    halo_gdn::k_halo_gdn_commit_u_f32<false><<<dim3(static_cast<unsigned>(s.hv), 4u), dim3(32, halo_gdn::kRG), 0, stream>>>(
+        st.S, vb.k, vb.u, vb.gate, s.hk, s.hv, nullptr, keep_dev, 0);
+    return launch_ok(err, "gdn_commit_dev(u_f32)");
 }
 
 bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb, int n_keep, cudaStream_t stream, std::string& err) {
     if (!shape_ok(s, err)) return false;
-    if (n_keep < 0 || n_keep > vb.n) return fail(err, "gdn_commit: n_keep out of range");
+    if (n_keep < 0 || n_keep > vb.n || n_keep > kGdnVerifyMax) return fail(err, "gdn_commit: n_keep out of range");
     if (n_keep == 0) { vb.n = 0; return true; }
     (void) w;
     (void) sc;
     const int C = s.conv_dim();
     conv_hist_kernel<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, vb.qkv, n_keep, C);
     if (st.S_bf16) {
-        halo_gdn::k_halo_gdn_commit_bf16x2<<<dim3(static_cast<unsigned>(s.hv), 2u), dim3(32, halo_gdn::kRG), 0, stream>>>(
-            st.S_bf16, vb.h, vb.gate, vb.beta, C, s.hk, s.hv, nullptr, n_keep);
+        halo_gdn::k_halo_gdn_commit_u_bf16x2<false><<<dim3(static_cast<unsigned>(s.hv), 2u), dim3(32, halo_gdn::kRG), 0, stream>>>(
+            st.S_bf16, vb.k, vb.u, vb.gate, s.hk, s.hv, nullptr, nullptr, n_keep);
         vb.n = 0;
-        return launch_ok(err, "gdn_commit(bf16x2)");
+        return launch_ok(err, "gdn_commit(u_bf16x2)");
     }
-    halo_gdn::k_halo_gdn_commit_f32<<<dim3(static_cast<unsigned>(s.hv), 4u), dim3(32, halo_gdn::kRG), 0, stream>>>(
-        st.S, vb.h, vb.gate, vb.beta, C, s.hk, s.hv, nullptr, n_keep);
+    halo_gdn::k_halo_gdn_commit_u_f32<false><<<dim3(static_cast<unsigned>(s.hv), 4u), dim3(32, halo_gdn::kRG), 0, stream>>>(
+        st.S, vb.k, vb.u, vb.gate, s.hk, s.hv, nullptr, nullptr, n_keep);
     vb.n = 0;
-    return launch_ok(err, "gdn_commit(f32)");
+    return launch_ok(err, "gdn_commit(u_f32)");
 }
 
 bool gdn_verify_tree(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb,
@@ -453,20 +454,19 @@ bool gdn_verify_tree(const GdnShape& s, const GdnWeights& w, const GdnState& st,
                      const int32_t* d_parent, const int32_t* d_gdn_save, const int32_t* d_gdn_load,
                      float* y, cudaStream_t stream, std::string& err) {
     if (!shape_ok(s, err)) return false;
-    if (N < 1 || N > kGdnVerifyMax || N > vb.cap) return fail(err, "gdn_verify_tree: N out of range");
+    if (N < 1 || N > kGdnVerifyMax || N > vb.cap || N > sc.max_n) return fail(err, "gdn_verify_tree: N out of range");
     const int C = s.conv_dim(), qk_heads = 2 * s.hk;
     halo_gdn::k_halo_gdn_verify_gates_conv_tree<<<static_cast<unsigned>(C / S), S, 0, stream>>>(
-        st.hist, qkv, w.conv, a, b, w.dt_bias, w.ssm_a, d_parent, vb.qkv, vb.h, vb.gate, vb.beta, N, C, qk_heads, s.hv, kEps);
+        st.hist, qkv, w.conv, a, b, w.dt_bias, w.ssm_a, d_parent, vb.qkv, sc.h, vb.k, vb.u, vb.gate, sc.beta, N, C, qk_heads, s.hv, kEps);
     if (st.S_bf16) {
         halo_gdn::k_halo_gdn_verify_tree_bf16x2<<<dim3(static_cast<unsigned>(s.hv), 4u), dim3(16, halo_gdn::kRG), 0, stream>>>(
-            st.S_bf16, vb.h, vb.gate, vb.beta, d_gdn_save, d_gdn_load, y, N, C, s.hk, s.hv);
+            st.S_bf16, sc.h, vb.k, vb.u, vb.gate, sc.beta, d_gdn_save, d_gdn_load, y, N, s.hk, s.hv);
     } else {
         halo_gdn::k_halo_gdn_verify_tree_f32<<<dim3(static_cast<unsigned>(s.hv), 8u), dim3(16, halo_gdn::kRG), 0, stream>>>(
-            st.S, vb.h, vb.gate, vb.beta, d_gdn_save, d_gdn_load, y, N, C, s.hk, s.hv);
+            st.S, sc.h, vb.k, vb.u, vb.gate, sc.beta, d_gdn_save, d_gdn_load, y, N, s.hk, s.hv);
     }
     out_norm_kernel<<<static_cast<unsigned>(N * s.hv), S, 0, stream>>>(y, z, w.norm, y, kEps);
     vb.n = N;
-    (void) sc;
     return launch_ok(err, "gdn_verify_tree");
 }
 
@@ -479,13 +479,13 @@ bool gdn_commit_tree_dev(const GdnShape& s, const GdnWeights& w, const GdnState&
     const int C = s.conv_dim();
     k_bw_gdn_conv_commit_tree<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, vb.qkv, C, d_win_slots, keep_dev);
     if (st.S_bf16) {
-        halo_gdn::k_halo_gdn_commit_bf16x2_tree<<<dim3(static_cast<unsigned>(s.hv), 2u), dim3(32, halo_gdn::kRG), 0, stream>>>(
-            st.S_bf16, vb.h, vb.gate, vb.beta, C, s.hk, s.hv, d_win_slots, keep_dev);
-        return launch_ok(err, "gdn_commit_tree_dev(bf16x2)");
+        halo_gdn::k_halo_gdn_commit_u_bf16x2<true><<<dim3(static_cast<unsigned>(s.hv), 2u), dim3(32, halo_gdn::kRG), 0, stream>>>(
+            st.S_bf16, vb.k, vb.u, vb.gate, s.hk, s.hv, d_win_slots, keep_dev, 0);
+        return launch_ok(err, "gdn_commit_tree_dev(u_bf16x2)");
     }
-    halo_gdn::k_halo_gdn_commit_f32_tree<<<dim3(static_cast<unsigned>(s.hv), 4u), dim3(32, halo_gdn::kRG), 0, stream>>>(
-        st.S, vb.h, vb.gate, vb.beta, C, s.hk, s.hv, d_win_slots, keep_dev);
-    return launch_ok(err, "gdn_commit_tree_dev(f32)");
+    halo_gdn::k_halo_gdn_commit_u_f32<true><<<dim3(static_cast<unsigned>(s.hv), 4u), dim3(32, halo_gdn::kRG), 0, stream>>>(
+        st.S, vb.k, vb.u, vb.gate, s.hk, s.hv, d_win_slots, keep_dev, 0);
+    return launch_ok(err, "gdn_commit_tree_dev(u_f32)");
 }
 
 }  // namespace strata::q4lite

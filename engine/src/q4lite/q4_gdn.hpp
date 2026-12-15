@@ -67,12 +67,14 @@ size_t gdn_scratch_bytes(const GdnShape& s, int max_n);
 bool gdn_scratch_assign(const GdnShape& s, int max_n, void* base, GdnScratch& out);   // carve a GdnScratch out of gdn_scratch_bytes of memory (16 B aligned)
 
 // the inputs a commit needs again (one per layer while a verify window is pending)
+// RecoverSSM cached-u_t layout: q and beta stay in shared transient GdnScratch (sc.h / sc.beta);
+// per-layer vb stores qkv (conv1d commit), k (L2-normed keys), u (v from conv1d, overwritten in-place
+// with delta correction u_t = beta_t * (v_t - g_t * S_{t-1}^T k_t) by verify), and gate.
 struct GdnVerifyBuf {
     float* qkv = nullptr;                    // [cap][conv_dim]
-    float* h = nullptr;                      // [cap][conv_dim]
+    float* k = nullptr;                      // [cap][hk * S]
+    float* u = nullptr;                      // [cap][hv * S] (v before verify, u_t delta after verify)
     float* gate = nullptr;                   // [cap][hv]
-    float* beta = nullptr;                   // [cap][hv]
-    float* z = nullptr;                      // [kGdnVerifyMax][val_dim] (only used when !bw_gdn_split_active)
     int n = 0;                               // tokens of the pending window
     int cap = kGdnVerifyMax;                 // allocated max window size (16 or 64)
 };
