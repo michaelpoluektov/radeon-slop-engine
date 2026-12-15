@@ -44,7 +44,7 @@ struct SpecStats {
     long width_sum = 0;               // sum of the verify window widths N
     long ext_rounds = 0, ext_drafted = 0, ext_accepted = 0;   // rounds with an external window, its draft tokens, those accepted ("forced" tokens)
     long src_rounds[4] = {0, 0, 0, 0}, src_drafted[4] = {0, 0, 0, 0}, src_accepted[4] = {0, 0, 0, 0};   // per source: 0 = MTP chain, 1 = suffix lookup, 2 = numeric progression, 3 = grammar
-    // Dynamic cost-benefit MTP & branching tree telemetry (--mtp-dynamic / --mtp-tree)
+    // Dynamic cost-benefit MTP & branching tree telemetry (--mtp-tree / --mtp-max-n)
     long tree_rounds = 0;             // rounds verified with a branching tree (N >= 2 && !is_linear)
     long branch_taken_rounds = 0;     // tree rounds where a non-primary sibling arm (sib_rank > 0) was accepted
     long plain_fallback_rounds = 0;   // dynamic rounds that fell back to graphed B=1 decode (N == 1)
@@ -56,8 +56,7 @@ struct SpecStats {
 };
 
 struct DynamicMtpCfg {
-    bool enabled = false;             // --mtp-dynamic: dynamic cost-benefit variable depth (up to max_n)
-    bool allow_branching = true;      // --mtp-tree / --no-mtp-tree: allow k-ary tree splits
+    bool allow_branching = false;     // --mtp-tree / --no-mtp-tree: allow k-ary tree splits (opt-in)
     int max_n = 16;                   // --mtp-max-n N (2..16)
     std::string expert_model_mode = "auto";  // --mtp-expert-model auto|tierc|tierb|tiera|uniform
     bool direct_ple = false;          // true when PLE runs in PleIo::Direct mode (P4 prefetch active)
@@ -87,19 +86,9 @@ public:
     const float* streams() const;       // device [n][hc*D] of the last call (the drafter's own residual streams)
     const float* last_stream() const;   // the last row of streams(): the input of the next draft step
 
-    // ---- graph-based speculative cycle (K drafts per round).  After prefill: spec_prime(pn = the first position of the next window, d1 = the first draft from the last
-    // prefill step) chains the other drafts.  Each round, after Q4Engine::spec_launch(window of K + 1): spec_enqueue_wait runs (graphs) the refresh window with the true
-    // residuals of the kept rows (device `keep`), the draft steps 2..K, and does the ONE host sync of the round: rep[0] = keep, rep[1 + i] = the target's token of window
-    // row i, rep[5 + j] = draft j + 1 of the next window.
-    bool spec_init(int K, std::string& err);
-    bool spec_prime(int pn, int d1, int* drafts, std::string& err);
-    bool spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std::string& err);
-    void set_graphs(bool on);
-    bool load_screen(const Q4File& target, std::string& err);   // draft over the 65536 token ids of the target file's Section 2 screen head (S4_K)
+    bool load_screen(const Q4File& target, std::string& err);   // draft over the token ids of the target file's Section 2 screen head (S4_K)
     bool using_screen() const;                                  // true when Section 2 S4_K screen head is active
-    bool set_tail(int T, std::string& err);   // --mtp-tail T (0..8, 0 = off): windows wider than T refresh only the last T kept rows in the drafter (one pass of T rows)
     void set_head_rows(int n);          // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
-    void set_need_conf(bool on);        // when false (default unless --mtp-conf > 0), skip top1_prob softmax so lossless bit-plane lm_head can run!
     void set_pos_offset(int off);       // logical -> MTP KV offset for bounded prompt-tail catch-up (keeps MTP KV cells contiguous at 0..)
     int pos_offset() const;
     int max_ctx() const;
@@ -134,15 +123,7 @@ private:
     std::unique_ptr<Impl> p_;
 };
 
-// Greedy speculative decoding (K drafts per round, 1 <= K <= 3).  The result is the token sequence plain greedy decoding gives (up to the numerics of a batched
-// verify window).  prompt: ids, P >= 1.  eng and mtp are initialised and empty (eng.reset(), mtp.reset() are called here).
-// graphs: the graph-based cycle (needs the mixers' window graphs for K + 1 tokens), else the eager one (forward_spec / spec_commit / Q4Mtp::step)
-bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs = true);
-
-
-// Speculative SAMPLING (also greedy with penalties): the same cycle with the greedy drafts as point-mass proposals and the acceptance decided on the host from the window logits:
-// draft d of row j is kept with probability p_j(d), p_j = the filtered / penalised distribution of the serve's sampler; a rejection draws from p_j without d, a fully accepted window
-// draws a bonus token from the last row.  The output distribution equals plain sampling from p (lossless); temperature <= 0 and no penalties gives the greedy ids.
+// Speculative sampling parameters (lossless rejection sampling; temperature <= 0 and no penalties gives greedy).
 struct SpecSampling {
     float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
     int top_k = 64;
@@ -151,7 +132,6 @@ struct SpecSampling {
     int pen_last_n = 64, pen_from = -1;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
 };
-bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err, bool force_host = false);
 
 // Host-side lossless rejection sampling of point-mass greedy drafts win[1..N-1] against N x V window logits win_lg.
 void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win, const SpecSampling& sp,
@@ -160,11 +140,7 @@ void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win,
                               int& keep_out, int& next_tok_out);
 
 
-// The cycle as an object (CLI loops and --serve).  One per engine + drafter.  The caller prefills with Q4Engine::forward chunk by chunk and calls chunk() after each non-last chunk
-// (next_tok = the first token of the next chunk) and start() after the last one's forward, once the first token is known; the drafter's rows need the engine's streams of that
-// forward, so nothing else may run on the engine in between.  decode() then runs rounds: seq = the history INCLUDING the pending token (emitted, counted in `made`, not yet fed);
-// every produced token goes to seq, to `made` (up to `limit`) and to emit(); emit returning false ends the call (Stopped).  NeedPlain: there is no room for a window (or no window
-// graphs): the caller feeds seq.back() through Q4Engine::forward and goes on one token at a time.
+// Dynamic cost-benefit speculative decoder (CLI loops and --serve).  One per engine + drafter.
 // Non-allocating callable views for SpecDecoder::decode() hot callbacks (zero std::function heap spills).
 struct EmitRef {
     bool (*fn)(void*, int) = nullptr;
@@ -205,7 +181,7 @@ struct CancelRef {
 class SpecDecoder {
 public:
     enum class DecodeEnd { Done, Stopped, Cancel, NeedPlain };
-    SpecDecoder(Q4Engine& e, Q4Mtp& m, int K);
+    SpecDecoder(Q4Engine& e, Q4Mtp& m);
     ~SpecDecoder();
     bool force_host = false;               // the host-accept cycle even for greedy requests (tests)
     void reset();                          // the engine was reset: the drafter starts empty
@@ -215,23 +191,15 @@ public:
     bool decode(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng, EmitRef emit,
                 CancelRef cancelled, SpecStats* st, DecodeEnd& end, std::string& err);
     int drafter_pos() const { return mtp_pos_; }
-    // host draft sources (q4_draft.hpp): off unless set (`--lookup`, `--num-draft`).  capacity: history tokens the suffix index holds (max context + slack)
+    // host draft sources (q4_draft.hpp): default lookup=4 with --mtp (`--lookup 0` disables), `--num-draft`.
     void set_lookup(const LookupCfg& cfg, size_t capacity);
     const LookupCfg& lookup() const { return lk_; }
     void set_dynamic(const DynamicMtpCfg& cfg);
     const DynamicMtpCfg& dynamic_cfg() const { return dcfg_; }
-    // runs every window size 2..lookup().max_t once (eager, capture, launch) on the empty engine so that no request pays for graph capture; leaves engine and drafter empty
-    bool warm(std::string& err);
 private:
     struct Scratch;
-    bool decode_dynamic(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng,
-                        EmitRef emit, CancelRef cancelled,
-                        SpecStats* st, DecodeEnd& end, std::string& err);
     Q4Engine& eng_;
     Q4Mtp& mtp_;
-    int K_;
-    int dr_[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    float dconf_[8] = {1, 1, 1, 1, 1, 1, 1, 1};   // the draft head's top-1 probability of each draft of the next window
     int mtp_pos_ = 0;
     LookupCfg lk_;
     DynamicMtpCfg dcfg_;
@@ -239,7 +207,6 @@ private:
     DraftTopK root_draft_;
     bool have_root_draft_ = false;
     std::unique_ptr<HostDrafter> hd_;
-    std::unique_ptr<strata::spec::SuffixDrafter> halo_pld_;   // STRATA_HALO_Q4: 0-ms Zen 5 PLD suffix graft (N <= 16)
     std::unique_ptr<Scratch> sc_;                             // pre-allocated reusable decode/prefill host scratch
 };
 

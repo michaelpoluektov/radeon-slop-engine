@@ -17,12 +17,20 @@ let
     "--model"
     cfg.modelPath
     "--serve"
+  ]
+  ++ lib.optionals (cfg.poolMib != null) [
     "--pool-mib"
     (toString cfg.poolMib)
+  ]
+  ++ lib.optionals (cfg.kvFormat != null) [
     "--kv"
     cfg.kvFormat
+  ]
+  ++ lib.optionals (cfg.maxContext != null) [
     "--max-ctx"
     (toString cfg.maxContext)
+  ]
+  ++ lib.optionals (cfg.embedIo != null) [
     "--embed-io"
     cfg.embedIo
   ]
@@ -30,47 +38,44 @@ let
     "--chunk"
     (toString cfg.chunkSize)
   ]
-  ++ lib.optionals (cfg.parallelSlots > 1) [
+  ++ lib.optionals (cfg.parallelSlots != null) [
     "--parallel"
     (toString cfg.parallelSlots)
   ]
-  ++ lib.optionals (cfg.plePath != null) [
-    "--ple-gguf"
-    cfg.plePath
-    "--ple-io"
-    cfg.pleIo
-  ]
+  ++ lib.optionals (cfg.plePath != null) (
+    [
+      "--ple-gguf"
+      cfg.plePath
+    ]
+    ++ lib.optionals (cfg.pleIo != null) [
+      "--ple-io"
+      cfg.pleIo
+    ]
+  )
   ++ lib.optionals (cfg.mtpPath != null) (
     [
       "--mtp"
       cfg.mtpPath
     ]
-    ++ lib.optionals cfg.mtpDynamic [
-      "--mtp-dynamic"
+    ++ lib.optionals (cfg.mtpTree != null) [
       (if cfg.mtpTree then "--mtp-tree" else "--no-mtp-tree")
+    ]
+    ++ lib.optionals (cfg.mtpMaxN != null) [
       "--mtp-max-n"
       (toString cfg.mtpMaxN)
+    ]
+    ++ lib.optionals (cfg.mtpExpertModel != null) [
       "--mtp-expert-model"
       cfg.mtpExpertModel
     ]
-    ++ lib.optionals (!cfg.mtpDynamic && cfg.spec > 0) [
-      "--no-mtp-dynamic"
-      "--spec"
-      (toString cfg.spec)
-      "--mtp-conf"
-      (toString cfg.mtpConf)
+    ++ lib.optionals (cfg.mtpScreen != null) [
+      (if cfg.mtpScreen then "--mtp-screen" else "--no-mtp-screen")
     ]
   )
-  ++ lib.optionals (cfg.lookup > 0) (
-    [
-      "--lookup"
-      (toString cfg.lookup)
-    ]
-    ++ lib.optionals (!cfg.mtpDynamic && cfg.lookupMaxT > 0) [
-      "--lookup-max-t"
-      (toString cfg.lookupMaxT)
-    ]
-  )
+  ++ lib.optionals (cfg.lookup != null) [
+    "--lookup"
+    (toString cfg.lookup)
+  ]
   ++ lib.optionals (cfg.visionPath != null) [
     "--vision"
     cfg.visionPath
@@ -116,25 +121,29 @@ in
     };
 
     pleIo = lib.mkOption {
-      type = lib.types.enum [
-        "auto"
-        "direct"
-        "ram"
-        "mmap"
-      ];
-      default = "direct";
-      description = "I/O mode for the PLE table (`--ple-io`) when `plePath` is set.";
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "auto"
+          "direct"
+          "ram"
+          "mmap"
+        ]
+      );
+      default = null;
+      description = "Optional I/O mode override for the PLE table (`--ple-io`) when `plePath` is set; `null` lets the engine choose its default (`direct`).";
     };
 
     embedIo = lib.mkOption {
-      type = lib.types.enum [
-        "auto"
-        "disk"
-        "host"
-        "gpu"
-      ];
-      default = "disk";
-      description = "Storage/placement mode for `embed_tokens` (`--embed-io`).";
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "auto"
+          "disk"
+          "host"
+          "gpu"
+        ]
+      );
+      default = null;
+      description = "Optional storage/placement override for `embed_tokens` (`--embed-io`); `null` lets the engine choose its default (`disk`).";
     };
 
     mtpPath = lib.mkOption {
@@ -152,107 +161,96 @@ in
     };
 
     poolMib = lib.mkOption {
-      type = lib.types.ints.unsigned;
-      default = 18432;
+      type = lib.types.nullOr lib.types.ints.unsigned;
+      default = null;
+      example = 18432;
       description = ''
-        Hard-bounded unified StaticPool memory cap in MiB (`--pool-mib`).
-        Defaults to 18432 MiB (18 GiB), sized for Compact-v3 + MTP + up to 64K INT8 KV +
-        transient Vision inside a 75% RAM budget on 32 GiB UMA hosts (~27 GiB OS RAM with
-        4 GiB BIOS VRAM carveout). Set to 0 to disable the static pool.
+        Optional hard-bounded unified StaticPool memory cap override in MiB (`--pool-mib`).
+        When `null`, the engine uses its built-in default (18432 MiB / 18 GiB). Set to 0 to disable the static pool.
       '';
     };
 
     kvFormat = lib.mkOption {
-      type = lib.types.enum [
-        "fp16"
-        "int8"
-        "fp8"
-        "k8v4"
-        "q4_0"
-      ];
-      default = "int8";
-      description = "KV cache quantization format (`--kv`).";
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "fp16"
+          "int8"
+          "fp8"
+          "k8v4"
+          "q4_0"
+        ]
+      );
+      default = null;
+      description = "Optional KV cache quantization format override (`--kv`); `null` lets the engine choose its default (`int8`).";
     };
 
     maxContext = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 8192;
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
       example = 32768;
-      description = "Maximum sequence context length in tokens (`--max-ctx`).";
+      description = "Optional maximum sequence context length override in tokens (`--max-ctx`); `null` lets the engine choose its default (`32768`).";
     };
 
     chunkSize = lib.mkOption {
       type = lib.types.nullOr lib.types.ints.positive;
-      default = 1024;
-      description = "Prefill chunk size in tokens (`--chunk`), or `null` to use engine defaults.";
+      default = null;
+      example = 1024;
+      description = "Optional prefill chunk size override in tokens (`--chunk`); `null` lets the engine choose its default (`1024`).";
     };
 
     parallelSlots = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 1;
-      description = "Number of concurrent continuous-batching slots (`--parallel`).";
-    };
-
-    mtpDynamic = lib.mkOption {
-      type = lib.types.bool;
-      default = true;
-      description = "Enable dynamic cost-benefit variable-depth MTP (`--mtp-dynamic`, up to `mtpMaxN`) when `mtpPath` is set; set to `false` for legacy static `--spec` / `--mtp-conf`.";
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 2;
+      description = "Optional concurrent continuous-batching slots override (`--parallel`); `null` lets the engine choose its default (`1`).";
     };
 
     mtpTree = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = "Opt-in branching tree speculative drafting & verification (`--mtp-tree`) when `mtpDynamic` is enabled.";
+      type = lib.types.nullOr lib.types.bool;
+      default = null;
+      description = "Optional override for branching tree speculative drafting & verification (`--mtp-tree` / `--no-mtp-tree`) when `mtpPath` is set; `null` uses the engine default (`false`).";
     };
 
     mtpMaxN = lib.mkOption {
-      type = lib.types.ints.between 2 16;
-      default = 16;
-      description = "Maximum dynamic verify window size (`--mtp-max-n`) when `mtpDynamic` is enabled.";
+      type = lib.types.nullOr (lib.types.ints.between 2 16);
+      default = null;
+      example = 16;
+      description = "Optional override for maximum dynamic verify window size (`--mtp-max-n`) when `mtpPath` is set; `null` uses the engine default (`16`).";
     };
 
     mtpExpertModel = lib.mkOption {
-      type = lib.types.enum [
-        "auto"
-        "tierc"
-        "tierb"
-        "tiera"
-        "uniform"
-      ];
-      default = "auto";
-      description = "Expected-unique-experts predictor tier (`--mtp-expert-model`) used by dynamic MTP.";
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "auto"
+          "tierc"
+          "tierb"
+          "tiera"
+          "uniform"
+        ]
+      );
+      default = null;
+      description = "Optional override for the expected-unique-experts predictor tier (`--mtp-expert-model`) when `mtpPath` is set; `null` uses the engine default (`auto`).";
     };
 
-    spec = lib.mkOption {
-      type = lib.types.ints.between 0 8;
-      default = 3;
-      description = "Legacy static MTP speculative draft depth (`--spec`), applied when `mtpPath` is set, `mtpDynamic = false`, and `spec > 0`.";
-    };
-
-    mtpConf = lib.mkOption {
-      type = lib.types.numbers.between 0 1;
-      default = 0.5;
-      description = "Legacy static MTP cumulative confidence gate threshold (`--mtp-conf`); 0 disables gating.";
+    mtpScreen = lib.mkOption {
+      type = lib.types.nullOr lib.types.bool;
+      default = null;
+      description = "Optional override for the Section 2 frequency-sorted MTP screen head (`--mtp-screen` / `--no-mtp-screen`) when `mtpPath` is set; `null` uses the engine default (`false`).";
     };
 
     lookup = lib.mkOption {
-      type = lib.types.ints.unsigned;
-      default = 4;
-      description = "Suffix-lookup minimum match length (`--lookup`); 0 disables suffix drafting.";
-    };
-
-    lookupMaxT = lib.mkOption {
-      type = lib.types.ints.between 0 16;
-      default = 8;
-      description = "Maximum verify window for legacy static suffix-lookup hits (`--lookup-max-t`, ignored when `mtpDynamic = true`).";
+      type = lib.types.nullOr lib.types.ints.unsigned;
+      default = null;
+      example = 4;
+      description = "Optional suffix-lookup minimum match length override (`--lookup`); `null` lets the engine choose its default (`4` when `mtpPath` is set), `0` explicitly disables suffix drafting.";
     };
 
     extraArgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
       example = [
-        "--mtp-conf"
-        "0.35"
+        "--mtp-vocab"
+        "65536"
       ];
       description = "Additional command-line arguments passed verbatim to `qwen4-engine`.";
     };

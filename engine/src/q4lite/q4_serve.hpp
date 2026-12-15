@@ -58,11 +58,10 @@ struct ServeCfg {
     int vram_ranks = 0, host_ranks = 0;
     double h2d_mb_per_tok = 0.0;                      // expert bytes the kernels read from host memory per decoded token (tier B), reported in STAT
     Q4Mtp* mtp = nullptr;                             // the MTP drafter (--mtp): speculative decoding, `spec=mtp` in INFO
-    int spec_k = 2;                                   // drafts per round
     int n_embd = 2048;                                // the model width (the picture rows must match it)
     int slots = 1;                                    // --parallel N: batch slots (q4_serve_batch.hpp); 1 = the single-request loop below
-    LookupCfg lookup;                                 // host draft sources (--lookup / --num-draft); off by default
-    DynamicMtpCfg dynamic_mtp;                        // dynamic cost-benefit variable depth / branching tree (--mtp-dynamic / --mtp-tree)
+    LookupCfg lookup;                                 // host draft sources (--lookup / --num-draft); --lookup 4 default with --mtp
+    DynamicMtpCfg dynamic_mtp;                        // dynamic cost-benefit variable depth / branching tree (--mtp-tree / --mtp-max-n)
     Q4Vision* vision = nullptr;                       // --vision: the picture reader (header checked, weights on the card at the first picture); null = pictures are off (ERR image)
     int64_t prefill_yield_tokens = 0;                 // STRATA_PREFILL_YIELD_TOKENS / --prefill-yield-tokens (q4_serve_batch.hpp): 0 = off (every pass reads `chunk` tokens)
     bool prefill_yield_exact = false;                 // STRATA_PREFILL_YIELD_TOKENS_EXACT: whole chunks only (prefill_yield.hpp)
@@ -469,14 +468,12 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     const size_t line_cap = std::max<size_t>(131072u, static_cast<size_t>(max_ctx) * 8u + 4096u);
     std::string err, perr;
     std::unique_ptr<SpecDecoder> spec;
-    if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
-    if (spec && cfg.lookup.enabled()) {
-        spec->set_lookup(cfg.lookup, static_cast<size_t>(max_ctx) + 4096);
-        std::string werr;
-        if (cfg.lookup.warm && !cfg.dynamic_mtp.enabled && !spec->warm(werr)) { proto("ERR lookup warm-up: %s", werr.c_str()); return 1; }
-        std::fprintf(stderr, "q4-lite: host drafts on (lookup min match %d, max window %d, numeric digit0 %d)\n", cfg.lookup.min_match, cfg.lookup.max_t, cfg.lookup.digit0);
-    }
-    if (spec && cfg.dynamic_mtp.enabled) {
+    if (cfg.mtp) {
+        spec.reset(new SpecDecoder(E, *cfg.mtp));
+        if (cfg.lookup.enabled()) {
+            spec->set_lookup(cfg.lookup, static_cast<size_t>(max_ctx) + 4096);
+            std::fprintf(stderr, "q4-lite: host drafts on (lookup min match %d, numeric digit0 %d)\n", cfg.lookup.min_match, cfg.lookup.digit0);
+        }
         spec->set_dynamic(cfg.dynamic_mtp);
         std::fprintf(stderr, "q4-lite: dynamic MTP on (tree=%d, max_n=%d, expert_model=%s)\n",
                      cfg.dynamic_mtp.allow_branching ? 1 : 0, cfg.dynamic_mtp.max_n, cfg.dynamic_mtp.expert_model_mode.c_str());
@@ -518,7 +515,6 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
           cfg.vision && E.mm_enabled() ? 1 : 0, kvs0.max_pages, cfg.extra_info.c_str());
     if (cfg.seal_on_ready && global_pool().active()) global_pool().seal();
     proto("READY %d stop", max_ctx);
-
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
     while (in.next(line)) {
         if (line == "QUIT") break;

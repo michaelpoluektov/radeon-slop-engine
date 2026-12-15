@@ -76,7 +76,7 @@ int main() {
         CHECK(!d.drop_mtp && d.chunk < 1024);
     }
     {   // STRATA_RDNA23's prefill stage (160 MiB by default) comes on top of the plan's reserve: after the stage the card keeps what the plan sized for the drafter,
-        // the 128K KV growth and the prompt workspace (the Control's start: 128K, int8 KV, --mtp --spec 2, one slot, no --vram-reserve)
+        // the 128K KV growth and the prompt workspace (the Control's start: 128K, int8 KV, --mtp, one slot, no --vram-reserve)
         CHECK(q4_rdna23_stage_reserve_mib(160) >= 160 + 1);
         CHECK(q4_rdna23_stage_reserve_mib(0) >= 32);        // ensure_pf_stage never takes less than 32 MiB
         CHECK(q4_rdna23_stage_reserve_mib(512) >= 512);

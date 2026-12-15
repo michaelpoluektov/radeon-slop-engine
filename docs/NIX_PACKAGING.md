@@ -123,14 +123,12 @@ Host prerequisites for ThinkPad P14s AMD Gen 5:
     mtpPath = "/var/lib/qwen4-engine/Qwen4-35B-A3B-MTP.strata";
     visionPath = "/var/lib/qwen4-engine/Qwen4-35B-A3B-Vision.strata";
 
-    # Compact-v3 defaults (within 75% of 27.05 GiB OS RAM with 4 GiB BIOS VRAM carveout;
-    # raise to 19456-22528 MiB if lowering BIOS UMA carveout to 512 MiB or using a larger checkpoint)
-    poolMib = 18432;
-    kvFormat = "int8";
-    maxContext = 32768;
-    chunkSize = 1024;
-    spec = 2;
-    lookup = 4;
+    # Runtime flags (poolMib, kvFormat, maxContext, chunkSize, pleIo, embedIo,
+    # mtpTree, mtpMaxN, mtpExpertModel, mtpScreen, lookup) all default to `null`,
+    # letting `qwen4-engine` dictate its own defaults (18432 MiB pool, int8 KV,
+    # 32768 ctx, 1024 chunk, direct PLE, disk embed_tokens, dynamic linear MTP +
+    # lookup=4 when mtpPath is set). Only set them if you want to override a default,
+    # e.g. `poolMib = 22528;` if lowering BIOS UMA carveout to 512 MiB or using a larger checkpoint.
 
     # Run as dedicated system user (automatically added to render & video),
     # or reuse an existing account with `user = "michael"; group = "users"; createUser = false;`.

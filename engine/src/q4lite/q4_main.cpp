@@ -1,16 +1,18 @@
-// src/q4lite/q4_main.cpp - strata-q4-lite: the Qwen4-35B-A3B .strata engine.
+// src/q4lite/q4_main.cpp - qwen4-engine: the Qwen4-35B-A3B .strata engine.
 //
-//   strata-q4-lite --model Qwen4-35B-A3B-Compact.strata --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf [options] MODE
+//   qwen4-engine --model Qwen4-35B-A3B-Compact-v3.strata --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf [options] MODE
 //
 // MODE:
+//   --serve                             stdin/stdout line protocol for harness IPC
 //   --ids 1,2,3 [--gen N]               greedy continuation of the token ids (prints ids)
 //   --jobs jobs.jsonl --out DIR         teacher-forced golden run: one {"id","full_ids","cont_offset","rows"} per line; writes DIR/<id>.tf.bin
 //                                       (int32 P, int32 K, ids[P,K], logits[P,K], lse[P]), DIR/<id>.R39.f32 (4 x 2048 streams after layer 39, last position)
 //                                       and DIR/<id>.gen.json ({"nan": bool})
 //   --info                              print the file's tiers / codes and exit
-//   --mtp MTP.strata [--spec K] [--mtp-vocab N (draft head over the first N token ids, default 65536, 0 = all)] [--spec-eager]         speculative decoding (K drafts per round, 1..3, default 2) for --ids ... --gen N (greedy: the ids are the plain greedy ones)
-//   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and the acceptance per step
-// Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
+//   --mtp MTP.strata [--lookup N (4, 0=off)] [--mtp-tree] [--mtp-max-n N (16)] [--mtp-vocab N (65536, 0=all)]
+//                                       dynamic cost-benefit speculative decoding (greedy output matches plain greedy)
+//   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and acceptance per step
+// Defaults: --kv int8 --chunk 1024 --max-ctx 32768 --pool-mib 18432 --ple-io auto(direct) --embed-io auto(disk) --device 0 --top 256
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
@@ -67,14 +69,10 @@ struct Opts {
     float temp = 0.0f, top_p = 1.0f; int top_k = 64; uint64_t seed = 0; int mtp_screen = -1;
     int mtp_vocab = 65536;
     int lookup_cons = 0;                // --lookup-cons N: consensus lookup (needs --lookup), a single occurrence needs an N-token match
-    float mtp_conf = 0.0f;              // --mtp-conf TAU: windows keep the MTP drafts while the product of the head's top-1 probabilities is >= TAU
-    bool mtp_conf_set = false;
-    int mtp_tail = 0;                   // --mtp-tail T: drafter refresh of the last T kept rows only
-    int lookup = 0, lookup_max_t = 16, num_digit0 = -1;   // --lookup N (suffix lookup min match, 0 = off), --lookup-max-t T, --num-draft DIGIT0 (numeric progression drafter)
+    int lookup = 0, num_digit0 = -1;    // --lookup N (suffix lookup min match; default 4 when --mtp is active, 0 = off), --num-draft DIGIT0 (numeric progression drafter)
     bool lookup_set = false;
-    int mtp_dynamic = -1;               // --mtp-dynamic / --no-mtp-dynamic (env STRATA_MTP_DYNAMIC; default ON when --mtp without explicit --spec/--mtp-conf)
     int mtp_tree = -1;                  // --mtp-tree / --no-mtp-tree (env STRATA_MTP_TREE; default OFF, opt-in)
-    int mtp_max_n = -1;                 // --mtp-max-n N (2..16; default 16 when dynamic)
+    int mtp_max_n = -1;                 // --mtp-max-n N (2..16; default 16)
     std::string mtp_expert_model;       // --mtp-expert-model auto|tierc|tierb|tiera|uniform
     bool tree_selftest = false;         // --tree-selftest: GPU bit-exact 12-node tree verify + commit parity check
     // pictures (q4_vision.hpp): --vision Vision.strata; loaded on demand and released when idle
@@ -83,41 +81,26 @@ struct Opts {
     double vision_idle = 0.0;           // --vision-idle S: free the card's copy after S idle seconds (0: keep)
     long long vision_reserve_mib = -1;  // --vision-reserve-mib N: VRAM kept free of experts for the picture reader
     bool features = false;              // --features: one line of what this build can do
-    int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;
-    bool spec_set = false;
+    int gen = 0, max_tokens = 1024, max_ctx = 32768, device = 0, top = 256, kv_format = 1;
     bool chunk_set = false;
-    bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false, qsa_lsa = false;
+    bool spec_host = false, info = false, version = false, capture = false, nan_check = true, profile = false, qsa_lsa = false;
     bool serve = false;
     std::string eos_csv, bench_win;
     int reps = 20;
-    std::vector<std::string> ignored;
     double vram_budget_gb = -1.0;       // --vram-budget GB: VRAM for the routed experts
     double expert_frac = -1.0;          // --expert-frac F: measurement, F of the expert bytes in VRAM
     uint64_t vram_reserve_mb = 640;     // --vram-reserve MB
     bool vram_reserve_set = false;
-    int parallel = 1;                   // --parallel N (--batch / --slots): batch slots
+    int parallel = 1;                   // --parallel N: batch slots
     long long prefill_yield_tokens = -1;
     bool par_test = false;
     bool mtp_q4_selftest = false;
-    int embed_host = -1;                // --embed-host on|off|auto
     std::string embed_io = "auto";      // --embed-io auto|disk|host|gpu (auto -> disk when pool_mib > 0)
-    bool lookup_max_t_set = false;
     std::string expert_order = "strp";  // --expert-order strp|id
-    std::string ple_io = "auto";        // --ple-io auto|direct|ram|mmap
+    std::string ple_io = "auto";        // --ple-io auto|direct|ram|mmap (auto -> direct when pool_mib > 0)
     long long ram_budget_mib = -1;      // --ram-budget-mib N
-    long long pool_mib = 24576;         // --pool-mib N: hard unified static pool cap in MiB (0 = legacy unpooled)
+    long long pool_mib = 18432;         // --pool-mib N: hard unified static pool cap in MiB (0 = legacy unpooled)
 };
-
-// flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
-int ignored_flag_arity(const std::string& a) {
-    static const struct { const char* f; int n; } tab[] = {
-        {"--loop", 1}, {"--loop-file", 1}, {"--loop-adapter", 1}, {"--loop-passes", 1}, {"--loop-coda", 1}, {"--loop-direct-t1", 0},
-        {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--threads", 1},   // (--ple-io is a real flag since strp; --batch is --parallel's alias)
-        {"--draft-mtp-spec", 1}, {"--draft-rule", 1}, {"--draft-mtp-min-p", 1},
-        {"--logits-rows", 1}, {"--kv-init", 1}, {"--tail-role-token", 1}, {"--session-save-reclaim", 0}, {"--no-mmap", 0}, {"--ple-ram", 0}};
-    for (const auto& t : tab) if (a == t.f) return t.n;
-    return -1;
-}
 
 // ids separated by commas and / or whitespace
 std::vector<int> parse_ids(const std::string& s) {
@@ -148,24 +131,21 @@ bool parse_args(int argc, char** argv, Opts& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
-        if (a == "--model" || a == "--native") o.model = next();
+        if (a == "--model") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
         else if (a == "--serve") o.serve = true;
         else if (a == "--chunk") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
-        else if (a == "--max-context") o.max_ctx = std::atoi(next());
-        else if (a == "--gpu") o.device = std::atoi(next());
         else if (a == "--eos") o.eos_csv = next();
         else if (a == "--vram-budget") o.vram_budget_gb = std::atof(next());
         else if (a == "--expert-frac") o.expert_frac = std::atof(next());
-        else if (a == "--vram-reserve" || a == "--vram-reserve-mib") { o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next())); o.vram_reserve_set = true; }
-        else if (a == "--embed-host") { const std::string v = next(); o.embed_host = v == "on" ? 1 : v == "off" ? 0 : -1; }
+        else if (a == "--vram-reserve") { o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next())); o.vram_reserve_set = true; }
         else if (a == "--embed-io") o.embed_io = next();
         else if (a == "--expert-order") o.expert_order = next();
         else if (a == "--ram-budget-mib") o.ram_budget_mib = std::atoll(next());
         else if (a == "--pool-mib") o.pool_mib = std::atoll(next());
         else if (a == "--ple-io") o.ple_io = next();
         else if (a == "--ram-reserve-mib") g_ram_reserve_mib = static_cast<uint64_t>(std::max<long long>(0, std::atoll(next())));
-        else if (a == "--parallel" || a == "--batch" || a == "--slots") o.parallel = std::atoi(next());   // batch slots (continuous batching); 1 = one request at a time
+        else if (a == "--parallel") o.parallel = std::atoi(next());   // batch slots (continuous batching); 1 = one request at a time
         else if (a == "--prefill-yield-tokens") o.prefill_yield_tokens = std::max<long long>(0, std::atoll(next()));   // --parallel: a prompt pass beside decoding slots reads at most N tokens (prefill_yield.hpp)
         else if (a == "--par-test") o.par_test = true;   // --prompts FILE --gen N --parallel P: the prompts alone, then in batch slots together: per-slot ids compared, aggregate tok/s
         else if (a == "--ids") o.ids_csv = next();
@@ -174,20 +154,13 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--bench-window") o.bench_win = next();
         else if (a == "--reps") o.reps = std::atoi(next());
         else if (a == "--mtp") o.mtp = next();
-        else if (a == "--spec") { o.spec = std::atoi(next()); o.spec_set = true; }
-        else if (a == "--spec-eager") o.spec_eager = true;
         else if (a == "--spec-host") o.spec_host = true;   // the host-accept (sampling) cycle even for temperature 0: the test of the sampling path
         else if (a == "--mtp-vocab") o.mtp_vocab = std::atoi(next());
-        else if (a == "--mtp-tail") o.mtp_tail = std::atoi(next());
-        else if (a == "--mtp-conf") { o.mtp_conf = static_cast<float>(std::atof(next())); o.mtp_conf_set = true; }
         else if (a == "--lookup-cons") o.lookup_cons = std::atoi(next());
         else if (a == "--lookup") { o.lookup = std::atoi(next()); o.lookup_set = true; }
-        else if (a == "--lookup-max-t") { o.lookup_max_t = std::atoi(next()); o.lookup_max_t_set = true; }
         else if (a == "--num-draft") o.num_digit0 = std::atoi(next());
         else if (a == "--mtp-screen") o.mtp_screen = 1;
         else if (a == "--no-mtp-screen") o.mtp_screen = 0;
-        else if (a == "--mtp-dynamic") o.mtp_dynamic = 1;
-        else if (a == "--no-mtp-dynamic") o.mtp_dynamic = 0;
         else if (a == "--mtp-tree") o.mtp_tree = 1;
         else if (a == "--no-mtp-tree") o.mtp_tree = 0;
         else if (a == "--mtp-max-n") o.mtp_max_n = std::atoi(next());
@@ -200,7 +173,6 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--prompts") o.prompts = next();
         else if (a == "--jobs") o.jobs = next();
         else if (a == "--out") o.out = next();
-        else if (a == "--max-tokens") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
         else if (a == "--max-ctx") o.max_ctx = std::atoi(next());
         else if (a == "--device") o.device = std::atoi(next());
         else if (a == "--kv") {   // fp16 | int8 | fp8 | k8v4 | q4_0
@@ -216,17 +188,16 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--version") o.version = true;
         else if (a == "--features") o.features = true;
         else if (a == "--mtp-q4-selftest") o.mtp_q4_selftest = true;
-        else if (a == "--vision") { const char* v = (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) ? next() : ""; o.vision = v; if (o.vision.empty()) o.ignored.push_back("--vision (no file)"); }
+        else if (a == "--vision") {
+            const char* v = (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) ? next() : "";
+            if (!v[0]) { std::fprintf(stderr, "qwen4-engine: --vision requires a file path\n"); return false; }
+            o.vision = v;
+        }
         else if (a == "--vision-device") o.vision_device = next();
         else if (a == "--vision-max-pixels") o.vision_max_pixels = std::atoll(next());
         else if (a == "--vision-idle") o.vision_idle = std::atof(next());
         else if (a == "--vision-reserve-mib") o.vision_reserve_mib = std::atoll(next());
         else if (a == "--encode-image") o.encode_image = next();
-        else if (const int ar = ignored_flag_arity(a); ar >= 0) {
-            std::string w = a;
-            if (ar > 0) { w += " "; w += next(); }
-            o.ignored.push_back(w);
-        }
         else { std::fprintf(stderr, "qwen4-engine: unknown option %s\n", a.c_str()); return false; }
     }
     return true;
@@ -279,7 +250,7 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, o)) return 2;
     if (o.qsa_lsa) strata::kernels::qsa_ward_lsa_set(true);
     if (!o.mtp.empty() && o.vram_reserve_mb < 1000) o.vram_reserve_mb = 1000;
-    if ((o.serve && !o.mtp.empty() && (o.spec > 0 || o.mtp_dynamic == 1)) || o.mtp_dynamic == 1 || o.tree_selftest) {
+    if (!o.mtp.empty() || o.tree_selftest) {
         setenv("STRATA_Q4_GRAPH", "1", 0);
         if (!strata::core::q4_arch_enabled()) setenv("STRATA_Q4_ONE_STREAM", "1", 0);
     }
@@ -317,11 +288,9 @@ int main(int argc, char** argv) {
     }
     constexpr int kMaxChunk = 4096;
     if (o.max_tokens > kMaxChunk) {
-        std::fprintf(stderr, "qwen4-engine: note: the prefill chunk (--max-tokens / --chunk %d) is clamped to %d tokens (attention kernel limit); longer prompts are fed in several chunks\n", o.max_tokens, kMaxChunk);
+        std::fprintf(stderr, "qwen4-engine: note: the prefill chunk (--chunk %d) is clamped to %d tokens (attention kernel limit); longer prompts are fed in several chunks\n", o.max_tokens, kMaxChunk);
         o.max_tokens = kMaxChunk;
     }
-    for (const std::string& w : o.ignored)
-        std::fprintf(stderr, "qwen4-engine: note: %s is accepted and ignored\n", w.c_str());
     std::string err;
     Q4File f;
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
@@ -357,7 +326,7 @@ int main(int argc, char** argv) {
         uint64_t file_b = o.model.empty() ? 0 : static_cast<uint64_t>(std::filesystem::file_size(o.model, fec));
         if (fec) file_b = 0;
         // Disk-offloaded embed_tokens (~500 MiB) does not occupy StaticPool/VRAM.
-        const bool will_embed_disk = (o.embed_io == "disk") || (o.embed_io == "auto" && o.embed_host < 0 && o.pool_mib > 0);
+        const bool will_embed_disk = (o.embed_io == "disk") || (o.embed_io == "auto" && o.pool_mib > 0);
         if (will_embed_disk) {
             if (const TensorInfo* et = f.man().find("model.language_model.embed_tokens.weight")) {
                 file_b = file_b > et->bytes ? (file_b - et->bytes) : 0;
@@ -385,6 +354,8 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // Engine-dictated suffix lookup default: min_match=4 when MTP is active, unless explicitly overridden (--lookup 0 disables).
+    if (!o.mtp.empty() && !o.lookup_set) o.lookup = 4;
     // ---- pictures: the file's header only (a missing / foreign / truncated file = one line, pictures off, the model runs text).  The card keeps the reader's weights + one picture free of experts.
     Q4Vision vision;
     bool vision_on = false;
@@ -407,7 +378,7 @@ int main(int argc, char** argv) {
         const bool dok = f.validate_directory(derr);
         std::printf("expert directory: %s%s\n", dok ? "ok" : "BAD: ", dok ? "" : derr.c_str());
         std::printf("%s", describe_profile(f).c_str());
-        std::printf("prefill chunk limit: %d tokens (--max-tokens above it is clamped; attention kernel limit)\n", kMaxChunk);
+        std::printf("prefill chunk limit: %d tokens (--chunk above it is clamped; attention kernel limit)\n", kMaxChunk);
         return dok ? 0 : 1;
     }
 
@@ -424,18 +395,13 @@ int main(int argc, char** argv) {
     (void)free0;
     (void)integrated;
     bool auto_embed_host = (total0 < (20ull << 30));
-    if (o.embed_io == "disk" || (o.embed_io == "auto" && o.embed_host < 0 && o.pool_mib > 0)) {
+    if (o.embed_io == "disk" || (o.embed_io == "auto" && o.pool_mib > 0)) {
         lo.embed_on_disk = true;
         lo.embed_on_host = false;
-    } else if (o.embed_io == "host" || o.embed_host == 1 || (o.embed_io == "auto" && o.embed_host < 0 && auto_embed_host)) {
+    } else if (o.embed_io == "host" || (o.embed_io == "auto" && auto_embed_host)) {
         lo.embed_on_host = true;
     }
     if (o.pool_mib > 0 && o.ple_io == "auto") o.ple_io = "direct";
-    if (halo_q4_is_gfx1103(o.device)) {
-        if (!o.lookup_max_t_set) o.lookup_max_t = 8;
-        if (!o.spec_set) o.spec = 3;
-        if (!o.mtp_conf_set) o.mtp_conf = 0.50f;
-    }
     uint64_t load_trunk_est = f.section_bytes(1);
     if (lo.embed_on_disk) {
         if (const TensorInfo* et = f.man().find("model.language_model.embed_tokens.weight")) {
@@ -574,8 +540,6 @@ int main(int argc, char** argv) {
         const bool want_screen = (o.mtp_screen == 1) || (o.mtp_screen < 0 && has_screen && auto_screen && !no_screen_env);
         if (!mtp.init(model, eo, eng.stream(), err, eng.shared_transient_buf(), eng.shared_transient_bytes(), /*defer_emb_dev=*/want_screen)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
         mtp.profile = eo.profile;
-        if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
-        else if (halo && o.mtp_tail == 0 && halo_q4_env_sub("STRATA_HALO_Q4_MTP_TAIL", true) && !mtp.set_tail(4, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
         bool screen_loaded = false;
         if (want_screen) {
             if (!mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
@@ -597,17 +561,6 @@ int main(int argc, char** argv) {
     };
     DynamicMtpCfg dcfg;
     if (use_mtp) {
-        const bool explicit_static = (o.spec_set || o.mtp_conf_set);
-        const char* dyn_env = std::getenv("STRATA_MTP_DYNAMIC");
-        const bool dyn_env_set = (dyn_env != nullptr && dyn_env[0] != '\0');
-        if (o.mtp_dynamic >= 0) {
-            dcfg.enabled = (o.mtp_dynamic != 0);
-        } else if (dyn_env_set) {
-            dcfg.enabled = env_flag("STRATA_MTP_DYNAMIC", true);
-        } else {
-            // Default: dynamic linear MTP (M<=16) when --mtp is enabled, unless explicit legacy --spec / --mtp-conf is passed.
-            dcfg.enabled = !explicit_static;
-        }
         dcfg.allow_branching = (o.mtp_tree >= 0) ? (o.mtp_tree != 0) : env_flag("STRATA_MTP_TREE", false);
         int max_n_env = 16;
         if (const char* e = std::getenv("STRATA_MTP_MAX_N"); e && e[0]) max_n_env = std::atoi(e);
@@ -619,21 +572,19 @@ int main(int argc, char** argv) {
         }
         dcfg.expert_model_mode = em_m;
         dcfg.direct_ple = (o.ple_io == "direct");
-        if (dcfg.enabled) {
-            if (!mtp.init_expert_model(&f, model.embed_disk.active() ? &model.embed_disk : nullptr, model.h_embed, dcfg.expert_model_mode, err)) {
-                std::fprintf(stderr, "MTP ExpertCostModel: %s\n", err.c_str());
-                return 1;
-            }
-            eng.set_capture_win_ridx(mtp.expert_model_want_ridx());
-            std::fprintf(stderr, "MTP dynamic policy: tree=%d max_n=%d expert_model=%s (tier=%d, capture_ridx=%d)\n",
-                         dcfg.allow_branching ? 1 : 0, dcfg.max_n, dcfg.expert_model_mode.c_str(),
-                         static_cast<int>(mtp.expert_model().active_tier()),
-                         eng.capture_win_ridx() ? 1 : 0);
+        if (!mtp.init_expert_model(&f, model.embed_disk.active() ? &model.embed_disk : nullptr, model.h_embed, dcfg.expert_model_mode, err)) {
+            std::fprintf(stderr, "MTP ExpertCostModel: %s\n", err.c_str());
+            return 1;
         }
+        eng.set_capture_win_ridx(mtp.expert_model_want_ridx());
+        std::fprintf(stderr, "MTP dynamic policy: tree=%d max_n=%d expert_model=%s (tier=%d, capture_ridx=%d)\n",
+                     dcfg.allow_branching ? 1 : 0, dcfg.max_n, dcfg.expert_model_mode.c_str(),
+                     static_cast<int>(mtp.expert_model().active_tier()),
+                     eng.capture_win_ridx() ? 1 : 0);
     }
     // Release startup-only Q4File manifest/directory heap metadata, preload all KFD fatbin modules into
     // GPU memory + kernel lookup cache, warm the persistent DirectIO worker pool, and trim glibc heap before seal().
-    if (!use_mtp || !dcfg.enabled || model.embed_disk.active() || model.h_embed != nullptr) {
+    if (!use_mtp || model.embed_disk.active() || model.h_embed != nullptr) {
         if (use_mtp) mtp.expert_model().detach_file();
         f.close();
     } else {
@@ -737,15 +688,9 @@ int main(int argc, char** argv) {
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
         if (use_mtp) {
             sc.mtp = &mtp;
-            int eff_spec = std::min(8, std::max(1, o.spec));
-            float eff_tau = o.mtp_conf;
-            sc.spec_k = eff_spec;
             sc.lookup.min_match = o.lookup;
-            sc.lookup.max_t = o.lookup_max_t;
             sc.lookup.digit0 = o.num_digit0;
             sc.lookup.cons_single = o.lookup_cons;
-            sc.lookup.mtp_tau = eff_tau;
-            if (eff_tau > 0.0f) sc.lookup.max_t = std::max(sc.lookup.max_t, sc.spec_k + 1);
             sc.dynamic_mtp = dcfg;
         }
         sc.slots = eng.slots();
@@ -801,7 +746,6 @@ int main(int argc, char** argv) {
         double sum_plain_ms = 0, sum_spec_ms = 0;
         long plain_toks = 0, spec_toks = 0;
         SpecStats tot;
-        tot.K = o.spec;
         for (size_t pi = 0; pi < plist.size(); ++pi) {
             const std::vector<int>& ids = plist[pi];
             std::vector<int> out, sout;
@@ -838,28 +782,23 @@ int main(int argc, char** argv) {
             SpecStats st;
             if (eo.profile) eng.profile_report(true);
             auto t2 = std::chrono::steady_clock::now();
-            const bool sampled = o.temp > 0.0f || o.spec_host;
-            if (dcfg.enabled) {
+            {
                 SpecSampling sp;
                 sp.temperature = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
                 LookupCfg lk;
-                lk.min_match = o.lookup; lk.max_t = dcfg.max_n; lk.digit0 = o.num_digit0; lk.cons_single = o.lookup_cons;
+                lk.min_match = o.lookup; lk.digit0 = o.num_digit0; lk.cons_single = o.lookup_cons;
                 if (!spec_generate_dynamic(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, dcfg, lk, sp, sout, st, err, o.spec_host)) {
                     std::fprintf(stderr, "spec dynamic: %s\n", err.c_str());
                     return 1;
                 }
-            } else if (sampled) {
-                SpecSampling sp;
-                sp.temperature = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
-                if (!spec_generate_sampled(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sp, sout, st, err, o.spec_host)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
-            } else if (!spec_generate_greedy(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sout, st, err, !o.spec_eager)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
+            }
             const double sp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count() - st.total_ms / 1000.0;
             size_t first_diff = 0;
             while (first_diff < out.size() && first_diff < sout.size() && out[first_diff] == sout[first_diff]) ++first_diff;
             if (eo.profile) std::printf("MTP profile:\n%s", mtp.profile_report(true).c_str());
             if (eo.profile) std::printf("spec profile (prefill chunks + verify windows):\n%s", eng.profile_report(true).c_str());
             const bool same = out == sout;
-            const int show_k = st.K > 0 ? st.K : o.spec;
+            const int show_k = st.K > 0 ? st.K : dcfg.max_n;
             tot.K = std::max(tot.K, show_k);
             std::printf("  spec K=%d: %ld tokens, %ld rounds (%.2f tok/round), decode %.2f s (%.2f tok/s; verify %.1f ms/round, mtp %.1f ms/round, launch %.1f ms/round), prefill+mtp %.2f s -> %s",
                         show_k, st.emitted, st.rounds, st.rounds ? (st.emitted - 1.0) / st.rounds : 0.0, st.total_ms / 1000.0, (st.emitted - 1) / std::max(1e-9, st.total_ms / 1000.0),
@@ -867,13 +806,10 @@ int main(int argc, char** argv) {
             if (!same) std::printf(" (first difference at token %zu: plain %d, spec %d)", first_diff, first_diff < out.size() ? out[first_diff] : -1, first_diff < sout.size() ? sout[first_diff] : -1);
             std::printf("\n  acceptance per step:");
             for (int j = 0; j < show_k && (j < 4 || st.tried[j] > 0); ++j) std::printf(" step%d %.3f (%ld/%ld)", j + 1, st.tried[j] ? double(st.accepted[j]) / st.tried[j] : 0.0, st.accepted[j], st.tried[j]);
-            if (dcfg.enabled) {
-                std::printf("\n  dynamic: avg_n=%.2f max_n=%d tree_rounds=%ld branches=%ld plain_fb=%ld batches=%ld rows=%ld pruned=%ld em_tier=%d",
-                            st.rounds ? double(st.width_sum) / st.rounds : 0.0, st.max_n_seen, st.tree_rounds,
-                            st.branch_taken_rounds, st.plain_fallback_rounds, st.mtp_batch_calls, st.mtp_rows_drafted,
-                            st.pruned_nodes, st.expert_model_tier);
-            }
-            std::printf("\n");
+            std::printf("\n  dynamic: avg_n=%.2f max_n=%d tree_rounds=%ld branches=%ld plain_fb=%ld batches=%ld rows=%ld pruned=%ld em_tier=%d\n",
+                        st.rounds ? double(st.width_sum) / st.rounds : 0.0, st.max_n_seen, st.tree_rounds,
+                        st.branch_taken_rounds, st.plain_fallback_rounds, st.mtp_batch_calls, st.mtp_rows_drafted,
+                        st.pruned_nodes, st.expert_model_tier);
             if (plist.size() == 1) {
                 std::printf("ids:");
                 for (int t : sout) std::printf(" %d", t);
@@ -891,7 +827,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         if (use_mtp) {
-            const int show_k = tot.K > 0 ? tot.K : o.spec;
+            const int show_k = tot.K > 0 ? tot.K : dcfg.max_n;
             std::printf("SUMMARY: %d / %d prompts identical; plain %.2f tok/s, spec K=%d %.2f tok/s (x%.2f); %.2f tokens/round; acceptance per step:", n_same, n_run, plain_toks / std::max(1e-9, sum_plain_ms / 1000.0),
                         show_k, spec_toks / std::max(1e-9, sum_spec_ms / 1000.0), (spec_toks / std::max(1e-9, sum_spec_ms)) / (plain_toks / std::max(1e-9, sum_plain_ms)),
                         tot.rounds ? double(tot.emitted) / tot.rounds : 0.0);

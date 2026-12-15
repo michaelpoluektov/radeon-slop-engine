@@ -6,7 +6,7 @@ The C++ inference engine (`qwen4-engine --serve`) owns **no HTTP server, no toke
 
 ## 1. Design Principles
 
-1. **Active-threads-only residency:** The engine allocates a fixed number of active execution slots (`--parallel 1` or `2`) inside its hard-bounded unified memory pool (`StaticPool`, `--pool-mib`, default `18432` MiB in NixOS module, up to `24576` MiB). Inactive conversation threads hold **zero** KV pages and **zero** GDN state in RAM.
+1. **Active-threads-only residency:** The engine allocates a fixed number of active execution slots (`--parallel 1` or `2`) inside its hard-bounded unified memory pool (`StaticPool`, `--pool-mib`, built-in default `18432` MiB, tunable up to `24576` MiB). Inactive conversation threads hold **zero** KV pages and **zero** GDN state in RAM.
 2. **Harness owns caching policy:** The harness decides *when* to snapshot GDN state (e.g., at user-turn boundaries, before tool outputs, or before speculative branches), *when* to spill/evict a thread's KV + GDN state to disk, and *which* thread to restore into an active slot.
 3. **Incremental KV persistence + turn-boundary GDN snapshots:**
    * QSA KV cache is managed in **64-token macro-pages** (10 sparse-attention layers × 64 tokens ≈ **660 KiB/page** in INT8, **510 KiB** in K8V4, **360 KiB** in Q4_0) plus QSA indexer pooled keys (`80 KiB/page`).

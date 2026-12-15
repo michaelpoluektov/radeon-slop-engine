@@ -479,8 +479,7 @@ def main() -> int:
     ap.add_argument("--model", default="/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-Compact-v3.strata")
     ap.add_argument("--ple", default="/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q4.gguf")
     ap.add_argument("--mtp", default="")
-    ap.add_argument("--spec", type=int, default=2)
-    ap.add_argument("--lookup", type=int, default=0)
+    ap.add_argument("--lookup", type=int, default=None)
     ap.add_argument("--kv", default="int8")
     ap.add_argument("--chunk", type=int, default=1024)
     ap.add_argument("--max-ctx", type=int, default=20480)
@@ -512,15 +511,15 @@ def main() -> int:
         "--ple-io", "direct",
         "--kv", args.kv,
         "--chunk", str(args.chunk),
-        "--max-context", str(args.max_ctx),
+        "--max-ctx", str(args.max_ctx),
         "--eos", eos_csv,
         "--serve",
     ]
     if args.parallel > 1:
         cmd += ["--parallel", str(args.parallel)]
     if args.mtp:
-        cmd += ["--mtp", args.mtp, "--spec", str(args.spec)]
-    if args.lookup > 0:
+        cmd += ["--mtp", args.mtp]
+    if args.lookup is not None:
         cmd += ["--lookup", str(args.lookup)]
     cmd += args.extra_arg
 

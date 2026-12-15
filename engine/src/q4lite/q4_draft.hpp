@@ -5,7 +5,7 @@
 // from the history instead: a suffix lookup (prompt / output n-gram) and a numeric progression (1, 2, 3 ...; ids; columns of a table that are polynomials of the row).
 // Every draft is only a proposal: the target verifies the whole window and keeps the longest prefix it agrees with, so greedy output stays identical to plain decoding.
 //
-// Switch: `--lookup N` (min match, 0 = off, the default: the decoder is then exactly the MTP-only one), `--num-draft DIGIT0` (token id of '0').
+// Switch: `--lookup N` (min match, default 4 with `--mtp`, 0 = off), `--num-draft DIGIT0` (token id of '0').
 #pragma once
 
 #include <cstddef>
@@ -19,14 +19,10 @@ namespace strata::q4lite {
 
 struct LookupCfg {
     int min_match = 0;          // 0 = suffix lookup off; else the last min_match+ tokens must have occurred before (3 or more)
-    int max_t = 16;             // widest verify window (2..16)
     int min_len = 1;            // a host window needs at least this many draft tokens
-    bool warm = true;           // run every window size once at start (graph capture) so that no request pays for it
     int digit0 = -1;            // numeric progression drafter: token id of '0' ('0'..'9' are consecutive ids); -1 = off
-    bool prefer_mtp_first = false;   // MTP draft 1 wins over a host window of exactly one token (default: no)
-    int cons_single = 0;             // 0 = plain suffix lookup; N > 0 = consensus lookup: with 2+ earlier occurrences only the continuation they agree on is drafted (templates: keys and braces, not values); a single occurrence needs an N-token match
-    float mtp_tau = 0.0f;            // --mtp-conf TAU: an MTP window keeps the drafts while the product of the draft head's top-1 probabilities stays >= TAU (0 = all K drafts)
-    bool enabled() const { return min_match > 0 || digit0 >= 0 || mtp_tau > 0.0f; }
+    int cons_single = 0;        // 0 = plain suffix lookup; N > 0 = consensus lookup: with 2+ earlier occurrences only the continuation they agree on is drafted; a single occurrence needs an N-token match
+    bool enabled() const { return min_match > 0 || digit0 >= 0; }
 };
 
 enum DraftSrc { kSrcMtp = 0, kSrcLookup = 1, kSrcNumeric = 2, kSrcGrammar = 3 };

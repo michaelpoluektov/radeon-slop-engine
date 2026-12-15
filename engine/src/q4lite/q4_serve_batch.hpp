@@ -106,12 +106,15 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     hcrow.reserve(static_cast<size_t>(std::max(1, cfg.chunk)));
     std::random_device rd;
     std::unique_ptr<SpecDecoder> spec;
-    if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
-    if (spec && cfg.lookup.enabled()) {
-        spec->set_lookup(cfg.lookup, static_cast<size_t>(max_ctx) + 4096);
-    }
-    if (spec && cfg.dynamic_mtp.enabled) {
+    if (cfg.mtp) {
+        spec.reset(new SpecDecoder(E, *cfg.mtp));
+        if (cfg.lookup.enabled()) {
+            spec->set_lookup(cfg.lookup, static_cast<size_t>(max_ctx) + 4096);
+            std::fprintf(stderr, "q4-lite: host drafts on (lookup min match %d, numeric digit0 %d)\n", cfg.lookup.min_match, cfg.lookup.digit0);
+        }
         spec->set_dynamic(cfg.dynamic_mtp);
+        std::fprintf(stderr, "q4-lite: dynamic MTP on (tree=%d, max_n=%d, expert_model=%s)\n",
+                     cfg.dynamic_mtp.allow_branching ? 1 : 0, cfg.dynamic_mtp.max_n, cfg.dynamic_mtp.expert_model_mode.c_str());
     }
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
     auto any_decode = [&]() { for (const Sl& s : sl) if (s.st == St::Decode || s.st == St::HDecode) return true; return false; };
