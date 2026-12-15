@@ -30,8 +30,8 @@ __device__ __forceinline__ float block_sum(float v, float* sh) {
     return r;
 }
 
-// grid (N, hc), block 256: one group of D values per block
-__global__ void hc_norm_kernel(const float* __restrict__ h, const float* __restrict__ w, int hc, int D, float eps, float* __restrict__ hn) {
+// grid (N, hc), block 256: one group of D values per block (supports in-place h == hn)
+__global__ void hc_norm_kernel(const float* h, const float* __restrict__ w, int hc, int D, float eps, float* hn) {
     __shared__ float sh[32];
     const size_t base = (static_cast<size_t>(blockIdx.x) * hc + blockIdx.y) * D;
     const size_t wb = static_cast<size_t>(blockIdx.y) * D;
@@ -167,8 +167,8 @@ __global__ void moe_merge_kernel(const float* __restrict__ ye, const float* __re
     const size_t at = static_cast<size_t>(t) * D + d;
     y[at] = s + sigmoidf_(sg[t]) * sh[at];
 }
-// grid (hc, N), block 256
-__global__ void ple_gate_kernel(const float* __restrict__ key_n, const float* __restrict__ q_n, const float* __restrict__ value, int hc, int D, float* __restrict__ gv) {
+// grid (hc, N), block 256 (supports in-place key_n == gv; block_sum syncs before writes)
+__global__ void ple_gate_kernel(const float* key_n, const float* __restrict__ q_n, const float* __restrict__ value, int hc, int D, float* gv) {
     __shared__ float sh[32];
     const int c = blockIdx.x, t = blockIdx.y;
     const size_t base = (static_cast<size_t>(t) * hc + c) * D;

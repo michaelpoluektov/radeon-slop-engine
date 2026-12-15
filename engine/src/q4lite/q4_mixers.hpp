@@ -23,7 +23,8 @@ public:
     // When `shared_transient` is non-null and >= mixers_transient_bytes(m, opt), single-stream transient projection/scratch
     // buffers are aliased into it instead of allocated inside the mixers' own arena (zero extra RAM).
     virtual bool init(const GpuModel& m, const EngineOptions& opt, std::string& err,
-                      void* shared_transient = nullptr, size_t shared_transient_bytes = 0) = 0;
+                      void* shared_transient = nullptr, size_t shared_transient_bytes = 0,
+                      cudaStream_t engine_stream = nullptr) = 0;
     virtual void destroy() = 0;
     virtual void set_pass(int p) { (void)p; }                        // the owner's Loop: the core pass the next gdn() / attn() calls belong to (0 = the stock state)
     virtual void reset() = 0;                                        // position 0: zero recurrent state / histories / KV

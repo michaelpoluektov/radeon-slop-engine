@@ -774,6 +774,7 @@ struct Q4Mtp::Impl {
     int* tok2_dst = nullptr;        // STRATA_HALO_Q4: runner-up Top-2 token output from screen_top2_minp_gate (nullptr if unused)
     int* h_report = nullptr;        // pinned
     gpu::Q8Blk *q8x = nullptr, *q8a = nullptr, *q8tmp = nullptr;   // STRATA_HALO_Q4: Q8_1 routed-expert & trunk/head activations (1..16 rows)
+    bool q8_shared = false;
     int q8_max = 0;
     MtpMat head_q4;                 // STRATA_HALO_Q4: GPU-quantized Q4_G64 draft head from tgt->head[0..head_rows-1]
     uint32_t* head_q4_buf = nullptr;
@@ -783,6 +784,7 @@ struct Q4Mtp::Impl {
     int gstate_ref_t[17] = {0}, gstate_round[17] = {0}, gstate_round_t[17] = {0};
     int tail = 0;                   // --mtp-tail T: refresh only the last T kept rows of a window (0 = all rows, as before)
     float* d_Rtail = nullptr;       // [T][hc*D] the tail rows
+    bool rtail_shared = false;
     int* d_aux = nullptr;           // [2]: position of the first tail row, rows kept among the T
     int gstate_step[9] = {0}, gstate_ref[17] = {0};
 
@@ -1036,16 +1038,12 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     {
         // The sidecar's slabs are [W_gu][pad to 256][W_dn] with NO S_xd prefix (02b_cotrain_mtp.py: the gate-up / down codes were encoded from the FWHT-128-rotated true weights,
         // no activation scale).  The kernels expect fp16 S_xd[I] first and read it as a divisor, so the experts are repacked at load into [S_xd = 1.0 x I][W_gu][pad][W_dn].
+        // T2: stream Section 4 in <=16 MiB batches directly into I.sec4 instead of allocating raw(254M) + packed(254M) host buffers simultaneously (-492 MiB peak RAM).
         const uint64_t tot = f.section_bytes(4), base = f.section_offset(4);
         const size_t sx = static_cast<size_t>(c.I_moe) * 2;
-        std::vector<uint8_t> raw(static_cast<size_t>(tot));
-        constexpr size_t kStage = 64ull << 20;
-        for (uint64_t done = 0; done < tot; done += kStage) {
-            const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, tot - done));
-            if (!f.reader().read_at(base + done, raw.data() + done, n, err)) return false;
-        }
         std::vector<ExpertDesc> desc(c.n_exp);
         std::vector<size_t> at(c.n_exp);
+        std::vector<size_t> copy_len(c.n_exp);
         size_t cur = 0;
         for (int e = 0; e < c.n_exp; ++e) {
             const auto& en = f.expert(0, e);
@@ -1062,22 +1060,47 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
             d.body_bytes = static_cast<int>((sx + en.dn_offset + dn_b + 255) / 256 * 256);
             d.off = cur;
             at[e] = cur;
+            copy_len[e] = static_cast<size_t>(en.dn_offset) + dn_b;
             cur += static_cast<size_t>(d.body_bytes);
             desc[e] = d;
         }
-        std::vector<uint8_t> packed(cur, 0);
-        for (int e = 0; e < c.n_exp; ++e) {
-            const auto& en = f.expert(0, e);
-            uint16_t* sxd = reinterpret_cast<uint16_t*>(packed.data() + at[e]);
-            for (int i = 0; i < c.I_moe; ++i) sxd[i] = 0x3C00;   // fp16 1.0
-            const size_t dn_b = static_cast<size_t>(c.D) * c.I_moe / 256 * sk_bytes(en.dn_code_id);
-            std::memcpy(packed.data() + at[e] + sx, raw.data() + en.body_offset, static_cast<size_t>(en.dn_offset) + dn_b);
+        if (!mtp_alloc(reinterpret_cast<void**>(&I.sec4), cur, ArenaKind::DeviceMutable, "MTP experts")) return false;
+        constexpr size_t kStreamChunk = 16ull << 20;
+        std::vector<uint8_t> raw_chunk;
+        std::vector<uint8_t> pack_chunk;
+        for (int e0 = 0; e0 < c.n_exp;) {
+            uint64_t raw_lo = f.expert(0, e0).body_offset;
+            uint64_t raw_hi = raw_lo + copy_len[e0];
+            size_t pack_bytes = static_cast<size_t>(desc[e0].body_bytes);
+            int e1 = e0 + 1;
+            while (e1 < c.n_exp) {
+                const auto& en = f.expert(0, e1);
+                const uint64_t nlo = std::min(raw_lo, static_cast<uint64_t>(en.body_offset));
+                const uint64_t nhi = std::max(raw_hi, static_cast<uint64_t>(en.body_offset) + copy_len[e1]);
+                const size_t npk = pack_bytes + static_cast<size_t>(desc[e1].body_bytes);
+                if (nhi - nlo > kStreamChunk || npk > kStreamChunk) break;
+                raw_lo = nlo;
+                raw_hi = nhi;
+                pack_bytes = npk;
+                ++e1;
+            }
+            const size_t raw_span = static_cast<size_t>(raw_hi - raw_lo);
+            if (raw_chunk.size() < raw_span) raw_chunk.resize(raw_span);
+            if (pack_chunk.size() < pack_bytes) pack_chunk.resize(pack_bytes);
+            if (!f.reader().read_at(base + raw_lo, raw_chunk.data(), raw_span, err)) return false;
+            std::memset(pack_chunk.data(), 0, pack_bytes);
+            const size_t dst_base = at[e0];
+            for (int e = e0; e < e1; ++e) {
+                const auto& en = f.expert(0, e);
+                const size_t loff = at[e] - dst_base;
+                uint16_t* sxd = reinterpret_cast<uint16_t*>(pack_chunk.data() + loff);
+                for (int i = 0; i < c.I_moe; ++i) sxd[i] = 0x3C00;   // fp16 1.0
+                std::memcpy(pack_chunk.data() + loff + sx, raw_chunk.data() + (static_cast<uint64_t>(en.body_offset) - raw_lo), copy_len[e]);
+            }
+            if (!cu_ok(cudaMemcpy(I.sec4 + dst_base, pack_chunk.data(), pack_bytes, cudaMemcpyHostToDevice), "MTP experts H2D", err))
+                return false;
+            e0 = e1;
         }
-        raw.clear();
-        raw.shrink_to_fit();
-        if (!mtp_alloc(reinterpret_cast<void**>(&I.sec4), cur, ArenaKind::DeviceMutable, "MTP experts") ||
-            !cu_ok(cudaMemcpy(I.sec4, packed.data(), cur, cudaMemcpyHostToDevice), "MTP experts H2D", err))
-            return false;
         I.expert_bytes = cur;
         std::vector<const uint8_t*> slabs(c.n_exp);
         for (int e = 0; e < c.n_exp; ++e) slabs[e] = I.sec4 + desc[e].off;
@@ -1093,7 +1116,7 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
 }
 
 bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t stream, std::string& err,
-                 void* shared_transient, size_t shared_transient_bytes) {
+                 void* shared_transient, size_t shared_transient_bytes, bool defer_emb_dev) {
     Impl& I = *p_;
     const Q4Cfg& c = I.c;
     if (!I.warena) { err = "Q4Mtp::init before load"; return false; }
@@ -1116,8 +1139,8 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     I.as.ixh = c.ix_heads; I.as.ixd = c.ix_dim; I.as.ixb = c.ix_group; I.as.ix_budget = c.ix_budget;
     const size_t M = I.M, D = c.D, HD = c.hcD();
     auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
-    // R3: strictly transient activation + attn-scratch buffers (live only inside Q4Mtp::body on the engine stream;
-    // safe to alias Q4Engine::scratch_union when provided, saving ~48 MiB on MTP runs).
+    // R3 + F8: strictly transient MTP buffers (live only when target Q4Engine::forward is idle, disjoint from dense_ws at engine's high offset):
+    //   fl_t + asc_b + lg + spec_gpu_ws + d_Rtree + d_Rbatch + d_Rtail + q8x/q8a/q8tmp + gw.act_slab/q8_buf
     const size_t fl_t[] = {M * D, M * D, M * D, M * D, M * HD, M * HD, M * HD, M * HD, M * HD, M * c.hc_rank, M * c.hc, M * D, M * D, M * D,
                            M * 2 * c.q_dim(), M * c.kv_dim(), M * c.kv_dim(), M * I.as.ix_width(), M * c.q_dim(), M * c.n_exp, M * c.top_k, M * c.I_shared, M * c.I_shared, M * c.I_shared,
                            M * D, M, M * c.top_k * 2 * c.I_moe, M * c.top_k * c.I_moe, M * c.top_k * D};
@@ -1125,19 +1148,38 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
                       &I.shy, &I.sg, &I.gu, &I.act, &I.ye};
     static_assert(sizeof(fl_t) / sizeof(fl_t[0]) == sizeof(fp_t) / sizeof(fp_t[0]), "transient scratch table");
     const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx));
-    size_t trans_total = asc_b;
-    for (size_t n : fl_t) trans_total += al(n * 4);
-    const bool use_shared = Q4RuntimeConfig::get().scratch_alias && shared_transient != nullptr && shared_transient_bytes >= trans_total;
+    const size_t sg_b = al(gpu::SpecGpuSamplerWs::slab_bytes());
+    I.lg_cap = std::max<int>(c.V, 4 * 65536);
+    const size_t lg_b = al(static_cast<size_t>(I.lg_cap) * 4);
+    const size_t rtree_b = al(16 * HD * 4);
+    const size_t rbatch_b = al(4 * HD * 4);
+    const size_t rtail_b = al(8 * HD * 4);
+    const bool want_actq8 = (I.halo == 2 && halo_q4_env_sub("STRATA_HALO_Q4_ACTQ8", true)) ||
+                            (!I.halo && I.fast_mtp && mtp_env_bool("STRATA_Q4_MTP_ACTQ8", true));
+    const int qm_cfg = std::min<int>(I.M, 16);
+    const size_t q8x_b = want_actq8 ? al(static_cast<size_t>(qm_cfg) * (D / 64) * sizeof(gpu::Q8Blk)) : 0;
+    const size_t q8a_b = want_actq8 ? al(static_cast<size_t>(qm_cfg) * c.top_k * (c.I_moe / 64) * sizeof(gpu::Q8Blk)) : 0;
+    const bool want_q8tmp = (I.halo && halo_q4_env_sub("STRATA_HALO_Q4_MTP_Q8", true)) ||
+                            (!I.halo && I.fast_mtp && mtp_env_bool("STRATA_Q4_MTP_Q8", true));
+    const size_t max_k_q8 = static_cast<size_t>(std::max<int>(c.hcD(), 8192));
+    const size_t q8tmp_b = want_q8tmp ? al(static_cast<size_t>(16) * (max_k_q8 / 64) * sizeof(gpu::Q8Blk)) : 0;
+    const size_t mtp_max_x = std::max<size_t>(M * static_cast<size_t>(c.D), M * static_cast<size_t>(c.top_k) * static_cast<size_t>(c.I_moe));
+    const size_t gw_aq_b = al(gpu::grouped_act_q8_bytes(mtp_max_x));
+
+    size_t trans_core = asc_b;
+    for (size_t n : fl_t) trans_core += al(n * 4);
+    const size_t trans_extra = lg_b + sg_b + rtree_b + rbatch_b + rtail_b + q8x_b + q8a_b + q8tmp_b + gw_aq_b;
+    const bool use_shared = Q4RuntimeConfig::get().scratch_alias && shared_transient != nullptr && shared_transient_bytes >= trans_core;
+    const bool use_shared_extra = use_shared && shared_transient_bytes >= (trans_core + trans_extra);
 
     const size_t ast_b = al(attn_state_bytes(I.as, I.max_ctx));
     const size_t win_b = al(attn_win_dev_bytes(I.as)), vb_b = al(attn_verify_bytes(I.as));
-    const size_t sg_b = al(gpu::SpecGpuSamplerWs::slab_bytes());
-    I.lg_cap = std::max<int>(c.V, 4 * 65536);
-    size_t total = al(M * 4) * 2 + al(M * c.top_k * 4) + al(static_cast<size_t>(I.lg_cap) * 4) + al(4 * D * 4) +
-                   ast_b + win_b + vb_b + al(HD * 4) + al(128 * 4) + sg_b +
-                   al(16 * HD * 4) + al(4 * HD * 4) + al(sizeof(Impl::MtpBatchMetaPod)) +
+    size_t total = al(M * 4) * 2 + al(M * c.top_k * 4) + al(4 * D * 4) +
+                   ast_b + win_b + vb_b + al(HD * 4) + al(128 * 4) +
+                   al(sizeof(Impl::MtpBatchMetaPod)) +
                    al(16 * sizeof(int32_t)) + al(4 * sizeof(gpu::MtpDraftTop4Dev));
-    if (!use_shared) total += trans_total;
+    if (!use_shared) total += trans_core;
+    if (!use_shared_extra) total += lg_b + sg_b + rtree_b + rbatch_b;
     if (!mtp_init_alloc(&I.arena, total, ArenaKind::Scratch, "MTP scratch + KV")) return false;
     I.arena_bytes = total;
     uint8_t* p = static_cast<uint8_t*>(I.arena);
@@ -1147,11 +1189,15 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         if (!use_shared) return take(b);
         uint8_t* r = pt; pt += al(b); return static_cast<void*>(r);
     };
+    auto take_te = [&](size_t b) {
+        if (!use_shared_extra) return take(b);
+        uint8_t* r = pt; pt += al(b); return static_cast<void*>(r);
+    };
     I.d_ids = static_cast<int*>(take(M * 4));
     I.d_arg = static_cast<int*>(take(M * 4));
     I.ridx = static_cast<int*>(take(M * c.top_k * 4));
     for (size_t i = 0; i < sizeof(fl_t) / sizeof(fl_t[0]); ++i) *fp_t[i] = static_cast<float*>(take_t(fl_t[i] * 4));
-    I.lg = static_cast<float*>(take(static_cast<size_t>(I.lg_cap) * 4));
+    I.lg = static_cast<float*>(take_te(lg_b));
     I.xlast = static_cast<float*>(take(4 * D * 4));
     if (!attn_scratch_assign(I.as, I.M, I.max_ctx, take_t(asc_b), I.asc)) { err = "MTP attn scratch"; return false; }
     if (!attn_state_assign(I.as, I.max_ctx, take(ast_b), I.ast)) { err = "MTP attn state"; return false; }
@@ -1162,9 +1208,9 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         I.d_dr = ip; I.d_pn = ip + 8; I.d_pos = ip + 16; I.d_report = ip + 24; I.d_aux = ip + 64; I.d_conf = reinterpret_cast<float*>(ip + 72); I.d_dr2 = ip + 88;
         I.d_pos_off = ip + 96; I.d_mtp_p0 = ip + 104;
     }
-    if (!I.spec_gpu_ws.bind_slab(take(sg_b), sg_b)) { err = "MTP spec GPU sampler ws"; return false; }
-    I.d_Rtree = static_cast<float*>(take(16 * HD * 4));
-    I.d_Rbatch = static_cast<float*>(take(4 * HD * 4));
+    if (!I.spec_gpu_ws.bind_slab(take_te(sg_b), sg_b)) { err = "MTP spec GPU sampler ws"; return false; }
+    I.d_Rtree = static_cast<float*>(take_te(rtree_b));
+    I.d_Rbatch = static_cast<float*>(take_te(rbatch_b));
     I.d_batch_meta = static_cast<Impl::MtpBatchMetaPod*>(take(sizeof(Impl::MtpBatchMetaPod)));
     I.d_lin_dep = static_cast<int32_t*>(take(16 * sizeof(int32_t)));
     I.d_top4 = static_cast<gpu::MtpDraftTop4Dev*>(take(4 * sizeof(gpu::MtpDraftTop4Dev)));
@@ -1173,20 +1219,33 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         for (int i = 0; i < 16; ++i) h_lin[i] = i;
         if (!cu_ok(cudaMemcpyAsync(I.d_lin_dep, h_lin, sizeof(h_lin), cudaMemcpyHostToDevice, I.s), "MTP lin dep H2D", err)) return false;
     }
-    const bool want_actq8 = (I.halo == 2 && halo_q4_env_sub("STRATA_HALO_Q4_ACTQ8", true)) ||
-                            (!I.halo && I.fast_mtp && mtp_env_bool("STRATA_Q4_MTP_ACTQ8", true));
-    if (want_actq8) {
-        const int qm = std::min<int>(I.M, 16);
-        if (!mtp_init_alloc(reinterpret_cast<void**>(&I.q8x), static_cast<size_t>(qm) * (D / 64) * sizeof(gpu::Q8Blk), ArenaKind::Scratch, "MTP q8x") ||
-            !mtp_init_alloc(reinterpret_cast<void**>(&I.q8a), static_cast<size_t>(qm) * c.top_k * (c.I_moe / 64) * sizeof(gpu::Q8Blk), ArenaKind::Scratch, "MTP q8a"))
-            return false;
-        I.q8_max = qm;
-    }
-    const bool want_q8tmp = (I.halo && halo_q4_env_sub("STRATA_HALO_Q4_MTP_Q8", true)) ||
-                            (!I.halo && I.fast_mtp && mtp_env_bool("STRATA_Q4_MTP_Q8", true));
-    if (want_q8tmp) {
-        const size_t max_k = static_cast<size_t>(std::max<int>(c.hcD(), 8192));
-        if (!mtp_init_alloc(reinterpret_cast<void**>(&I.q8tmp), static_cast<size_t>(16) * (max_k / 64) * sizeof(gpu::Q8Blk), ArenaKind::Scratch, "MTP q8tmp")) return false;
+    void* mtp_gw_ext = nullptr;
+    size_t mtp_gw_ext_b = 0;
+    if (use_shared_extra) {
+        I.d_Rtail = static_cast<float*>(take_te(rtail_b));
+        I.rtail_shared = true;
+        I.rtail_from_pool = false;
+        if (want_actq8) {
+            I.q8x = static_cast<gpu::Q8Blk*>(take_te(q8x_b));
+            I.q8a = static_cast<gpu::Q8Blk*>(take_te(q8a_b));
+            I.q8_max = qm_cfg;
+        }
+        if (want_q8tmp) I.q8tmp = static_cast<gpu::Q8Blk*>(take_te(q8tmp_b));
+        I.q8_shared = true;
+        mtp_gw_ext = take_te(gw_aq_b);
+        mtp_gw_ext_b = gw_aq_b;
+    } else {
+        I.q8_shared = false;
+        I.rtail_shared = false;
+        if (want_actq8) {
+            if (!mtp_init_alloc(reinterpret_cast<void**>(&I.q8x), static_cast<size_t>(qm_cfg) * (D / 64) * sizeof(gpu::Q8Blk), ArenaKind::Scratch, "MTP q8x") ||
+                !mtp_init_alloc(reinterpret_cast<void**>(&I.q8a), static_cast<size_t>(qm_cfg) * c.top_k * (c.I_moe / 64) * sizeof(gpu::Q8Blk), ArenaKind::Scratch, "MTP q8a"))
+                return false;
+            I.q8_max = qm_cfg;
+        }
+        if (want_q8tmp) {
+            if (!mtp_init_alloc(reinterpret_cast<void**>(&I.q8tmp), static_cast<size_t>(16) * (max_k_q8 / 64) * sizeof(gpu::Q8Blk), ArenaKind::Scratch, "MTP q8tmp")) return false;
+        }
     }
     if (!I.halo && I.fast_mtp) {
         const int def_tail = std::max(0, std::min(8, mtp_env_int("STRATA_Q4_MTP_TAIL", 4)));
@@ -1216,24 +1275,32 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         }
     }
     if (!target.embed.p) {
-        const int rows = std::min(c.V, target.embed_disk.active() ? 32768 : 65536);
-        const size_t rb = static_cast<size_t>(c.D / 256) * sk_bytes(target.embed.code ? target.embed.code : 8);
-        if (!mtp_init_alloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(rows) * rb, ArenaKind::DeviceMutable, "MTP embedding rows") ||
-            !mtp_init_alloc(reinterpret_cast<void**>(&I.d_embids), static_cast<size_t>(I.M) * sizeof(int), ArenaKind::Scratch, "MTP ids"))
+        if (!mtp_init_alloc(reinterpret_cast<void**>(&I.d_embids), static_cast<size_t>(I.M) * sizeof(int), ArenaKind::Scratch, "MTP ids"))
             return false;
-        if (target.embed_disk.active()) {
-            std::vector<uint8_t> hbuf(static_cast<size_t>(rows) * rb);
-            if (!target.embed_disk.read_contiguous(0, rows, hbuf.data(), err)) return false;
-            if (!cu_ok(cudaMemcpy(I.emb_dev, hbuf.data(), hbuf.size(), cudaMemcpyHostToDevice), "MTP embedding rows H2D", err)) return false;
-        } else {
-            if (!cu_ok(cudaMemcpy(I.emb_dev, target.h_embed, static_cast<size_t>(rows) * rb, cudaMemcpyHostToDevice), "MTP embedding rows H2D", err)) return false;
+        if (!defer_emb_dev) {
+            const int rows = std::min(c.V, target.embed_disk.active() ? 32768 : 65536);
+            const size_t rb = static_cast<size_t>(c.D / 256) * sk_bytes(target.embed.code ? target.embed.code : 8);
+            if (!mtp_init_alloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(rows) * rb, ArenaKind::DeviceMutable, "MTP embedding rows"))
+                return false;
+            if (target.embed_disk.active()) {
+                // T4: stream emb_dev H2D in 4 MiB chunks instead of allocating a 65.5 MiB temporary host vector.
+                constexpr int kEmbChunkRows = 2048;
+                std::vector<uint8_t> hbuf(static_cast<size_t>(std::min(rows, kEmbChunkRows)) * rb);
+                for (int r0 = 0; r0 < rows; r0 += kEmbChunkRows) {
+                    const int cnt = std::min(kEmbChunkRows, rows - r0);
+                    const size_t bytes = static_cast<size_t>(cnt) * rb;
+                    if (!target.embed_disk.read_contiguous(r0, cnt, hbuf.data(), err)) return false;
+                    if (!cu_ok(cudaMemcpy(I.emb_dev + static_cast<size_t>(r0) * rb, hbuf.data(), bytes, cudaMemcpyHostToDevice), "MTP embedding rows H2D", err)) return false;
+                }
+            } else {
+                if (!cu_ok(cudaMemcpy(I.emb_dev, target.h_embed, static_cast<size_t>(rows) * rb, cudaMemcpyHostToDevice), "MTP embedding rows H2D", err)) return false;
+            }
+            I.emb_rows = rows;
         }
-        I.emb_rows = rows;
     }
     if (!gpu::moe_init(eo.device)) { err = "moe_init failed (MTP)"; return false; }
 #ifdef Q4_MOE_HAS_DENSE_RESERVE
-    const size_t mtp_max_x = std::max<size_t>(M * static_cast<size_t>(c.D), M * static_cast<size_t>(c.top_k) * static_cast<size_t>(c.I_moe));
-    if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp, mtp_max_x)) { err = "grouped_alloc failed (MTP)"; return false; }
+    if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp, mtp_max_x, mtp_gw_ext, mtp_gw_ext_b)) { err = "grouped_alloc failed (MTP)"; return false; }
 #else
     if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed (MTP)"; return false; }
 #endif
@@ -1270,10 +1337,13 @@ void Q4Mtp::destroy() {
         }
     };
     if (I.d_Rtail) {
-        if (I.rtail_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::Scratch, I.d_Rtail); }
-        else cudaFree(I.d_Rtail);
+        if (!I.rtail_shared) {
+            if (I.rtail_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::Scratch, I.d_Rtail); }
+            else cudaFree(I.d_Rtail);
+        }
         I.d_Rtail = nullptr;
         I.rtail_from_pool = false;
+        I.rtail_shared = false;
     }
     I.tail = 0;
     for (int& v : I.gstate_step) v = 0;
@@ -1330,9 +1400,13 @@ void Q4Mtp::destroy() {
     if (I.arena) { mtp_free(I.arena, ArenaKind::Scratch); I.arena = nullptr; }
     if (I.warena) { mtp_free(I.warena, ArenaKind::DeviceMutable); I.warena = nullptr; }
     if (I.qarena) { mtp_free(I.qarena, ArenaKind::DeviceMutable); I.qarena = nullptr; I.qarena_bytes = 0; }
-    if (I.q8x) { mtp_free(I.q8x, ArenaKind::Scratch); I.q8x = nullptr; }
-    if (I.q8a) { mtp_free(I.q8a, ArenaKind::Scratch); I.q8a = nullptr; }
-    if (I.q8tmp) { mtp_free(I.q8tmp, ArenaKind::Scratch); I.q8tmp = nullptr; }
+    if (!I.q8_shared) {
+        if (I.q8x) mtp_free(I.q8x, ArenaKind::Scratch);
+        if (I.q8a) mtp_free(I.q8a, ArenaKind::Scratch);
+        if (I.q8tmp) mtp_free(I.q8tmp, ArenaKind::Scratch);
+    }
+    I.q8x = I.q8a = I.q8tmp = nullptr;
+    I.q8_shared = false;
     I.q8_max = 0;
     if (I.sec4) { mtp_free(I.sec4, ArenaKind::DeviceMutable); I.sec4 = nullptr; }
     if (I.d_experts) { mtp_free(I.d_experts, ArenaKind::DeviceMutable); I.d_experts = nullptr; }
@@ -1684,12 +1758,14 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
         const int cap_rows = halo_q4_env_sub_int("STRATA_HALO_Q4_SCREEN_ROWS", 16384);
         if (cap_rows > 0 && cap_rows < rows) rows = cap_rows;
     }
-    std::vector<uint8_t> raw_ids, raw_head;
-    if (!f.read_tensor(*ti, 2, raw_ids, err)) return false;
-    if (!f.read_tensor(*th, 2, raw_head, err)) return false;
     const size_t id_bytes = static_cast<size_t>(rows) * 4;
     const size_t head_bytes = static_cast<size_t>(rows) * row_bytes;
-    if (raw_ids.size() < id_bytes || raw_head.size() < head_bytes) { err = "screen head: truncated tensor"; return false; }
+    if (ti->bytes < id_bytes || th->bytes < head_bytes) { err = "screen head: truncated tensor"; return false; }
+    // T4: read ONLY the sliced top-`rows` bytes instead of the full 64K (67 MiB) screen tensor (-50.25 MiB peak host spike at 16K).
+    std::vector<uint8_t> raw_ids(id_bytes), raw_head(head_bytes);
+    const uint64_t sec2_off = f.section_offset(2);
+    if (!f.reader().read_at(sec2_off + ti->off, raw_ids.data(), id_bytes, err)) return false;
+    if (!f.reader().read_at(sec2_off + th->off, raw_head.data(), head_bytes, err)) return false;
 
     // If embed_tokens lives on disk or host (not full GPU), rebuild I.emb_dev with the frequency-sorted top-`rows` tokens
     // + a full-vocab device LUT so token IDs >= 32768 get real embeddings instead of clamping to token 0 (and shrink emb_dev 65.5 -> 32.75 MiB).

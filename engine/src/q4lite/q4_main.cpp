@@ -496,6 +496,7 @@ int main(int argc, char** argv) {
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
     if (vision_on && !eng.enable_mm(err)) { std::fprintf(stderr, "[vision] pictures are off: %s\n", err.c_str()); vision_on = false; }   // before the first forward: the decode graphs capture the M-RoPE table's address
+    if (vision_on) vision.set_shared_scratch(eng.vision_transient_buf(), eng.vision_transient_bytes());
     std::printf("q4lite: mixers state arena %.1f MiB for %d slot(s)\n", eng.state_bytes() / 1048576.0, eng.slots());
     {
         const uint64_t freeb = q4_free_device_bytes(o.device);
@@ -560,16 +561,16 @@ int main(int argc, char** argv) {
         Q4File mf;
         if (!mf.open(o.mtp, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return 1; }
         if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
-        if (!mtp.init(model, eo, eng.stream(), err, eng.shared_transient_buf(), eng.shared_transient_bytes())) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
-        mtp.profile = eo.profile;
-        if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
-        else if (halo && o.mtp_tail == 0 && halo_q4_env_sub("STRATA_HALO_Q4_MTP_TAIL", true) && !mtp.set_tail(4, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
         const bool has_screen = f.man().find2("top64k_screen_ids_i32") != nullptr && f.man().find2("dfly_screen_head_s4k") != nullptr;
         const bool no_screen_env = std::getenv("STRATA_Q4_NO_SCREEN") && std::getenv("STRATA_Q4_NO_SCREEN")[0] == '1';
         const bool auto_screen = strata::core::q4_arch_env_set("STRATA_Q4_SCREEN_AUTO")
                                      ? strata::core::q4_arch_env_on("STRATA_Q4_SCREEN_AUTO")
                                      : false;
         const bool want_screen = (o.mtp_screen == 1) || (o.mtp_screen < 0 && has_screen && auto_screen && !no_screen_env);
+        if (!mtp.init(model, eo, eng.stream(), err, eng.shared_transient_buf(), eng.shared_transient_bytes(), /*defer_emb_dev=*/want_screen)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
+        mtp.profile = eo.profile;
+        if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
+        else if (halo && o.mtp_tail == 0 && halo_q4_env_sub("STRATA_HALO_Q4_MTP_TAIL", true) && !mtp.set_tail(4, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
         bool screen_loaded = false;
         if (want_screen) {
             if (!mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }

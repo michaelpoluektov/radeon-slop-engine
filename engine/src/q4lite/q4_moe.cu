@@ -84,25 +84,50 @@ inline void moe_scratch_free(void* p, bool from_pool) {
     }
 }
 
-// Allocate / reallocate GroupWork pre-split activation slab (xh, xl, [xm], xs) in ONE contiguous StaticPool::Scratch slice.
-inline bool group_alloc_act(GroupWork& w, size_t elems, bool fp16, bool want_mid) {
+inline bool moe_default_need_x2() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int halo_m = halo_q4_mode(dev);
+    const int halo_ns = Q4RuntimeConfig::get().halo_pf_i8_ns;
+    return !(halo_m == 2 && halo_ns == 1);
+}
+
+inline size_t moe_default_part_floats() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    // Exact worst-case split-K partial output:
+    //   gfx1103 (z_target <= 36): <= 512K floats (2.00 MiB)
+    //   gfx1151 (z_target <= 80): <= 1.5M floats (6.00 MiB)
+    //   discrete / CUDA (z_target = 192): 4M floats (16.00 MiB)
+    if (halo_q4_is_gfx1103(dev)) return 512ULL << 10;
+    if (halo_q4_mode(dev) == 2) return 1536ULL << 10;
+    return 4ULL << 20;
+}
+
+static bool dense_slot0_ready();
+
+// Allocate / reallocate GroupWork pre-split activation slab (xh, [xl], [xm], xs) in ONE contiguous StaticPool::Scratch slice.
+inline bool group_alloc_act(GroupWork& w, size_t elems, bool fp16, bool want_mid, bool need_xl = true) {
     const size_t cap = std::max(elems, w.x_cap);
     const size_t elem_bytes = fp16 ? 2u : 1u;
+    const bool alloc_xl = fp16 || need_xl;
     const size_t slice_bytes = moe_align256(cap * elem_bytes);
     const size_t mid_bytes = (fp16 && want_mid) ? slice_bytes : 0u;
     const size_t xs_bytes = moe_align256((cap / 64) * sizeof(float));
-    const size_t total = slice_bytes * 2u + mid_bytes + xs_bytes;
+    const size_t n_slices = alloc_xl ? 2u : 1u;
+    const size_t total = slice_bytes * n_slices + mid_bytes + xs_bytes;
 
-    if (w.act_slab && elems <= w.x_cap && elems * elem_bytes <= w.x_bytes && (!want_mid || w.xm != nullptr)) {
+    if (w.act_slab && elems <= w.x_cap && elems * elem_bytes <= w.x_bytes && (!alloc_xl || w.xl != nullptr) && (!want_mid || w.xm != nullptr)) {
         return true;
     }
     if (global_pool().active() && global_pool().sealed()) {
         std::fprintf(stderr, "q4_moe: GroupWork act scratch undersized after pool.seal() (need %zu elems, have %zu)\n", elems, w.x_cap);
         return false;
     }
-    moe_scratch_free(w.act_slab, w.act_from_pool);
+    if (w.act_owned) moe_scratch_free(w.act_slab, w.act_from_pool);
     w.act_slab = nullptr;
     w.act_from_pool = false;
+    w.act_owned = true;
     w.xh = w.xl = w.xm = nullptr;
     w.xs = nullptr;
     w.x_cap = 0;
@@ -113,10 +138,11 @@ inline bool group_alloc_act(GroupWork& w, size_t elems, bool fp16, bool want_mid
     if (!base) return false;
     w.act_slab = base;
     w.act_from_pool = fp;
+    w.act_owned = true;
     w.xh = reinterpret_cast<__half*>(base);
-    w.xl = reinterpret_cast<__half*>(base + slice_bytes);
+    w.xl = alloc_xl ? reinterpret_cast<__half*>(base + slice_bytes) : nullptr;
     w.xm = (mid_bytes > 0) ? reinterpret_cast<__half*>(base + slice_bytes * 2u) : nullptr;
-    w.xs = reinterpret_cast<float*>(base + slice_bytes * 2u + mid_bytes);
+    w.xs = reinterpret_cast<float*>(base + slice_bytes * n_slices + mid_bytes);
     w.x_cap = cap;
     w.x_bytes = slice_bytes;
     return true;
@@ -1054,7 +1080,19 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
     k_fused<<<blocks, nw * 32, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, act_in, lim, post_silu ? 1 : 0, gu, ye, ctr, slab_ptrs, e8p_dev());
 }
 
-bool grouped_alloc(GroupWork& w, int max_pairs, int n_exp, size_t max_x_elems) {
+size_t grouped_act_q8_bytes(size_t max_x_elems) {
+    if (max_x_elems == 0) return 0;
+    const bool need_xl = moe_default_need_x2();
+    const size_t slice_bytes = moe_align256(max_x_elems);
+    const size_t xs_bytes = moe_align256((max_x_elems / 64u) * sizeof(float));
+    const size_t act_bytes = slice_bytes * (need_xl ? 2u : 1u) + xs_bytes;
+    const size_t q8_bytes = moe_align256((max_x_elems / 64u) * sizeof(Q8Blk));
+    // w.q8_buf and w.act_slab are strictly sequential on stream `s` (k_grp_q8_unified finishes before tc8_split).
+    return std::max(act_bytes, q8_bytes);
+}
+
+bool grouped_alloc(GroupWork& w, int max_pairs, int n_exp, size_t max_x_elems,
+                   void* ext_act_q8, size_t ext_act_q8_bytes) {
     grouped_free(w);
     w.max_pairs = max_pairs;
     w.n_exp = n_exp;
@@ -1097,40 +1135,59 @@ bool grouped_alloc(GroupWork& w, int max_pairs, int n_exp, size_t max_x_elems) {
     w.code_cursor = hdr + 34;
     w.q8_ntiles   = hdr + 52;
 
-    // Pre-allocate INT8 pre-split activation buffers (xh, xl, xs) before pool.seal().
-    // Default max_x_elems = max_pairs * 512 covers Qwen4-35B-A3B (max(M*D, M*top_k*I_moe) = M*4096 = max_pairs*512).
+    // Pre-allocate INT8 pre-split activation buffers (xh, [xl], xs) and Q8_1 scratch before pool.seal().
+    // When caller supplies an external union slice `ext_act_q8`, bind both mutually-exclusive views at offset 0.
     const size_t eff_x_elems = (max_x_elems > 0) ? max_x_elems : static_cast<size_t>(max_pairs) * 512u;
-    if (eff_x_elems > 0 && !group_alloc_act(w, eff_x_elems, /*fp16=*/false, /*want_mid=*/false)) {
-        grouped_free(w);
-        return false;
-    }
-
-    // Pre-allocate Q8_1 scratch buffer (zero-alloc replacement for halo_q8_quant in float grouped_gu/dn & hybrid prefill).
+    const bool need_xl = moe_default_need_x2();
     const size_t q8_blks = eff_x_elems / 64u;
-    if (q8_blks > 0) {
-        bool q8_fp = false;
-        w.q8_buf = static_cast<Q8Blk*>(moe_scratch_alloc(q8_blks * sizeof(Q8Blk), "moe_group_q8", q8_fp));
-        if (!w.q8_buf) {
+    const size_t need_ext = grouped_act_q8_bytes(eff_x_elems);
+    if (eff_x_elems > 0 && ext_act_q8 != nullptr && ext_act_q8_bytes >= need_ext) {
+        uint8_t* base = static_cast<uint8_t*>(ext_act_q8);
+        const size_t slice_bytes = moe_align256(eff_x_elems);
+        w.act_slab = base;
+        w.act_from_pool = false;
+        w.act_owned = false;
+        w.xh = reinterpret_cast<__half*>(base);
+        w.xl = need_xl ? reinterpret_cast<__half*>(base + slice_bytes) : nullptr;
+        w.xm = nullptr;
+        w.xs = reinterpret_cast<float*>(base + slice_bytes * (need_xl ? 2u : 1u));
+        w.x_cap = eff_x_elems;
+        w.x_bytes = slice_bytes;
+        w.q8_buf = reinterpret_cast<Q8Blk*>(base);
+        w.q8_cap = q8_blks;
+        w.q8_from_pool = false;
+        w.q8_owned = false;
+    } else {
+        if (eff_x_elems > 0 && !group_alloc_act(w, eff_x_elems, /*fp16=*/false, /*want_mid=*/false, need_xl)) {
             grouped_free(w);
             return false;
         }
-        w.q8_cap = q8_blks;
-        w.q8_from_pool = q8_fp;
+        if (q8_blks > 0) {
+            bool q8_fp = false;
+            w.q8_buf = static_cast<Q8Blk*>(moe_scratch_alloc(q8_blks * sizeof(Q8Blk), "moe_group_q8", q8_fp));
+            if (!w.q8_buf) {
+                grouped_free(w);
+                return false;
+            }
+            w.q8_cap = q8_blks;
+            w.q8_from_pool = q8_fp;
+            w.q8_owned = true;
+        }
     }
 
     // Safety net: if dense_reserve() was not called yet before pool.seal(), auto-reserve dense WMMA workspace now
     // (covers Qwen4 max dense input hc_down: M * 8192 = max_pairs * 1024 when top_k=8).
-    if (!global_pool().active() || !global_pool().sealed()) {
+    if ((!global_pool().active() || !global_pool().sealed()) && !dense_slot0_ready()) {
         const size_t auto_dense_elems = std::max(eff_x_elems * 2u, static_cast<size_t>(max_pairs) * 1024u);
-        (void) dense_reserve(auto_dense_elems, 4ULL << 20, 1);
+        (void) dense_reserve(auto_dense_elems, 0, 1);
     }
     return true;
 }
 
 void grouped_free(GroupWork& w) {
     moe_scratch_free(w.route_slab, w.route_from_pool);
-    moe_scratch_free(w.act_slab, w.act_from_pool);
-    moe_scratch_free(w.q8_buf, w.q8_from_pool);
+    if (w.act_owned) moe_scratch_free(w.act_slab, w.act_from_pool);
+    if (w.q8_owned) moe_scratch_free(w.q8_buf, w.q8_from_pool);
     w = GroupWork{};
 }
 
@@ -1289,6 +1346,7 @@ struct DenseWsH {
     // Main slab: x1[x_cap] + x2[x_cap] + xs[x_cap/64] + part[part_cap]
     void* slab = nullptr;
     bool from_pool = false;
+    bool owned = true;
     int8_t *x1 = nullptr, *x2 = nullptr;
     float *xs = nullptr, *part = nullptr;
     size_t x_cap = 0, part_cap = 0;
@@ -1301,6 +1359,11 @@ struct DenseWsH {
 
 std::mutex g_dw_mu;
 DenseWsH g_dense_ws[kMaxDenseStreams];
+
+static bool dense_slot0_ready() {
+    std::lock_guard<std::mutex> lk(g_dw_mu);
+    return g_dense_ws[0].slab != nullptr;
+}
 
 bool dense_ws_alloc_locked(DenseWsH& ws, size_t x_elems, size_t part_floats, bool need_x2) {
     const size_t new_x = std::max(x_elems, ws.x_cap);
@@ -1316,9 +1379,10 @@ bool dense_ws_alloc_locked(DenseWsH& ws, size_t x_elems, size_t part_floats, boo
     const size_t x_total = alloc_x2 ? (sz_x * 2u) : sz_x;
     const size_t total = x_total + sz_xs + sz_part;
 
-    moe_scratch_free(ws.slab, ws.from_pool);
+    if (ws.owned) moe_scratch_free(ws.slab, ws.from_pool);
     ws.slab = nullptr;
     ws.from_pool = false;
+    ws.owned = true;
     ws.x1 = ws.x2 = nullptr;
     ws.xs = ws.part = nullptr;
     ws.x_cap = ws.part_cap = 0;
@@ -1328,6 +1392,7 @@ bool dense_ws_alloc_locked(DenseWsH& ws, size_t x_elems, size_t part_floats, boo
     if (!base) return false;
     ws.slab = base;
     ws.from_pool = fp;
+    ws.owned = true;
     ws.x1 = reinterpret_cast<int8_t*>(base);
     ws.x2 = alloc_x2 ? reinterpret_cast<int8_t*>(base + sz_x) : nullptr;
     ws.xs = reinterpret_cast<float*>(base + x_total);
@@ -1337,13 +1402,7 @@ bool dense_ws_alloc_locked(DenseWsH& ws, size_t x_elems, size_t part_floats, boo
     return true;
 }
 
-bool dense_ws_default_need_x2() {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    const int halo_m = halo_q4_mode(dev);
-    const int halo_ns = Q4RuntimeConfig::get().halo_pf_i8_ns;
-    return !(halo_m == 2 && halo_ns == 1);
-}
+bool dense_ws_default_need_x2() { return moe_default_need_x2(); }
 
 DenseWsH* dense_ws_for_stream(cudaStream_t s) {
     std::lock_guard<std::mutex> lk(g_dw_mu);
@@ -1379,15 +1438,47 @@ __global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, 
 }
 }  // namespace
 
-bool dense_reserve(size_t max_elems, size_t max_part_floats, int max_streams) {
+size_t dense_ws_bytes(size_t max_elems, size_t max_part_floats) {
+    if (max_elems == 0) return 0;
+    const size_t eff_part = (max_part_floats > 0) ? max_part_floats : moe_default_part_floats();
+    const bool need_x2 = dense_ws_default_need_x2();
+    const size_t sz_x = moe_align256(max_elems);
+    const size_t sz_xs = moe_align256((max_elems / 64u) * sizeof(float));
+    const size_t sz_part = moe_align256(eff_part * sizeof(float));
+    return (need_x2 ? sz_x * 2u : sz_x) + sz_xs + sz_part;
+}
+
+bool dense_reserve(size_t max_elems, size_t max_part_floats, int max_streams,
+                   void* ext_slot0, size_t ext_slot0_bytes) {
     if (max_elems == 0) return true;
-    const size_t eff_part = (max_part_floats > 0) ? max_part_floats : (4ULL << 20);   // 16 MiB covers split-K on gfx1103
+    const size_t eff_part = (max_part_floats > 0) ? max_part_floats : moe_default_part_floats();
     const int nst = std::max(1, std::min(max_streams, kMaxDenseStreams));
     const bool need_x2 = dense_ws_default_need_x2();
     std::lock_guard<std::mutex> lk(g_dw_mu);
     for (int i = 0; i < nst; ++i) {
         const size_t slot_elems = (i == 0) ? max_elems : std::max<size_t>(max_elems / 2u, 1ULL << 20);
         const size_t slot_part = (i == 0) ? eff_part : (eff_part / 2u);
+        if (i == 0 && ext_slot0 != nullptr && ext_slot0_bytes >= dense_ws_bytes(slot_elems, slot_part)) {
+            DenseWsH& ws = g_dense_ws[0];
+            if (ws.owned) moe_scratch_free(ws.slab, ws.from_pool);
+            const size_t sz_x = moe_align256(slot_elems);
+            const size_t sz_xs = moe_align256((slot_elems / 64u) * sizeof(float));
+            const size_t sz_part = moe_align256(slot_part * sizeof(float));
+            const size_t x_total = need_x2 ? (sz_x * 2u) : sz_x;
+            uint8_t* base = static_cast<uint8_t*>(ext_slot0);
+            ws.slab = base;
+            ws.from_pool = false;
+            ws.owned = false;
+            ws.in_use = false;
+            ws.stream = nullptr;
+            ws.x1 = reinterpret_cast<int8_t*>(base);
+            ws.x2 = need_x2 ? reinterpret_cast<int8_t*>(base + sz_x) : nullptr;
+            ws.xs = reinterpret_cast<float*>(base + x_total);
+            ws.part = (sz_part > 0) ? reinterpret_cast<float*>(base + x_total + sz_xs) : nullptr;
+            ws.x_cap = slot_elems;
+            ws.part_cap = slot_part;
+            continue;
+        }
         if (!dense_ws_alloc_locked(g_dense_ws[i], slot_elems, slot_part, need_x2)) return false;
     }
     return true;
@@ -1440,7 +1531,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     const size_t elems = static_cast<size_t>(N) * static_cast<size_t>(K);
     if (elems > ws->x_cap || !ws->x1 || (i8 >= 2 && !ws->x2) || !ws->xs) {
         std::lock_guard<std::mutex> lk(g_dw_mu);
-        if (!dense_ws_alloc_locked(*ws, elems, ws->part_cap ? ws->part_cap : (4ULL << 20), i8 >= 2)) return false;
+        if (!dense_ws_alloc_locked(*ws, elems, ws->part_cap ? ws->part_cap : moe_default_part_floats(), i8 >= 2)) return false;
     }
 
     if (split_mode == 1) {
@@ -1604,7 +1695,7 @@ bool dense_ws_prepare_i8(size_t elems, cudaStream_t s, int8_t*& x1_out, float*& 
     if (!ws) return false;
     if (elems > ws->x_cap || !ws->x1 || !ws->xs) {
         std::lock_guard<std::mutex> lk(g_dw_mu);
-        if (!dense_ws_alloc_locked(*ws, elems, ws->part_cap ? ws->part_cap : (4ULL << 20), false)) return false;
+        if (!dense_ws_alloc_locked(*ws, elems, ws->part_cap ? ws->part_cap : moe_default_part_floats(), false)) return false;
     }
     x1_out = ws->x1;
     xs_out = ws->xs;
@@ -1613,7 +1704,7 @@ bool dense_ws_prepare_i8(size_t elems, cudaStream_t s, int8_t*& x1_out, float*& 
 void dense_release() {
     std::lock_guard<std::mutex> lk(g_dw_mu);
     for (int i = 0; i < kMaxDenseStreams; ++i) {
-        moe_scratch_free(g_dense_ws[i].slab, g_dense_ws[i].from_pool);
+        if (g_dense_ws[i].owned) moe_scratch_free(g_dense_ws[i].slab, g_dense_ws[i].from_pool);
         moe_scratch_free(g_dense_ws[i].dq, g_dense_ws[i].dq_from_pool);
         moe_scratch_free(g_dense_ws[i].de, g_dense_ws[i].de_from_pool);
         g_dense_ws[i] = DenseWsH{};

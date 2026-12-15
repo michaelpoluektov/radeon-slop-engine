@@ -120,9 +120,6 @@ struct AttnVerifyBuf {
     float* raw = nullptr;              // [cap][ixd]
     float* k_save = nullptr;           // [kAttnVerifyMax][nkv*hd] normed+roped K for tree commit
     float* v_save = nullptr;           // [kAttnVerifyMax][nkv*hd] raw V for tree commit
-    float* k_win = nullptr;            // [kAttnVerifyMax][nkv*hd] gathered winning K
-    float* v_win = nullptr;            // [kAttnVerifyMax][nkv*hd] gathered winning V
-    float* raw_win = nullptr;          // [kAttnVerifyMax][ixd]    gathered winning raw indexer keys
     int n = 0, pos0 = 0;
     int cap = kAttnVerifyMax;
 };

@@ -89,9 +89,13 @@ struct GroupWork {
     bool route_from_pool = false;
     void* act_slab = nullptr;
     bool act_from_pool = false;
+    bool act_owned = true;
     bool q8_from_pool = false;
+    bool q8_owned = true;
 };
-bool grouped_alloc(GroupWork& w, int max_pairs, int n_exp, size_t max_x_elems = 0);
+size_t grouped_act_q8_bytes(size_t max_x_elems);
+bool grouped_alloc(GroupWork& w, int max_pairs, int n_exp, size_t max_x_elems = 0,
+                   void* ext_act_q8 = nullptr, size_t ext_act_q8_bytes = 0);
 void grouped_free(GroupWork& w);
 void grouped_route(const GroupWork& w, const int* idx, int P, cudaStream_t s);   // idx[p] in [0, n_exp)
 void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu,
@@ -109,7 +113,9 @@ void grouped_tc_route_rdna23(GroupWork& w, const int* idx, const ExpertDesc* des
 // Pre-allocate dense INT8 WMMA prefill workspace(s) from StaticPool::Scratch before pool.seal().
 // Calling this in Q4Engine::init() guarantees zero untracked runtime allocations for custom models of any (D, hcD, val_dim, ple_dim).
 #define Q4_MOE_HAS_DENSE_RESERVE 1
-bool dense_reserve(size_t max_elems, size_t max_part_floats = 0, int max_streams = 1);
+size_t dense_ws_bytes(size_t max_elems, size_t max_part_floats = 0);
+bool dense_reserve(size_t max_elems, size_t max_part_floats = 0, int max_streams = 1,
+                   void* ext_slot0 = nullptr, size_t ext_slot0_bytes = 0);
 
 // ---- grouped by expert on the tensor cores (prefill batches): weights decoded to exact int8 / fp16 integers, float activations split per 64-group.
 // All codes 1..8 are supported.  code_mask: bit c set = some expert of the layer has gate/up (down) code c.

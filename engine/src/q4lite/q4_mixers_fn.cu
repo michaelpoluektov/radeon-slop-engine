@@ -34,12 +34,19 @@ public:
     ~Q4Mixers() override { destroy(); }
 
     bool init(const GpuModel& m, const EngineOptions& opt, std::string& err,
-              void* shared_transient = nullptr, size_t shared_transient_bytes = 0) override {
+              void* shared_transient = nullptr, size_t shared_transient_bytes = 0,
+              cudaStream_t engine_stream = nullptr) override {
         destroy();
         m_ = &m;
         const Q4Cfg& c = m.cfg;
         MX_CK(cudaSetDevice(opt.device), err);
-        MX_CK(cudaStreamCreate(&own_), err);
+        if (engine_stream) {
+            own_ = engine_stream;
+            own_stream_owned_ = false;
+        } else {
+            MX_CK(cudaStreamCreate(&own_), err);
+            own_stream_owned_ = true;
+        }
         gs_.hk = c.gdn_kheads; gs_.hv = c.gdn_vheads; gs_.S = c.gdn_kdim; gs_.conv_k = c.conv_k;
         as_.nh = c.n_head; as_.nkv = c.n_kv; as_.hd = c.head_dim; as_.n_rot = c.rope_dim;
         as_.ixh = c.ix_heads; as_.ixd = c.ix_dim; as_.ixb = c.ix_group; as_.ix_budget = c.ix_budget;
@@ -84,8 +91,9 @@ public:
         size_t total = 0;
         auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
         const size_t M = (size_t) maxn_;
-        const size_t gdn_proj = al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs_.hv * 4) + al(M * c.val_dim() * 4) + al(M * c.val_dim() * 4);
-        const size_t attn_proj = al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) + al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4);
+        // pj_r_ (M * val_dim * 4) is strictly used AFTER gdn_run/attn_run finishes -> aliases offset 0 (pj_qkv_ / pj_q_) in alias_mix!
+        const size_t gdn_proj = al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs_.hv * 4) + al(M * c.val_dim() * 4);
+        const size_t attn_proj = al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) + al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4);
         const size_t gsc = al(gdn_scratch_bytes(gs_, maxn_)), asc = al(attn_scratch_bytes(as_, maxn_, max_ctx_));
         const bool alias_mix = arch::scratch_alias_on();
         const size_t mix_union = alias_mix ? std::max(gdn_proj + gsc, attn_proj + asc) : 0;
@@ -104,8 +112,9 @@ public:
         device_ = opt.device;
         const size_t attn_st_b = use_radix_ ? attn_state_bytes_paged_meta(as_, max_ctx_) : attn_state_bytes(as_, max_ctx_);
         size_t per_attn = al(attn_st_b) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + attn_ver_b;
-        // slots 1.. need no verify buffers (MTP runs in slot 0 only)
-        const size_t per_gdn_nv = per_gdn - gdn_ver_b, per_attn_nv = per_attn - attn_ver_b;
+        // slots 1.. need neither verify buffers (MTP runs in slot 0 only) nor duplicate per-layer weight copies (shared with slot 0)
+        const size_t per_gdn_nv = al(gdn_st_b) + al(gdn_hist_bytes(gs_));
+        const size_t per_attn_nv = al(attn_st_b);
         KW_ = (S_ > 1 && !use_batched_) ? std::min(8, S_) : 0;   // worker streams of the batched recurrences (0 when STRATA_HALO_Q4 single-stream batched path is active)
         const size_t wscr = static_cast<size_t>(KW_) * (al(gdn_scratch_bytes(gs_, 1)) + al(attn_scratch_bytes(as_, 1, max_ctx_)) + al(attn_decode_dev_bytes()));
         total = (alias_mix ? (use_shared_mix ? 0 : mix_union) : (proj + gsc + asc)) + al(attn_decode_dev_bytes()) + win_dev_b + per_gdn * n_g + per_attn * n_a +
@@ -141,7 +150,9 @@ public:
             pj_a_   = (float*) take_g((size_t) maxn_ * gs_.hv * 4);
             pj_b_   = (float*) take_g((size_t) maxn_ * gs_.hv * 4);
             pj_y_   = (float*) take_g((size_t) maxn_ * c.val_dim() * 4);
-            pj_r_   = (float*) take_g((size_t) maxn_ * c.val_dim() * 4);
+            // pj_r_ is only written AFTER gdn_run/attn_run finishes (before out_proj/o_proj), when pj_qkv_ / pj_q_ are 100% dead.
+            // Both conv_dim (8192) and 2*q_dim (8192) >= max(val_dim, q_dim) (4096), and disjoint from pj_y_ & pj_o_!
+            pj_r_   = (float*) ubase;
             gdn_assign_scratch(take_g(gsc));
             uint8_t* pa = ubase;
             auto take_a = [&](size_t b) { uint8_t* r = pa; pa += al(b); return (void*) r; };
@@ -150,10 +161,7 @@ public:
             pj_v_   = (float*) take_a((size_t) maxn_ * c.kv_dim() * 4);
             pj_ix_  = (float*) take_a((size_t) maxn_ * as_.ix_width() * 4);
             pj_o_   = (float*) take_a((size_t) maxn_ * c.q_dim() * 4);
-            // attn also uses pj_r_ for fwht128(pj_o_, pj_r_) - place after pj_o_ inside QSA union slice (non-overlapping with pj_o_)
             if (!attn_scratch_assign(as_, maxn_, max_ctx_, take_a(asc), asc_)) { err = "attn scratch"; return false; }
-            // Keep pj_r_ safely disjoint from pj_o_: reserve maxn_ * val_dim after pj_o_ in QSA layout as well
-            // (pj_r_ in GDN layout starts at conv+val+2*hv+val = 8192+4096+64+4096 = 16448 floats; QSA pj_q+k+v+ix+o = 8192+512+512+640+4096 = 13952 floats < 16448!)
         } else {
             pj_qkv_ = (float*) take((size_t) maxn_ * c.conv_dim() * 4);
             pj_z_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
@@ -194,7 +202,7 @@ public:
                 g.st.hist = (float*) take(gdn_hist_bytes(gs_));
                 float* ssm_a = (float*) take((size_t) gs_.hv * 4);
                 const GdnLayer& L = m.layers[il].gdn;
-                gdn_ssm_a_from_alog(L.A_log, ssm_a, gs_.hv, 0);
+                gdn_ssm_a_from_alog(L.A_log, ssm_a, gs_.hv, own_);
                 g.w = GdnWeights{L.conv, ssm_a, L.dt_bias, L.norm};
                 if (max_ver_n_ > 0) {
                     if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_, max_ver_n_)), g.vb, max_ver_n_)) { err = "gdn verify"; return false; }
@@ -209,10 +217,10 @@ public:
                 } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
                 float* gam = (float*) take((size_t) (2 * as_.hd + 2 * as_.ixd) * 4);
                 const AttnLayer& L = m.layers[il].attn;
-                attn_gamma_1pw(L.q_norm, gam, as_.hd, 0);
-                attn_gamma_1pw(L.k_norm, gam + as_.hd, as_.hd, 0);
-                attn_gamma_1pw(L.ix_q_ln, gam + 2 * as_.hd, as_.ixd, 0);
-                attn_gamma_1pw(L.ix_k_ln, gam + 2 * as_.hd + as_.ixd, as_.ixd, 0);
+                attn_gamma_1pw(L.q_norm, gam, as_.hd, own_);
+                attn_gamma_1pw(L.k_norm, gam + as_.hd, as_.hd, own_);
+                attn_gamma_1pw(L.ix_q_ln, gam + 2 * as_.hd, as_.ixd, own_);
+                attn_gamma_1pw(L.ix_k_ln, gam + 2 * as_.hd + as_.ixd, as_.ixd, own_);
                 a.w = AttnWeights{gam, gam + as_.hd, gam + 2 * as_.hd, gam + 2 * as_.hd + as_.ixd};
                 if (max_ver_n_ > 0) {
                     if (!attn_verify_assign(as_, take(attn_verify_bytes(as_, max_ver_n_)), a.vb, max_ver_n_)) { err = "attn verify"; return false; }
@@ -322,7 +330,11 @@ public:
         }
         arena_from_pool_ = false;
         pool_stop();
-        if (own_) { cudaStreamDestroy(own_); own_ = nullptr; }
+        if (own_) {
+            if (own_stream_owned_) cudaStreamDestroy(own_);
+            own_ = nullptr;
+            own_stream_owned_ = false;
+        }
         for (cudaStream_t& w : wst_) if (w) { cudaStreamDestroy(w); w = nullptr; }
         for (cudaEvent_t& e : wev_) if (e) { cudaEventDestroy(e); e = nullptr; }
         if (ev_fork_) { cudaEventDestroy(ev_fork_); ev_fork_ = nullptr; }
@@ -332,8 +344,8 @@ public:
     void reset() override {
         if (!m_) return;
         for (size_t il = 0; il < gdn_.size(); ++il) {
-            if (gdn_state_present(gdn_[il].st)) { gdn_state_reset(gs_, gdn_[il].st, 0); gdn_[il].pending = false; gdn_[il].vb.n = 0; }
-            if (attn_state_present(attn_[il].st)) { attn_state_reset(as_, attn_[il].st, 0); attn_[il].vb.n = 0; }
+            if (gdn_state_present(gdn_[il].st)) { gdn_state_reset(gs_, gdn_[il].st, own_); gdn_[il].pending = false; gdn_[il].vb.n = 0; }
+            if (attn_state_present(attn_[il].st)) { attn_state_reset(as_, attn_[il].st, own_); attn_[il].vb.n = 0; }
             pos_[il] = 0;
         }
         if (radix_arena_.active()) {
@@ -350,8 +362,8 @@ public:
         if (!m_ || k < 0 || k >= S_) return;
         const int lo = k * nl_ * T_, hi = lo + nl_ * T_;
         for (int i = lo; i < hi; ++i) {
-            if (gdn_state_present(gdn_[i].st)) { gdn_state_reset(gs_, gdn_[i].st, 0); gdn_[i].pending = false; gdn_[i].vb.n = 0; }
-            if (attn_state_present(attn_[i].st)) { attn_state_reset(as_, attn_[i].st, 0); attn_[i].vb.n = 0; }
+            if (gdn_state_present(gdn_[i].st)) { gdn_state_reset(gs_, gdn_[i].st, own_); gdn_[i].pending = false; gdn_[i].vb.n = 0; }
+            if (attn_state_present(attn_[i].st)) { attn_state_reset(as_, attn_[i].st, own_); attn_[i].vb.n = 0; }
             pos_[i] = 0;
         }
         if (radix_arena_.active()) radix_arena_.release_slot(k, own_);
@@ -1524,7 +1536,8 @@ private:
     bool verify_mode_ = false, global_ = false;
     bool use_halo_ = false, use_batched_ = false, use_gdn_bf16_ = false, use_radix_ = false;
     StrixRadixPagedArena radix_arena_;
-    cudaStream_t own_ = nullptr;   // the native Flash-Next kernels refuse the legacy default stream: warm-up and rollback use this one
+    cudaStream_t own_ = nullptr;   // engine stream when provided, else owned non-blocking stream (avoids extra KFD queue)
+    bool own_stream_owned_ = false;
     void* arena_ = nullptr;
     bool arena_from_pool_ = false;
     size_t arena_bytes_ = 0;
@@ -1561,8 +1574,8 @@ size_t mixers_transient_bytes(const GpuModel& m, const EngineOptions& opt) {
     attn_set_kv_format(kv_fmt);
     auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
     const size_t M = static_cast<size_t>(maxn);
-    const size_t gdn_proj = al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs.hv * 4) + al(M * c.val_dim() * 4) + al(M * c.val_dim() * 4);
-    const size_t attn_proj = al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) + al(M * as.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4);
+    const size_t gdn_proj = al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs.hv * 4) + al(M * c.val_dim() * 4);
+    const size_t attn_proj = al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) + al(M * as.ix_width() * 4) + al(M * c.q_dim() * 4);
     const size_t gsc = al(gdn_scratch_bytes(gs, maxn));
     const size_t asc = al(attn_scratch_bytes(as, maxn, max_ctx));
     return std::max(gdn_proj + gsc, attn_proj + asc);

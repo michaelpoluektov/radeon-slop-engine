@@ -2311,9 +2311,21 @@ size_t attn_scratch_bytes(const AttnShape& s, int max_n, int max_ctx) {
     const int sel_batch = std::min(256, std::max(1, max_n));
     const size_t attn_scr = (size_t) attn_batch_of(max_n) * K::qsa_decode_attn_scratch_floats(cap, q) * 4;
     const size_t tp_extra = (max_n >= 16 && halo_two_pass_on()) ? al16(halo_qsa::two_pass_scratch_bytes(sel_batch, max_ctx)) : 0;
-    return 2 * al16((size_t) max_n * s.q_width() * 4) + al16((size_t) max_n * s.kv_width() * 4) + al16((size_t) max_n * s.ixh * s.ixd * 4) +
-           al16((size_t) max_n * s.ixd * 4) + al16((size_t) max_n * s.nh * 4) + al16((size_t) max_n * K::kStepCount * 4) + al16((size_t) sel_batch * max_blocks * 4) +
-           al16((size_t) max_n * cap * 4) + al16(attn_scr) + ((g_kv_fmt == kKvK8V4 || g_kv_fmt == kKvQ4) ? al16((size_t) max_n * s.kv_width() * 4) : 0) + tp_extra + 64;
+    // Persistent across Phase 1 (norm+rope+append) -> Phase 2 (block select) -> Phase 3 (attention):
+    const size_t fixed = al16((size_t) max_n * s.q_width() * 4) +
+                         al16((size_t) max_n * s.nh * 4) +
+                         al16((size_t) max_n * K::kStepCount * 4) +
+                         al16((size_t) max_n * cap * 4);
+    // Phase 1+2 only (strictly dead once sel_ids is written, before Phase 3 attention starts; sel_scores and tp_buf are mutually exclusive):
+    const size_t v_rot_b = (g_kv_fmt == kKvK8V4 || g_kv_fmt == kKvQ4) ? al16((size_t) max_n * s.kv_width() * 4) : 0;
+    const size_t sel_b = std::max(al16((size_t) sel_batch * max_blocks * 4), tp_extra);
+    const size_t phase12 = al16((size_t) max_n * s.kv_width() * 4) +
+                           al16((size_t) max_n * s.ixh * s.ixd * 4) +
+                           al16((size_t) max_n * s.ixd * 4) +
+                           v_rot_b + sel_b;
+    // Phase 3 only (untouched until sel_ids is complete):
+    const size_t phase3 = al16((size_t) max_n * s.q_width() * 4) + al16(attn_scr);
+    return fixed + std::max(phase12, phase3) + 64;
 }
 
 bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base, AttnScratch& o) {
@@ -2325,19 +2337,22 @@ bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base,
     o.sel_batch = std::min(256, std::max(1, max_n));
     o.attn_batch = attn_batch_of(max_n);
     uint8_t* p = (uint8_t*) base;
-    o.q = (float*) p;      p += al16((size_t) max_n * s.q_width() * 4);
-    o.attn = (float*) p;   p += al16((size_t) max_n * s.q_width() * 4);
-    o.k = (float*) p;      p += al16((size_t) max_n * s.kv_width() * 4);
-    o.qi = (float*) p;     p += al16((size_t) max_n * s.ixh * s.ixd * 4);
-    o.raw = (float*) p;    p += al16((size_t) max_n * s.ixd * 4);
-    o.pos = (int32_t*) p;  p += al16((size_t) max_n * s.nh * 4);
-    o.steps = (int32_t*) p; p += al16((size_t) max_n * K::kStepCount * 4);
-    o.sel_scores = (float*) p; p += al16((size_t) o.sel_batch * o.max_blocks * 4);
-    o.sel_ids = (int32_t*) p;  p += al16((size_t) max_n * o.cap * 4);
-    o.attn_scratch = (float*) p; p += al16((size_t) o.attn_batch * K::qsa_decode_attn_scratch_floats(o.cap, q) * 4);
-    if (g_kv_fmt == kKvK8V4 || g_kv_fmt == kKvQ4) { o.v_rot = (float*) p; p += al16((size_t) max_n * s.kv_width() * 4); }
+    o.q       = (float*) p;   p += al16((size_t) max_n * s.q_width() * 4);
+    o.pos     = (int32_t*) p; p += al16((size_t) max_n * s.nh * 4);
+    o.steps   = (int32_t*) p; p += al16((size_t) max_n * K::kStepCount * 4);
+    o.sel_ids = (int32_t*) p; p += al16((size_t) max_n * o.cap * 4);
+    // Intra-aliased Phase 1+2 vs Phase 3 region (both start at `p`):
+    uint8_t* p12 = p;
+    o.k   = (float*) p12; p12 += al16((size_t) max_n * s.kv_width() * 4);
+    o.qi  = (float*) p12; p12 += al16((size_t) max_n * s.ixh * s.ixd * 4);
+    o.raw = (float*) p12; p12 += al16((size_t) max_n * s.ixd * 4);
+    if (g_kv_fmt == kKvK8V4 || g_kv_fmt == kKvQ4) { o.v_rot = (float*) p12; p12 += al16((size_t) max_n * s.kv_width() * 4); }
     else o.v_rot = nullptr;
-    o.tp_buf = (max_n >= 16 && halo_two_pass_on()) ? (void*) p : nullptr;
+    o.sel_scores = (float*) p12;
+    o.tp_buf = (max_n >= 16 && halo_two_pass_on()) ? (void*) p12 : nullptr;
+    uint8_t* p3 = p;
+    o.attn = (float*) p3; p3 += al16((size_t) max_n * s.q_width() * 4);
+    o.attn_scratch = (float*) p3;
     return true;
 }
 
@@ -2398,8 +2413,7 @@ size_t attn_verify_bytes(const AttnShape& s, int max_n) {
     const size_t n = static_cast<size_t>(std::max(kAttnVerifyMax, max_n));
     return al16((size_t) kTail * s.ixd * 4)
          + al16(n * s.ixd * 4)
-         + al16((size_t) kAttnVerifyMax * s.ixd * 4)
-         + 4 * al16((size_t) kAttnVerifyMax * s.kv_width() * 4);
+         + 2 * al16((size_t) kAttnVerifyMax * s.kv_width() * 4);
 }
 bool attn_verify_assign(const AttnShape& s, void* base, AttnVerifyBuf& o, int max_n) {
     if (!base) return false;
@@ -2408,11 +2422,8 @@ bool attn_verify_assign(const AttnShape& s, void* base, AttnVerifyBuf& o, int ma
     uint8_t* p = (uint8_t*) base;
     o.tail_save = (float*) p; p += al16((size_t) kTail * s.ixd * 4);
     o.raw       = (float*) p; p += al16(n * s.ixd * 4);
-    o.raw_win   = (float*) p; p += al16((size_t) kAttnVerifyMax * s.ixd * 4);
     o.k_save    = (float*) p; p += al16((size_t) kAttnVerifyMax * s.kv_width() * 4);
-    o.v_save    = (float*) p; p += al16((size_t) kAttnVerifyMax * s.kv_width() * 4);
-    o.k_win     = (float*) p; p += al16((size_t) kAttnVerifyMax * s.kv_width() * 4);
-    o.v_win     = (float*) p;
+    o.v_save    = (float*) p;
     o.n = 0;
     o.cap = cap;
     return true;
@@ -2468,8 +2479,9 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
                                        (uint64_t) sc.attn_batch * K::qsa_decode_attn_scratch_floats(sc.cap, q));
         if (use_verify_share) {
             const int64_t active0 = (int64_t) ((pos0 + 1) / s.ixb) + 1;
-            k_qsa_verify_mean_qi<<<(qw + 255) / 256, 256, 0, stream>>>(sc.qi, sc.attn, N, qw, qsa_verify_share_anchor_only());
-            K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.attn, sc.steps, 1, sc.max_blocks, q, sc.sel_scores, stream, active0);
+            // sc.k is dead after Phase 1 KV append and disjoint from sc.qi & sc.sel_scores.
+            k_qsa_verify_mean_qi<<<(qw + 255) / 256, 256, 0, stream>>>(sc.qi, sc.k, N, qw, qsa_verify_share_anchor_only());
+            K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.k, sc.steps, 1, sc.max_blocks, q, sc.sel_scores, stream, active0);
             K::qsa_block_topk(sc.sel_scores, sc.steps, 1, sc.max_blocks, sc.cap, q, sc.sel_ids, stream, active0);
             int32_t* d_shared_n = sc.sel_ids + (size_t) N * sc.cap - 1;
             k_qsa_verify_union_tail<<<1, 256, 0, stream>>>(sc.sel_ids, sc.steps, N, sc.cap + 16, d_shared_n);
@@ -2859,8 +2871,9 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
                                       ((uint64_t) n * K::qsa_decode_attn_scratch_floats(sc.cap + 16, q) <=
                                        (uint64_t) sc.attn_batch * K::qsa_decode_attn_scratch_floats(sc.cap, q));
         if (use_verify_share) {
-            k_qsa_verify_mean_qi<<<(qw + 255) / 256, 256, 0, stream>>>(sc.qi, sc.attn, n, qw, qsa_verify_share_anchor_only());
-            K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.attn, d.steps, 1, sc.max_blocks, q, sc.sel_scores, stream);
+            // sc.k is dead after Pass 2 KV append and disjoint from sc.qi & sc.sel_scores.
+            k_qsa_verify_mean_qi<<<(qw + 255) / 256, 256, 0, stream>>>(sc.qi, sc.k, n, qw, qsa_verify_share_anchor_only());
+            K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.k, d.steps, 1, sc.max_blocks, q, sc.sel_scores, stream);
             K::qsa_block_topk(sc.sel_scores, d.steps, 1, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
             int32_t* d_shared_n = sc.sel_ids + (size_t) n * sc.cap - 1;
             k_qsa_verify_union_tail<<<1, 256, 0, stream>>>(sc.sel_ids, d.steps, n, sc.cap + 16, d_shared_n);
@@ -3253,22 +3266,31 @@ bool attn_window_tree_dev(const AttnShape& s, const AttnWeights& w, const AttnSt
 bool attn_window_commit_tree_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnWinDev& d, const AttnVerifyBuf& vb, int n,
                                  const int32_t* d_win_slots, const int32_t* keep_dev, cudaStream_t stream, std::string& err) {
     if (n < 1 || n > kAttnVerifyMax) { err = "attn_window_commit_tree_dev: n out of range"; return false; }
+    // Single-layer transient gather buffers live in sc.q (dead during commit, disjoint from sc.k & sc.v_rot used by kv_append_fmt).
+    const size_t kv_win_b = al16((size_t) kAttnVerifyMax * s.kv_width() * 4);
+    const size_t raw_win_b = al16((size_t) kAttnVerifyMax * s.ixd * 4);
+    const size_t q_bytes = (size_t) sc.max_n * s.q_width() * 4;
+    if (!sc.q || q_bytes < 2 * kv_win_b + raw_win_b) { err = "attn_window_commit_tree_dev: scratch too small for commit gather"; return false; }
+    uint8_t* wp = reinterpret_cast<uint8_t*>(sc.q);
+    float* k_win = reinterpret_cast<float*>(wp); wp += kv_win_b;
+    float* v_win = reinterpret_cast<float*>(wp); wp += kv_win_b;
+    float* raw_win = reinterpret_cast<float*>(wp);
     const K::QsaShapes q = qshapes(s);
     try {
         k_tree_commit_meta<<<1, 32, 0, stream>>>(d.posc, d.steps_win, d.pos0_save, keep_dev, n, s.ix_budget, s.ixb);
         const int max_el = std::max(n * s.kv_width(), n * s.ixd);
         k_tree_gather_commit<<<(max_el + 255) / 256, 256, 0, stream>>>(
-            vb.k_save, vb.v_save, vb.raw, vb.k_win, vb.v_win, vb.raw_win, d_win_slots, keep_dev, n, s.kv_width(), s.ixd);
+            vb.k_save, vb.v_save, vb.raw, k_win, v_win, raw_win, d_win_slots, keep_dev, n, s.kv_width(), s.ixd);
         // Write winning KV cells into contiguous positions pos0 .. pos0 + keep - 1 (t >= keep skipped cleanly via pos < 0!)
         if (st.kv_fmt == kKvFp16) {
             k_tree_commit_kv_fp16<<<(unsigned) (((size_t) n * s.kv_width() + 255) / 256), 256, 0, stream>>>(
-                st.k_pool, st.v_pool, st.paged ? st.page_table : nullptr, vb.k_win, vb.v_win, d.pos0_save, keep_dev, n, s.nkv, s.hd);
+                st.k_pool, st.v_pool, st.paged ? st.page_table : nullptr, k_win, v_win, d.pos0_save, keep_dev, n, s.nkv, s.hd);
         } else {
-            kv_append_fmt(s, st, sc, vb.k_win, vb.v_win, n, d.steps_win, stream);
+            kv_append_fmt(s, st, sc, k_win, v_win, n, d.steps_win, stream);
         }
         // Append winning raw indexer keys at pos0 .. pos0 + keep - 1 (st.ix_tail was untouched during verify!)
         const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
-        K::native_qsa_indexer_append_steps(vb.raw_win, d.posc, 1, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
+        K::native_qsa_indexer_append_steps(raw_win, d.posc, 1, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
         // Bug #3 fix: sync INT8 two-pass indexer blocks & super-envelopes for newly committed blocks!
         if (st.ix_i8 && st.ix_env) {
             halo_qsa::k_halo_ix_sync_dev_win<<<1, 128, 0, stream>>>(

@@ -69,7 +69,11 @@ public:
         const uint64_t S = static_cast<uint64_t>(tokens) * c.merge * c.merge;
         const uint64_t weights = 2ull * (static_cast<uint64_t>(c.depth) * (3ull * c.hidden * c.hidden + c.hidden * c.hidden + 2ull * c.hidden * c.ffn) + static_cast<uint64_t>(c.pos_side) * c.pos_side * c.hidden +
                                          static_cast<uint64_t>(c.mid()) * c.merged_dim() + static_cast<uint64_t>(c.out_dim) * c.mid());
-        const uint64_t scratch = 4ull * S * (3ull * c.hidden + 3ull * c.hidden + c.ffn + c.patch_vals()) + 4ull * tokens * (c.mid() + c.out_dim) + 8ull * S;
+        const uint64_t n_x = S * c.hidden;
+        const uint64_t n_tmp = std::max<uint64_t>(
+            std::max<uint64_t>(S * c.patch_vals(), uint64_t(3) * S * c.hidden),
+            std::max<uint64_t>(S * c.ffn, static_cast<uint64_t>(tokens) * c.mid()));
+        const uint64_t scratch = uint64_t(4) * (std::max<uint64_t>(n_x, static_cast<uint64_t>(tokens) * c.out_dim) + n_x + n_tmp) + uint64_t(8) * S;
         return weights + scratch + (64ull << 20);
     }
 
@@ -181,6 +185,11 @@ public:
         return s;
     }
     const ling32::VisionGpuStats& gpu_stats() const { return gpu_stats_; }
+    void set_shared_scratch(void* ptr, size_t bytes) {
+        shared_scratch_ = ptr;
+        shared_scratch_bytes_ = bytes;
+        if (gpu_) gpu_->set_shared_scratch(ptr, bytes);
+    }
 
 private:
     // strata-vision's record: int32 'SVE1', n, nx, ny, n_embd, then float32 [n][n_embd] (the grid is ny x nx merged tokens = a 2ny x 2nx patch grid)
@@ -204,6 +213,7 @@ private:
             if (!gpu_) {
                 const double idle = o_.unload_after_encode ? 0.0 : o_.idle_s;
                 gpu_.reset(new ling32::VisionGpu(o_.file, o_.device, idle));
+                if (shared_scratch_ && shared_scratch_bytes_ > 0) gpu_->set_shared_scratch(shared_scratch_, shared_scratch_bytes_);
                 if (!o_.unload_after_encode) {
                     gpu_->set_on_unload([] { std::fprintf(stderr, "[vision] picture encoder idle: weights freed from the card\n"); });
                 }
@@ -227,6 +237,8 @@ private:
     std::unique_ptr<ling32::VisionGpu> gpu_;
     std::unique_ptr<ling32::VisionWeights> cpu_;
     ling32::VisionGpuStats gpu_stats_;
+    void* shared_scratch_ = nullptr;
+    size_t shared_scratch_bytes_ = 0;
 };
 
 }  // namespace strata::q4lite

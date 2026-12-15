@@ -86,7 +86,7 @@ __global__ void __launch_bounds__(256) k_compact_code_tiles(const int* __restric
 bool tc8_split(GroupWork& w, const float* x, size_t n_rows, int K, int ns, cudaStream_t s) {
     const size_t elems = n_rows * static_cast<size_t>(K);
     if (elems > w.x_cap || !w.xh || (ns >= 2 && !w.xl) || !w.xs) {
-        if (!group_alloc_act(w, elems, /*fp16=*/false, /*want_mid=*/false)) return false;
+        if (!group_alloc_act(w, elems, /*fp16=*/false, /*want_mid=*/false, ns >= 2)) return false;
     }
     const size_t n_groups = elems / 64;
     const unsigned blocks = static_cast<unsigned>((n_groups + 15) / 16);
@@ -162,7 +162,6 @@ bool tc8_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
     //   cnt in 8..16 -> compacted persistent k_i8_dirx_lds_c (Wave32 INT8 WMMA on dense experts only)
     const size_t q8_need = n_rows * static_cast<size_t>(K >> 6);
     if (bucket_moe && use_dx_b && halo_q4_fast() && w.tn == 16 && P <= 2048 && w.q8_buf && q8_need <= w.q8_cap && can_compact) {
-        if (!tc8_split(w, x, n_rows, K, ns, s)) return false;
         strata::q4lite::gpu::quant_q8(x, w.q8_buf, static_cast<int>(n_rows), K, false, s);
         const bool saved_use_code = w.use_code_lists;
         if (dn) {
@@ -183,6 +182,8 @@ bool tc8_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
         const int max_q8_tiles = std::min(w.max_tiles, std::min(P, w.n_exp));
         if (dn) k_grp_q8_unified<true, false><<<dim3(gx_q8, max_q8_tiles), 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.q8_tile_e, w.q8_tile_off, w.q8_tile_cnt, w.q8_ntiles, top_k, rows, K, I, w.q8_buf, out, e8p_dev());
         else k_grp_q8_unified<false, false><<<dim3(gx_q8, max_q8_tiles), 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.q8_tile_e, w.q8_tile_off, w.q8_tile_cnt, w.q8_ntiles, top_k, rows, K, I, w.q8_buf, out, e8p_dev());
+        // w.q8_buf is now dead on stream `s` -> split `x` into w.xh/w.xs (may alias w.q8_buf) for dense tiles (cnt >= 8).
+        if (!tc8_split(w, x, n_rows, K, ns, s)) { w.use_code_lists = saved_use_code; return false; }
         TcArgs a{&w, sec4, desc, layer_base, slab_ptrs, P, top_k, rows, K, I, out, mask, s};
         if (dn) {
             if (ns >= 2) tc8_codes<true, 2, 16>(a, 8);

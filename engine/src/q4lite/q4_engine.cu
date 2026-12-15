@@ -120,7 +120,9 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
     const uint8_t* const* slabs = slab_override ? slab_override : m.d_slab_ptrs;
     static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
     if (use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
-        gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, slabs, s);
+        // When d_gu aliases d_ye in scratch_union, use d_act (>= 2*I_moe*top_k floats for M>=2) as fused gu temp.
+        float* const fused_gu = (d_gu == d_ye && d_act != nullptr) ? d_act : d_gu;
+        gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, fused_gu, d_ye, ms.ctr, slabs, s);
     } else if (grouped_min_n > 0 && ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
 #ifdef Q4_MOE_HAS_DENSE_RESERVE
         gpu::grouped_tc_route_rdna23(ms.gw, d_idx, m.d_experts, lb, slabs, P, s);
@@ -223,12 +225,14 @@ struct Q4Engine::Impl {
     // device buffers
     int* d_ids = nullptr;
     float *h = nullptr, *hn = nullptr, *u = nullptr, *x = nullptr, *y = nullptr, *t = nullptr, *raw = nullptr;
+    uint16_t* h_bf16 = nullptr;        // dedicated [M][hc*D] BF16 residual stream when scratch_aliased (16 MiB vs 32 MiB F32 hn)
     float *xr = nullptr, *rlog = nullptr, *rw = nullptr, *sh_a = nullptr, *sh_y = nullptr, *sg = nullptr, *gu = nullptr, *act = nullptr, *ye = nullptr;
     int* ridx = nullptr;
     float *ple_emb = nullptr, *ple_key = nullptr, *ple_kn = nullptr, *ple_qn = nullptr, *ple_val = nullptr, *ple_gv = nullptr, *ple_gvn = nullptr, *ple_gvn_pf = nullptr, *ple_hist = nullptr, *ple_tmp = nullptr;
-    // Phase 2 PR 2.4 + R3: Lifetime-aliased PLE/MoE/HC/Mixers/MTP transient scratch union slab (STRATA_Q4_SCRATCH_ALIAS)
+    // Phase 2 PR 2.4 + R3 + Commit 5: Lifetime-aliased PLE/MoE/HC/Mixers/MTP/dense_ws transient scratch union slab (STRATA_Q4_SCRATCH_ALIAS)
     uint8_t* scratch_union = nullptr;
     size_t scratch_union_bytes = 0;
+    size_t dense_ws_offset = 0;        // fixed high offset inside scratch_union for dense_ws[0]; [0, dense_ws_offset) safe for Q4Mtp
     bool scratch_aliased = false;
     float *lg = nullptr, *xlast = nullptr;
     int* d_argmax = nullptr;
@@ -420,63 +424,104 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     const size_t M = opt.max_tokens, D = c.D, HD = c.hcD();
     bool has_ple_early = false;
     for (const Layer& l : model.layers) has_ple_early = has_ple_early || l.ple.present;
+    const bool has_emb_stage = (model.h_embed != nullptr || model.embed_disk.active());
+    const size_t embrow_bytes_early = has_emb_stage ? (static_cast<size_t>(D / 256) * sk_bytes(model.embed.code ? model.embed.code : 8)) : 0;
     const bool use_alias = arch::scratch_alias_on();
     I.scratch_aliased = use_alias;
-    bool ok = dalloc(&I.d_ids, M, "ids", err) && dalloc(&I.h, M * HD, "h", err) && dalloc(&I.hn, M * HD, "hn", err) &&
-              dalloc(&I.x, M * D, "x", err) && dalloc(&I.y, M * D, "y", err) && dalloc(&I.t, M * c.hc_rank, "t", err) && dalloc(&I.raw, M * c.hc, "raw", err) &&
-              dalloc(&I.xr, M * D, "xr", err) && dalloc(&I.rlog, M * c.n_exp, "rlog", err) && dalloc(&I.rw, M * c.top_k, "rw", err) && dalloc(&I.ridx, M * c.top_k, "ridx", err) &&
-              dalloc(&I.sh_a, M * c.I_shared, "sh_a", err) && dalloc(&I.sh_y, M * D, "sh_y", err) && dalloc(&I.sg, M, "sg", err) &&
-              dalloc(&I.lg, static_cast<size_t>(opt.logits_rows) * c.V, "logits", err) && dalloc(&I.xlast, static_cast<size_t>(std::max(opt.logits_rows, 1)) * D, "xlast", err) &&
-              dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err);
+    auto al256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
+    const size_t pe_early = static_cast<size_t>(c.ple_dim);
+    const size_t lg_need_f = static_cast<size_t>(opt.logits_rows) * c.V;
+    // F5: I.lg is 100% dead from forward() entry through L39 -> alias I.ple_emb (8M) + I.d_embrows (2.05M) inside I.lg (15.16M at logits_rows=16).
+    const size_t emb_alias_bytes = use_alias
+        ? ((has_ple_early ? al256(M * pe_early * sizeof(float)) : 0) + (has_emb_stage ? al256(M * embrow_bytes_early) : 0))
+        : 0;
+    const size_t lg_alloc_f = std::max(lg_need_f, (emb_alias_bytes + sizeof(float) - 1) / sizeof(float));
+    bool ok = dalloc(&I.d_ids, M, "ids", err) && dalloc(&I.h, M * HD, "h", err) &&
+              dalloc(&I.x, M * D, "x", err) && dalloc(&I.y, M * D, "y", err) && dalloc(&I.raw, M * c.hc, "raw", err) &&
+              dalloc(&I.rw, M * c.top_k, "rw", err) && dalloc(&I.ridx, M * c.top_k, "ridx", err) && dalloc(&I.sg, M, "sg", err) &&
+              dalloc(&I.lg, lg_alloc_f, "logits", err) && dalloc(&I.xlast, static_cast<size_t>(std::max(opt.logits_rows, 1)) * D, "xlast", err);
     if (!ok) return false;
+    void* gw_ext_ptr = nullptr;
+    size_t gw_ext_bytes = 0;
+    void* dense_ext_ptr = nullptr;
+    size_t dense_ext_bytes = 0;
     if (use_alias) {
-        // R3 cross-module single-stream transient scratch union slab (strictly disjoint lifetimes):
-        //   MoE view:    gu [0, sz_gu) | act [sz_gu, sz_gu+sz_act) | ye [sz_gu+sz_act, moe_tot)
-        //   HC view:     u [0, sz_hd) | rot [sz_hd, 2*sz_hd)
-        //   Mixers view: GDN/QSA projection + recurrence/attn scratch union (handed to Mixers::init)
-        //   MTP view:    MTP transient activations + attn scratch (handed to Q4Mtp::init)
-        //   PLE view (layer 1 only, intra-f_ple dead-range reuse):
-        //     ple_embr   [0, sz_pe)                            (dead after ple_val)
-        //     ple_kn     [sz_pe, sz_pe + sz_hd)                (dead after ple_gv)
-        //     ple_key    [sz_pe + sz_hd, sz_pe + 2*sz_hd)      (dead after ple_kn; reused by ple_val + ple_qn!)
-        //     ple_val    [sz_pe + sz_hd, sz_pe + sz_hd + sz_d) (dead after ple_gv)
-        //     ple_qn     [sz_pe + sz_hd + sz_d, sz_pe + 2*sz_hd + sz_d) (dead after ple_gv)
-        //     ple_gv     [sz_pe + 2*sz_hd + sz_d, sz_pe + 3*sz_hd + sz_d)
-        //     ple_gvn_pf [0, sz_hd)                            (written after ple_kn/val/qn dead; disjoint from ple_gv!)
-        //   Dedicated ple_gvn (<= 16 rows = 0.5 MiB) stays outside union for speculative verify commit.
-        auto al256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
-        const size_t pe = static_cast<size_t>(c.ple_dim);
+        // F3: dedicated 16 MiB BF16 residual stream (F32 I.hn aliases scratch_union+64M inside HC view).
+        if (!dalloc(&I.h_bf16, M * HD, "h_bf16", err)) return false;
+        // F6: I.xr and I.y have strictly disjoint live ranges across every kernel/stream (HC Pass 1 vs Pass 4, mixers Step 1 vs Step 3, MoE pre-join vs merge).
+        I.xr = I.y;
+        // Unified single-stream transient scratch union slab (zero overlap across all phases & ConcurrentScope blocks):
+        //   HC view [0..98M):     u [0..32) | rot [32..64) | hn_f32 [64..96) | t [96..97) | trot [97..98)
+        //   PLE view [0..72M):    ple_val [0..8) | ple_key==ple_kn==ple_gv [8..40) | ple_embr [40..48) -> ple_qn==ple_gvn_pf [40..72)
+        //   MoE view [0..97.5M):  ye==gu [0..64) | act [64..80) | sh_y [80..88) | sh_a [88..90) | shr [90..92) | rlog [92..93) | gw.act_slab/q8_buf [93..97.5)
+        //   dense_ws[0] [98..108.5M): fixed high offset disjoint from HC/PLE/MoE & mixer Step 1 (<=48.25M) & Step 3 (<=74.25M)
+        //   Mixers view [0..111.23M): GDN [0..108.5M) or QSA Attn [0..111.23M) (dense_ws dead during Step 2 recurrence/attn)
+        //   MTP view [0..dense_ws_offset): handed to Q4Mtp::init via shared_transient_buf/bytes
         const size_t sz_gu  = al256(M * c.top_k * 2 * c.I_moe * sizeof(float));
         const size_t sz_act = al256(M * c.top_k * c.I_moe * sizeof(float));
         const size_t sz_ye  = al256(M * c.top_k * D * sizeof(float));
-        const size_t moe_tot = sz_gu + sz_act + sz_ye;
-        const size_t sz_pe = al256(M * pe * sizeof(float));
+        const size_t sz_gu_ye = std::max(sz_gu, sz_ye);
+        const size_t sz_pe = al256(M * pe_early * sizeof(float));
         const size_t sz_hd = al256(M * HD * sizeof(float));
         const size_t sz_d  = al256(M * D * sizeof(float));
-        const size_t hc_tot = 2 * sz_hd;
-        const size_t ple_tot = has_ple_early ? std::max(sz_pe + 2 * sz_hd, sz_pe + 3 * sz_hd + sz_d) : 0;
+        const size_t sz_t  = al256(M * c.hc_rank * sizeof(float));
+        const size_t sz_sh = al256(M * c.I_shared * sizeof(float));
+        const size_t sz_rl = al256(M * c.n_exp * sizeof(float));
+        const size_t max_moe_x_early = std::max<size_t>(M * D, M * static_cast<size_t>(c.top_k) * static_cast<size_t>(c.I_moe));
+        const size_t sz_gw_aq = al256(gpu::grouped_act_q8_bytes(max_moe_x_early));
+        const size_t moe_body = sz_gu_ye + sz_act + sz_d + 2 * sz_sh + sz_rl + sz_gw_aq;
+        const size_t hc_body  = 3 * sz_hd + 2 * sz_t;
+        const size_t ple_body = has_ple_early ? (sz_d + sz_hd + std::max(sz_pe, sz_hd)) : 0;
+        const size_t max_dense_x_early = std::max<size_t>(M * HD, std::max<size_t>(M * static_cast<size_t>(c.val_dim()), M * static_cast<size_t>(c.q_dim())));
+        const size_t sz_dense_ws = al256(gpu::dense_ws_bytes(max_dense_x_early, 0));
+        // Guarantee dense_ws_offset is strictly above HC, PLE, MoE, and mixer Step 1/Step 3 live prefixes!
+        const size_t gdn_live_step3 = al256(M * c.conv_dim() * 4) + al256(M * c.val_dim() * 4) + 2 * al256(M * c.gdn_vheads * 4) +
+                                      al256(M * c.val_dim() * 4) + al256(((M + 15u) / 16u) * c.gdn_vheads * 512u * 2u) + al256(M * c.val_dim() * 2u);
+        const size_t attn_live_step3 = al256(M * 2 * c.q_dim() * 4) + 2 * al256(M * c.kv_dim() * 4) +
+                                       al256(M * (c.ix_heads + 1) * c.ix_dim * 4) + al256(M * c.q_dim() * 4);
+        const size_t dense_off = std::max(std::max(hc_body, moe_body), std::max(ple_body, std::max(gdn_live_step3, attn_live_step3)));
         const size_t mix_tot = mixers_transient_bytes(model, opt);
-        const size_t union_bytes = std::max(std::max(moe_tot, ple_tot), std::max(hc_tot, mix_tot));
+        const size_t union_bytes = std::max(dense_off + sz_dense_ws, mix_tot);
         if (!dalloc(&I.scratch_union, union_bytes, "scratch_union", err)) return false;
         I.scratch_union_bytes = union_bytes;
+        I.dense_ws_offset = dense_off;
+        // MoE view pointers
         uint8_t* pm = I.scratch_union;
-        I.gu  = reinterpret_cast<float*>(pm); pm += sz_gu;
-        I.act = reinterpret_cast<float*>(pm); pm += sz_act;
-        I.ye  = reinterpret_cast<float*>(pm);
-        I.u   = reinterpret_cast<float*>(I.scratch_union);
-        I.rot = reinterpret_cast<float*>(I.scratch_union + sz_hd);
+        I.ye   = reinterpret_cast<float*>(pm);
+        I.gu   = reinterpret_cast<float*>(pm); pm += sz_gu_ye;
+        I.act  = reinterpret_cast<float*>(pm); pm += sz_act;
+        I.sh_y = reinterpret_cast<float*>(pm); pm += sz_d;
+        I.sh_a = reinterpret_cast<float*>(pm); pm += sz_sh;
+        I.shr  = reinterpret_cast<float*>(pm); pm += sz_sh;
+        I.rlog = reinterpret_cast<float*>(pm); pm += sz_rl;
+        gw_ext_ptr = pm;
+        gw_ext_bytes = sz_gw_aq;
+        // HC view pointers
+        uint8_t* ph = I.scratch_union;
+        I.u    = reinterpret_cast<float*>(ph); ph += sz_hd;
+        I.rot  = reinterpret_cast<float*>(ph); ph += sz_hd;
+        I.hn   = reinterpret_cast<float*>(ph); ph += sz_hd;
+        I.t    = reinterpret_cast<float*>(ph); ph += sz_t;
+        I.trot = reinterpret_cast<float*>(ph);
+        // PLE view pointers (in-place hc_norm & ple_gate)
         if (has_ple_early) {
             uint8_t* pp = I.scratch_union;
+            I.ple_val    = reinterpret_cast<float*>(pp); pp += sz_d;
+            I.ple_key    = reinterpret_cast<float*>(pp);
+            I.ple_kn     = reinterpret_cast<float*>(pp);
+            I.ple_gv     = reinterpret_cast<float*>(pp); pp += sz_hd;
             I.ple_embr   = reinterpret_cast<float*>(pp);
-            I.ple_kn     = reinterpret_cast<float*>(pp + sz_pe);
-            I.ple_key    = reinterpret_cast<float*>(pp + sz_pe + sz_hd);
-            I.ple_val    = reinterpret_cast<float*>(pp + sz_pe + sz_hd);
-            I.ple_qn     = reinterpret_cast<float*>(pp + sz_pe + sz_hd + sz_d);
-            I.ple_gv     = reinterpret_cast<float*>(pp + sz_pe + 2 * sz_hd + sz_d);
+            I.ple_qn     = reinterpret_cast<float*>(pp);
             I.ple_gvn_pf = reinterpret_cast<float*>(pp);
         }
+        // High-offset dense_ws[0] external slice
+        dense_ext_ptr = I.scratch_union + dense_off;
+        dense_ext_bytes = sz_dense_ws;
     } else {
-        ok = dalloc(&I.u, M * HD, "u", err) && dalloc(&I.rot, M * HD, "rot", err) &&
+        ok = dalloc(&I.hn, M * HD, "hn", err) && dalloc(&I.t, M * c.hc_rank, "t", err) && dalloc(&I.xr, M * D, "xr", err) &&
+             dalloc(&I.rlog, M * c.n_exp, "rlog", err) && dalloc(&I.sh_a, M * c.I_shared, "sh_a", err) && dalloc(&I.sh_y, M * D, "sh_y", err) &&
+             dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err) &&
+             dalloc(&I.u, M * HD, "u", err) && dalloc(&I.rot, M * HD, "rot", err) &&
              dalloc(&I.gu, M * c.top_k * 2 * c.I_moe, "gu", err) && dalloc(&I.act, M * c.top_k * c.I_moe, "act", err) && dalloc(&I.ye, M * c.top_k * D, "ye", err);
         if (!ok) return false;
     }
@@ -497,8 +542,15 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
             stage_ok = cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_embstage), M * I.embrow_bytes), "embed stage", err);
             I.embstage_from_pool = false;
         }
-        ok = stage_ok && dalloc(&I.d_embrows, M * I.embrow_bytes, "embed rows", err) &&
-             dalloc(&I.d_iota, M, "iota", err) && cu_ok(cudaMemcpy(I.d_iota, iota.data(), M * sizeof(int), cudaMemcpyHostToDevice), "iota H2D", err);
+        if (I.scratch_aliased) {
+            // F5: d_embrows aliases I.lg after ple_emb (dead after f_embed, long before f_final writes I.lg).
+            const size_t emb_off = has_ple_early ? al256(M * pe_early * sizeof(float)) : 0;
+            I.d_embrows = reinterpret_cast<uint8_t*>(I.lg) + emb_off;
+            ok = stage_ok && dalloc(&I.d_iota, M, "iota", err) && cu_ok(cudaMemcpy(I.d_iota, iota.data(), M * sizeof(int), cudaMemcpyHostToDevice), "iota H2D", err);
+        } else {
+            ok = stage_ok && dalloc(&I.d_embrows, M * I.embrow_bytes, "embed rows", err) &&
+                 dalloc(&I.d_iota, M, "iota", err) && cu_ok(cudaMemcpy(I.d_iota, iota.data(), M * sizeof(int), cudaMemcpyHostToDevice), "iota H2D", err);
+        }
         if (!ok) return false;
         if (model.embed_disk.active()) {
             bool pre_ok = false;
@@ -536,9 +588,11 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (has_ple) {
         const size_t pe = static_cast<size_t>(c.ple_dim);
         if (I.scratch_aliased) {
+            // F5: ple_emb aliases I.lg[0..sz_pe) (dead after L1 f_ple, long before f_final writes I.lg).
             // ple_embr..ple_gv & ple_gvn_pf (N>16) are aliased into I.scratch_union; dedicated ple_gvn only needs <=16 rows for verify commit!
+            I.ple_emb = I.lg;
             const size_t gvn_rows = std::min<size_t>(M, 16);
-            ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_gvn, gvn_rows * HD, "ple_gvn", err) &&
+            ok = dalloc(&I.ple_gvn, gvn_rows * HD, "ple_gvn", err) &&
                  dalloc(&I.ple_hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist", err) && dalloc(&I.ple_tmp, HD * (c.ple_conv_k - 1) * c.ngram, "ple_tmp", err) &&
                  dalloc(&I.ple_snap, HD * (c.ple_conv_k - 1) * c.ngram, "ple_snap", err);
         } else {
@@ -619,11 +673,11 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (!dalloc(&I.rctr, rctr_n, "router ctr", err)) return false;
     cudaMemset(I.rctr, 0, rctr_n * sizeof(unsigned int));
 #ifdef Q4_MOE_HAS_DENSE_RESERVE
-    const size_t max_moe_x = std::max<size_t>(M * D, M * static_cast<size_t>(c.top_k) * static_cast<size_t>(c.I_moe));
-    if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp, max_moe_x)) { err = "grouped_alloc failed"; return false; }
     const size_t max_dense_x = std::max<size_t>(M * HD, std::max<size_t>(M * static_cast<size_t>(c.val_dim()), M * static_cast<size_t>(c.q_dim())));
     const bool one_stream_init = (I.halo != 0 && rcfg.halo_graph) || rcfg.one_stream;
-    if (!gpu::dense_reserve(max_dense_x, 0, one_stream_init ? 1 : (I.s2 ? 2 : 1))) { err = "dense_reserve failed"; return false; }
+    if (!gpu::dense_reserve(max_dense_x, 0, one_stream_init ? 1 : (I.s2 ? 2 : 1), dense_ext_ptr, dense_ext_bytes)) { err = "dense_reserve failed"; return false; }
+    const size_t max_moe_x = std::max<size_t>(M * D, M * static_cast<size_t>(c.top_k) * static_cast<size_t>(c.I_moe));
+    if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp, max_moe_x, gw_ext_ptr, gw_ext_bytes)) { err = "grouped_alloc failed"; return false; }
 #else
     if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed"; return false; }
 #endif
@@ -634,7 +688,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     I.moe.tc_mode = opt.moe_tc_mode;
     I.moe.tc = opt.moe_tc > 0 && gpu::grouped_tc_available(opt.device);   // the expert codes are read per call (the experts may be loaded after init)
     I.mix = make_mixers();
-    if (!I.mix || !I.mix->init(model, opt, err, I.scratch_aliased ? I.scratch_union : nullptr, I.scratch_aliased ? I.scratch_union_bytes : 0)) {
+    if (!I.mix || !I.mix->init(model, opt, err, I.scratch_aliased ? I.scratch_union : nullptr, I.scratch_aliased ? I.scratch_union_bytes : 0, I.s)) {
         if (err.empty()) err = "the token mixers failed to initialise";
         return false;
     }
@@ -776,10 +830,14 @@ void Q4Engine::destroy() {
     I.halo = 0;
     if (I.rctr) { dfree_scratch(I.rctr, fp_pool); I.rctr = nullptr; }
     if (I.scratch_aliased) {
+        I.hn = I.t = I.trot = I.xr = I.sh_y = I.sh_a = I.shr = I.rlog = nullptr;
         I.u = I.rot = I.gu = I.act = I.ye = nullptr;
-        I.ple_embr = I.ple_key = I.ple_kn = I.ple_qn = I.ple_val = I.ple_gv = I.ple_gvn_pf = nullptr;
+        I.ple_emb = I.ple_embr = I.ple_key = I.ple_kn = I.ple_qn = I.ple_val = I.ple_gv = I.ple_gvn_pf = nullptr;
+        I.d_embrows = nullptr;
+        if (I.h_bf16) { dfree_scratch(I.h_bf16, fp_pool); I.h_bf16 = nullptr; }
         if (I.scratch_union) { dfree_scratch(I.scratch_union, fp_pool); I.scratch_union = nullptr; }
         I.scratch_union_bytes = 0;
+        I.dense_ws_offset = 0;
         I.scratch_aliased = false;
     }
     float** fp[] = {&I.h, &I.hn, &I.u, &I.x, &I.y, &I.t, &I.raw, &I.xr, &I.rlog, &I.rw, &I.sh_a, &I.sh_y, &I.sg, &I.gu, &I.act, &I.ye, &I.ple_emb, &I.ple_key, &I.ple_kn, &I.ple_qn, &I.ple_val,
@@ -1942,7 +2000,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     const bool halo_hc_bf16_en = rcfg.halo_hc_bf16;
     bool use_halo_hc_bf16 = I.halo == 2 && !no_fuse && halo_hc_pf_en && halo_hc_bf16_en &&
                             N >= d_wmma_min_n() && !opt.capture && !I.win_mode && !I.batch && !I.seg &&
-                            D == 2048 && c.hc == 4 && c.hc_rank == 256 && I.hn != nullptr &&
+                            D == 2048 && c.hc == 4 && c.hc_rank == 256 && (I.h_bf16 != nullptr || I.hn != nullptr) &&
                             I.rot != nullptr && I.u != nullptr && I.trot != nullptr;
     if (use_halo_hc_bf16) {
         for (int il = 0; il < c.n_layers && use_halo_hc_bf16; ++il) {
@@ -1953,7 +2011,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 use_halo_hc_bf16 = false;
         }
     }
-    uint16_t* halo_h_bf16 = use_halo_hc_bf16 ? reinterpret_cast<uint16_t*>(I.hn) : nullptr;
+    uint16_t* halo_h_bf16 = use_halo_hc_bf16 ? (I.h_bf16 ? I.h_bf16 : reinterpret_cast<uint16_t*>(I.hn)) : nullptr;
     if (use_halo_hc_bf16) {
         gpu::hc_f32_to_bf16_halo(I.h, halo_h_bf16, static_cast<size_t>(N) * HD, s);
     }
@@ -2419,7 +2477,9 @@ bool Q4Engine::has_ple() const { return p_ && p_->ple != nullptr && p_->has_ple;
 const float* Q4Engine::streams_dev() const { return p_->h; }
 cudaStream_t Q4Engine::stream() const { return p_->s; }
 void* Q4Engine::shared_transient_buf() const { return (p_ && p_->scratch_aliased) ? p_->scratch_union : nullptr; }
-size_t Q4Engine::shared_transient_bytes() const { return (p_ && p_->scratch_aliased) ? p_->scratch_union_bytes : 0; }
+size_t Q4Engine::shared_transient_bytes() const { return (p_ && p_->scratch_aliased) ? p_->dense_ws_offset : 0; }
+void* Q4Engine::vision_transient_buf() const { return (p_ && p_->scratch_aliased) ? p_->scratch_union : nullptr; }
+size_t Q4Engine::vision_transient_bytes() const { return (p_ && p_->scratch_aliased) ? p_->scratch_union_bytes : 0; }
 int Q4Engine::halo_mode() const { return p_ ? p_->halo : 0; }
 bool Q4Engine::last_argmax_finite() const { return !p_ || p_->h_fin == 0; }
 
@@ -2667,6 +2727,7 @@ bool Q4Engine::gdn_save(int slot, const std::string& path, uint64_t& bytes_out, 
     if (!p_ || !m_ || !p_->mix) { err = "GDN_SAVE: engine not initialised"; return false; }
     Impl& I = *p_;
     if (slot < 0 || slot >= I.nslots) { err = "GDN_SAVE: invalid slot"; return false; }
+    struct SnapGuard { AlignedBuffer& b; cudaStream_t s; ~SnapGuard() { if (b.bytes()) { cudaStreamSynchronize(s); b.release(); } } } snap_guard{I.snap_buf, I.s};
     const auto t0 = std::chrono::steady_clock::now();
     const Q4Cfg& c = m_->cfg;
     const Mixers::GdnSlotLayout lay = I.mix->gdn_slot_layout();
@@ -2730,6 +2791,7 @@ bool Q4Engine::gdn_load(int slot, const std::string& path, int& pos_out, uint64_
     Impl& I = *p_;
     if (slot < 0 || slot >= I.nslots) { err = "GDN_LOAD: invalid slot"; return false; }
     if (I.spec_open) { err = "GDN_LOAD: speculative window open"; return false; }
+    struct SnapGuard { AlignedBuffer& b; cudaStream_t s; ~SnapGuard() { if (b.bytes()) { cudaStreamSynchronize(s); b.release(); } } } snap_guard{I.snap_buf, I.s};
     const auto t0 = std::chrono::steady_clock::now();
     const Q4Cfg& c = m_->cfg;
     const Mixers::GdnSlotLayout lay = I.mix->gdn_slot_layout();
@@ -2806,6 +2868,7 @@ bool Q4Engine::kv_save(int slot, const std::string& path, int from_page, uint32_
     Impl& I = *p_;
     if (slot < 0 || slot >= I.nslots) { err = "KV_SAVE: invalid slot"; return false; }
     if (from_page < 0) { err = "KV_SAVE: negative from_page"; return false; }
+    struct SnapGuard { AlignedBuffer& b; cudaStream_t s; ~SnapGuard() { if (b.bytes()) { cudaStreamSynchronize(s); b.release(); } } } snap_guard{I.snap_buf, I.s};
     const auto t0 = std::chrono::steady_clock::now();
     const Mixers::KvSlotLayout lay = I.mix->kv_slot_layout();
     const int cur_pos = slot_pos(slot);
@@ -2849,6 +2912,7 @@ bool Q4Engine::kv_load(int slot, const std::string& path, int req_pages, uint32_
     Impl& I = *p_;
     if (slot < 0 || slot >= I.nslots) { err = "KV_LOAD: invalid slot"; return false; }
     if (I.spec_open) { err = "KV_LOAD: speculative window open"; return false; }
+    struct SnapGuard { AlignedBuffer& b; cudaStream_t s; ~SnapGuard() { if (b.bytes()) { cudaStreamSynchronize(s); b.release(); } } } snap_guard{I.snap_buf, I.s};
     const auto t0 = std::chrono::steady_clock::now();
     const Mixers::KvSlotLayout lay = I.mix->kv_slot_layout();
 

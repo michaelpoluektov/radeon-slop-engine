@@ -49,11 +49,12 @@ bool gdn_wmma_scan(float* state, const float* h, const float* gate, const float*
     constexpr int64_t kMinT = 64;
     constexpr size_t kVal = static_cast<size_t>(HV) * S;   // value_dim; the y16 rows are kVal halves (a multiple of 8)
     if (T < kMinT) return false;
-    // scratch (the caller's oc buffer: max_n * value_dim floats = max_n * 16 KiB): T and P of every chunk at the start (T * 2 KiB at HV = 32), the FP16 output after the first T * 8 KiB
+    // scratch (the caller's packed oc buffer): T and P of every 16-tok chunk at the start (nch * HV * 1 KiB), FP16 output right after
     unsigned char* base = static_cast<unsigned char*>(scratch);
-    _Float16* tp = reinterpret_cast<_Float16*>(base);
-    uint16_t* y16 = reinterpret_cast<uint16_t*>(base + static_cast<size_t>(T) * kVal * 2);
     const int64_t nch = (T + GW_CK - 1) / GW_CK;
+    const size_t tp_bytes = (static_cast<size_t>(nch) * static_cast<size_t>(HV) * (2u * GW_CK * GW_CK) * sizeof(_Float16) + 15u) & ~size_t(15u);
+    _Float16* tp = reinterpret_cast<_Float16*>(base);
+    uint16_t* y16 = reinterpret_cast<uint16_t*>(base + tp_bytes);
     const int64_t ld16 = static_cast<int64_t>(kVal);
     gdn_wmma_prep_kernel<<<dim3(HK, static_cast<unsigned>(nch)), 32 * GW_VPK, 0, s>>>(h, gate, beta, tp, T);
     gdn_wmma_scan_kernel<<<HV, GW_NW * 32, 0, s>>>(state, h, gate, beta, z, gamma, reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);

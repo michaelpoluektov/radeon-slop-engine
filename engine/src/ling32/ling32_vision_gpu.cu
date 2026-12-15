@@ -386,46 +386,34 @@ bool VisionGpu::load_locked(std::string& err) {
                                 get_w(p + "mlp.linear_fc2.weight", bm.fc2_w) && get_b(p + "mlp.linear_fc2.bias", bm.fc2_b);
                 }
                 if (layout_ok) {
-                    void* raw_sec = nullptr;
-                    const size_t sec_sz = static_cast<size_t>(sec.byte_length);
-                    const size_t alloc_sz = (sec_sz + 4095ull) & ~size_t(4095);
-                    if (posix_memalign(&raw_sec, 4096, alloc_sz) != 0 || !raw_sec) {
-                        err = "vision gpu: failed to allocate aligned host buffer";
-                        return false;
-                    }
-                    std::unique_ptr<uint8_t, decltype(&std::free)> sec_buf(static_cast<uint8_t*>(raw_sec), &std::free);
-                    if (!rd.read_at(sec.file_offset, sec_buf.get(), sec_sz, err)) return false;
-
-                    std::vector<float> f32_host;
-                    f32_host.reserve(262144);
-                    auto widen = [&](const Span& sp) -> size_t {
-                        const size_t at = f32_host.size();
+                    // T1: Stream Section 1 in 32 MiB chunks directly to GPU arena while widening overlapping BF16 bias/norm spans
+                    // instead of holding an 852 MiB host copy simultaneously with the 854 MiB GPU arena (-820 MiB peak Vision RAM).
+                    struct WidenJob { uint64_t off, bytes; size_t dst_idx; };
+                    std::vector<WidenJob> wjobs;
+                    wjobs.reserve(5 + static_cast<size_t>(probe.c.depth) * 8);
+                    size_t f32_count = 0;
+                    auto plan_widen = [&](const Span& sp) -> size_t {
+                        const size_t at = f32_count;
                         const size_t n = static_cast<size_t>(sp.bytes / 2);
                         const size_t pad = (n + 63) & ~size_t(63);
-                        f32_host.resize(at + pad, 0.0f);
-                        const uint8_t* src = sec_buf.get() + sp.off;
-                        for (size_t i = 0; i < n; ++i) {
-                            uint16_t b = 0;
-                            std::memcpy(&b, src + 2 * i, 2);
-                            const uint32_t u = static_cast<uint32_t>(b) << 16;
-                            std::memcpy(&f32_host[at + i], &u, 4);
-                        }
+                        wjobs.push_back({sp.off, sp.bytes, at});
+                        f32_count += pad;
                         return at;
                     };
-                    const size_t f_patch_b = widen(s_patch_b), f_mw = widen(s_mw), f_mb = widen(s_mb),
-                                 f_lp0_b = widen(s_lp0_b), f_lp2_b = widen(s_lp2_b);
+                    const size_t f_patch_b = plan_widen(s_patch_b), f_mw = plan_widen(s_mw), f_mb = plan_widen(s_mb),
+                                 f_lp0_b = plan_widen(s_lp0_b), f_lp2_b = plan_widen(s_lp2_b);
                     struct BlkF32 { size_t n1w, n1b, n2w, n2b, qkv_b, proj_b, fc1_b, fc2_b; };
                     std::vector<BlkF32> bf(static_cast<size_t>(probe.c.depth));
                     for (int i = 0; i < probe.c.depth; ++i) {
                         const BlkMeta& bm = bmeta[static_cast<size_t>(i)];
-                        bf[static_cast<size_t>(i)] = {widen(bm.n1w), widen(bm.n1b), widen(bm.n2w), widen(bm.n2b),
-                                                      widen(bm.qkv_b), widen(bm.proj_b), widen(bm.fc1_b), widen(bm.fc2_b)};
+                        bf[static_cast<size_t>(i)] = {plan_widen(bm.n1w), plan_widen(bm.n1b), plan_widen(bm.n2w), plan_widen(bm.n2b),
+                                                      plan_widen(bm.qkv_b), plan_widen(bm.proj_b), plan_widen(bm.fc1_b), plan_widen(bm.fc2_b)};
                     }
 
                     cfg_ = probe.c;
                     if (!cuok(cudaSetDevice(device_), "cudaSetDevice", err)) return false;
                     const uint64_t sec_aligned = (sec.byte_length + 255ull) & ~255ull;
-                    const uint64_t f32_bytes = static_cast<uint64_t>(f32_host.size()) * sizeof(float);
+                    const uint64_t f32_bytes = static_cast<uint64_t>(f32_count) * sizeof(float);
                     const uint64_t total = sec_aligned + f32_bytes;
                     uint8_t* arena = nullptr;
                     bool arena_from_pool = false;
@@ -445,11 +433,47 @@ bool VisionGpu::load_locked(std::string& err) {
                             cudaFree(arena);
                         }
                     };
-                    if (!cuok(cudaMemcpy(arena, sec_buf.get(), sec_sz, cudaMemcpyHostToDevice), "cudaMemcpy (vision section)", err)) {
+
+                    const size_t sec_sz = static_cast<size_t>(sec.byte_length);
+                    constexpr size_t kChunkMax = 32ull << 20;
+                    const size_t chunk_cap = (std::min(sec_sz, kChunkMax) + 4095ull) & ~size_t(4095);
+                    void* raw_chunk = nullptr;
+                    if (posix_memalign(&raw_chunk, 4096, chunk_cap) != 0 || !raw_chunk) {
                         free_arena();
+                        err = "vision gpu: failed to allocate aligned 32 MiB streaming buffer";
                         return false;
                     }
-                    sec_buf.reset();  // Release 852 MiB host staging immediately after bulk H2D copy
+                    std::unique_ptr<uint8_t, decltype(&std::free)> chunk_buf(static_cast<uint8_t*>(raw_chunk), &std::free);
+                    std::vector<float> f32_host(f32_count, 0.0f);
+
+                    for (uint64_t off = 0; off < sec.byte_length; off += kChunkMax) {
+                        const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkMax, sec.byte_length - off));
+                        if (!rd.read_at(sec.file_offset + off, chunk_buf.get(), n, err)) {
+                            free_arena();
+                            return false;
+                        }
+                        if (!cuok(cudaMemcpy(arena + off, chunk_buf.get(), n, cudaMemcpyHostToDevice), "cudaMemcpy (vision section chunk)", err)) {
+                            free_arena();
+                            return false;
+                        }
+                        const uint64_t c_end = off + n;
+                        for (const WidenJob& wj : wjobs) {
+                            const uint64_t lo = std::max<uint64_t>(wj.off, off);
+                            const uint64_t hi = std::min<uint64_t>(wj.off + wj.bytes, c_end);
+                            if (lo >= hi) continue;
+                            const size_t elem0 = static_cast<size_t>((lo - wj.off) / 2);
+                            const size_t cnt = static_cast<size_t>((hi - lo) / 2);
+                            const uint8_t* src = chunk_buf.get() + static_cast<size_t>(lo - off);
+                            float* dst = f32_host.data() + wj.dst_idx + elem0;
+                            for (size_t k = 0; k < cnt; ++k) {
+                                uint16_t b = 0;
+                                std::memcpy(&b, src + 2 * k, 2);
+                                const uint32_t u = static_cast<uint32_t>(b) << 16;
+                                std::memcpy(dst + k, &u, 4);
+                            }
+                        }
+                    }
+                    chunk_buf.reset();  // Release 32 MiB host streaming buffer immediately after H2D copy
                     if (f32_bytes > 0 &&
                         !cuok(cudaMemcpy(arena + sec_aligned, f32_host.data(), static_cast<size_t>(f32_bytes), cudaMemcpyHostToDevice),
                               "cudaMemcpy (vision biases)", err)) {
@@ -559,29 +583,43 @@ bool VisionGpu::encode(const PreparedImage& img, std::vector<float>& out, std::s
     if (c.head_dim() != AHD || c.hidden % 4 || c.ffn % 4 || img.gh % c.merge || img.gw % c.merge || img.pix.empty()) { err = "vision gpu: unsupported geometry"; return false; }
     if (!cuok(cudaSetDevice(device_), "cudaSetDevice", err)) return false;
     const int S = img.gh * img.gw, D = c.hidden, F = c.ffn, H = c.heads, PV = c.patch_vals(), T = S / (c.merge * c.merge), MD = c.merged_dim(), O = c.out_dim, MID = c.mid();
-    // activations for this picture
-    const size_t n_x = static_cast<size_t>(S) * D, n_qkv = static_cast<size_t>(S) * 3 * D, n_mlp = static_cast<size_t>(S) * F, n_pix = static_cast<size_t>(S) * PV, n_p0 = static_cast<size_t>(T) * MID, n_out = static_cast<size_t>(T) * O;
-    const size_t total_f = n_x * 3 + n_qkv + n_mlp + n_pix + n_p0 + n_out;   // x, h, att, qkv, mlp, pix, p0, out
+    // T3: Lifetime-aliased activations for this picture (225.25 -> 103.25 MiB at S=4096):
+    //   Slot 0 [0, n_x_out):   x (live blocks 0..depth-1), reused by dout after final layernorm
+    //   Slot 1 [n_x_out, +n_x): h (layernorm out; dead before attention), reused by att
+    //   Slot 2 [+n_x, +n_tmp): pix (patch_embed only) == qkv (attn only) == mlp (MLP only) == p0 (merger only)
+    const size_t n_x = static_cast<size_t>(S) * D, n_qkv = static_cast<size_t>(S) * 3 * D, n_mlp = static_cast<size_t>(S) * F,
+                 n_pix = static_cast<size_t>(S) * PV, n_p0 = static_cast<size_t>(T) * MID, n_out = static_cast<size_t>(T) * O;
+    const size_t n_x_out = std::max(n_x, n_out);
+    const size_t n_tmp = std::max(std::max(n_pix, n_qkv), std::max(n_mlp, n_p0));
+    const size_t total_f = n_x_out + n_x + n_tmp;
+    const size_t act_bytes = (total_f * sizeof(float) + 255u) & ~size_t(255u);
+    const size_t pos_bytes = (static_cast<size_t>(S) * 2 * sizeof(int) + 255u) & ~size_t(255u);
     float* buf = nullptr;
     int* ipos = nullptr;
-    const bool use_pool = strata::q4lite::global_pool().active();
-    if (use_pool) {
+    const bool use_shared = (shared_scratch_ != nullptr && shared_scratch_bytes_ >= act_bytes + pos_bytes);
+    const bool use_pool = !use_shared && strata::q4lite::global_pool().active();
+    if (use_shared) {
+        uint8_t* sb = static_cast<uint8_t*>(shared_scratch_);
+        buf = reinterpret_cast<float*>(sb);
+        ipos = reinterpret_cast<int*>(sb + act_bytes);
+    } else if (use_pool) {
         buf = static_cast<float*>(strata::q4lite::global_pool().alloc(
-            strata::q4lite::ArenaKind::VisionTransient, total_f * 4, 256, "vision_act", err));
+            strata::q4lite::ArenaKind::VisionTransient, act_bytes, 256, "vision_act", err));
         if (!buf) return false;
         ipos = static_cast<int*>(strata::q4lite::global_pool().alloc(
-            strata::q4lite::ArenaKind::VisionTransient, static_cast<size_t>(S) * 2 * sizeof(int), 256, "vision_pos", err));
+            strata::q4lite::ArenaKind::VisionTransient, pos_bytes, 256, "vision_pos", err));
         if (!ipos) {
             strata::q4lite::global_pool().free_slice(strata::q4lite::ArenaKind::VisionTransient, buf);
             return false;
         }
     } else {
-        if (!cuok(cudaMalloc(reinterpret_cast<void**>(&buf), total_f * 4), "cudaMalloc (vision activations)", err)) return false;
-        if (!cuok(cudaMalloc(reinterpret_cast<void**>(&ipos), static_cast<size_t>(S) * 2 * sizeof(int)), "cudaMalloc", err)) { cudaFree(buf); return false; }
+        if (!cuok(cudaMalloc(reinterpret_cast<void**>(&buf), act_bytes), "cudaMalloc (vision activations)", err)) return false;
+        if (!cuok(cudaMalloc(reinterpret_cast<void**>(&ipos), pos_bytes), "cudaMalloc", err)) { cudaFree(buf); return false; }
     }
     struct Free {
-        float* b; int* i; bool pool;
+        float* b; int* i; bool shared; bool pool;
         ~Free() {
+            if (shared) return;
             if (pool) {
                 if (strata::q4lite::global_pool().active()) {
                     strata::q4lite::global_pool().free_slice(strata::q4lite::ArenaKind::VisionTransient, i);
@@ -592,8 +630,10 @@ bool VisionGpu::encode(const PreparedImage& img, std::vector<float>& out, std::s
                 cudaFree(i);
             }
         }
-    } fr{buf, ipos, use_pool};
-    float *x = buf, *h = x + n_x, *att = h + n_x, *qkv = att + n_x, *mlp = qkv + n_qkv, *pix = mlp + n_mlp, *p0 = pix + n_pix, *dout = p0 + n_p0;
+    } fr{buf, ipos, use_shared, use_pool};
+    float *x = buf, *dout = buf, *h = buf + n_x_out, *att = buf + n_x_out;
+    float *tmp_slot = buf + n_x_out + n_x;
+    float *pix = tmp_slot, *qkv = tmp_slot, *mlp = tmp_slot, *p0 = tmp_slot;
     int *prow = ipos, *pcol = ipos + S;
     {
         std::vector<int> hr(static_cast<size_t>(S)), hc(static_cast<size_t>(S));
@@ -646,7 +686,7 @@ bool VisionGpu::encode(const PreparedImage& img, std::vector<float>& out, std::s
         st->upload_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         st->encode_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
         st->weight_bytes = d_->bytes;
-        st->scratch_bytes = total_f * 4 + static_cast<size_t>(S) * 8;
+        st->scratch_bytes = use_shared ? 0 : (act_bytes + pos_bytes);
         st->uploaded_now = !was_loaded;
     }
     return true;

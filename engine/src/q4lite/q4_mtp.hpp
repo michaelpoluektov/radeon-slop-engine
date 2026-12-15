@@ -73,7 +73,8 @@ public:
     // scratch for up to eo.max_tokens rows, the KV cache of eo.max_ctx positions; uses the target's embedding and lm_head and its stream.
     // When `shared_transient` is non-null and large enough, transient activations & attn scratch alias Q4Engine's union slab.
     bool init(const GpuModel& target, const EngineOptions& eo, cudaStream_t stream, std::string& err,
-              void* shared_transient = nullptr, size_t shared_transient_bytes = 0);
+              void* shared_transient = nullptr, size_t shared_transient_bytes = 0,
+              bool defer_emb_dev = false);
     void destroy();
     void reset();                       // empty KV cache (the next call starts at position 0)
 

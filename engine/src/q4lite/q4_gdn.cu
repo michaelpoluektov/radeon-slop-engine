@@ -191,18 +191,31 @@ size_t gdn_state_bytes_bf16(const GdnShape& s) {
 }
 size_t gdn_hist_bytes(const GdnShape& s) { return (size_t) s.conv_dim() * (s.conv_k - 1) * sizeof(float); }
 
+namespace {
+inline size_t gdn_oc_tp_bytes(const GdnShape& s, int n) {
+    // WMMA chunk prep stores T & P (2 * 16 * 16 FP16 = 1 KiB per (chunk, hv)): 2.00 MiB at n=1024, hv=32.
+    const size_t nch = (static_cast<size_t>(std::max(1, n)) + 15u) / 16u;
+    return al16(nch * static_cast<size_t>(s.hv) * 512u * sizeof(uint16_t));
+}
+inline size_t gdn_oc_bytes(const GdnShape& s, int max_n) {
+    // Pack tp [0..tp_bytes) + y16 [tp_bytes..tp_bytes + max_n * val_dim * 2): 10.00 MiB vs 16.00 MiB at max_n=1024.
+    return gdn_oc_tp_bytes(s, max_n) + al16(static_cast<size_t>(max_n) * static_cast<size_t>(s.val_dim()) * sizeof(uint16_t));
+}
+}  // namespace
+
 size_t gdn_scratch_bytes(const GdnShape& s, int max_n) {
     const size_t stmp = (max_n >= 2 && gdn_bf16_enabled()) ? al16((size_t) s.hv * s.S * s.S * sizeof(float)) : 0;
-    return al16((size_t) max_n * s.conv_dim() * 4) + 2 * al16((size_t) max_n * s.hv * 4) + al16((size_t) max_n * s.val_dim() * 4) + stmp + 16;
+    return gdn_oc_bytes(s, max_n) + al16((size_t) max_n * s.conv_dim() * 4) + 2 * al16((size_t) max_n * s.hv * 4) + stmp + 16;
 }
 bool gdn_scratch_assign(const GdnShape& s, int max_n, void* base, GdnScratch& o) {
     if (!base) return false;
     uint8_t* p = (uint8_t*) base;
     o.max_n = max_n;
+    // Place o.oc FIRST so y16 output remains at the low end of scratch_union during Step 3 out_proj (disjoint from high-offset dense_ws).
+    o.oc = (float*) p;   p += gdn_oc_bytes(s, max_n);
     o.h = (float*) p;    p += al16((size_t) max_n * s.conv_dim() * 4);
     o.gate = (float*) p; p += al16((size_t) max_n * s.hv * 4);
     o.beta = (float*) p; p += al16((size_t) max_n * s.hv * 4);
-    o.oc = (float*) p;   p += al16((size_t) max_n * s.val_dim() * 4);
     if (max_n >= 2 && gdn_bf16_enabled()) {
         o.S_tmp = (float*) p; p += al16((size_t) s.hv * s.S * s.S * sizeof(float));
     } else {
@@ -367,9 +380,10 @@ bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState&
     halo_gdn::k_halo_gdn_conv_l2_h16<<<cgrid, S, 0, stream>>>(st.hist, qkv, w.conv, h16, N, kC, qk_heads, kEps);
     conv_hist_kernel<<<(kC + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, kC);
     unsigned char* base = reinterpret_cast<unsigned char*>(sc.oc);
-    _Float16* tp = reinterpret_cast<_Float16*>(base);
-    uint16_t* y16 = reinterpret_cast<uint16_t*>(base + static_cast<size_t>(N) * (kHV * S) * 2);
     const int64_t nch = (N + halo_gdn::kGwCk - 1) / halo_gdn::kGwCk;
+    const size_t tp_bytes = al16(static_cast<size_t>(nch) * static_cast<size_t>(kHV) * (2u * halo_gdn::kGwCk * halo_gdn::kGwCk) * sizeof(_Float16));
+    _Float16* tp = reinterpret_cast<_Float16*>(base);
+    uint16_t* y16 = reinterpret_cast<uint16_t*>(base + tp_bytes);
     halo_gdn::k_halo_gdn_wmma_prep_h16<kHK, kHV, kC><<<dim3(kHK, static_cast<unsigned>(nch)), 32 * (kHV / kHK), 0, stream>>>(
         h16, sc.gate, sc.beta, tp, N);
     if (st.S_bf16) {

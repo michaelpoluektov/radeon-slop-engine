@@ -38,6 +38,12 @@ public:
     uint64_t device_bytes() const;       // device memory held between calls (the weights)
     void set_idle_seconds(double s);     // 0 = never unload
     void set_on_unload(std::function<void()> f) { on_unload_ = std::move(f); }
+    // Optional caller-owned transient device scratch (e.g. Q4Engine::vision_transient_buf()) reused during encode() when large enough.
+    void set_shared_scratch(void* ptr, size_t bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        shared_scratch_ = ptr;
+        shared_scratch_bytes_ = bytes;
+    }
     int unload_count() const { return unloads_; }
     const VisionCfg& cfg() const { return cfg_; }
 
@@ -59,6 +65,8 @@ private:
     std::chrono::steady_clock::time_point last_use_;
     std::function<void()> on_unload_;
     int unloads_ = 0;
+    void* shared_scratch_ = nullptr;
+    size_t shared_scratch_bytes_ = 0;
 };
 
 // total device memory of `device` (0 on error): the caller's backend choice (vision_default_backend)
