@@ -89,10 +89,12 @@ public:
 
     bool load_screen(const Q4File& target, std::string& err);   // draft over the token ids of the target file's Section 2 screen head (S4_K)
     bool using_screen() const;                                  // true when Section 2 S4_K screen head is active
-    // Adaptive sparse-indexed S8_K draft vocabulary (reads tgt->head directly via fixed d_head_ids[M]; 0 weight copy, 0 graph recapture).
+    // Adaptive draft vocabulary (default: in-place GPU-maintained Q4_G64 shadow in StaticPool::Weights, -48% draft-head BW;
+    // set STRATA_HALO_Q4_MTP_HEAD_Q4=0 for 0 MiB indexed S8_K/S8_K_T16 direct reads on tgt->head; 0 graph recaptures).
     // Must be called after init(..., defer_emb_dev=true) and before global_pool().seal().
     bool init_adaptive_vocab(int active_slots, const std::string& vocab_file, std::string& err);
     bool using_adaptive_vocab() const;
+    bool using_q4_adaptive_head() const;
     int adaptive_vocab_rows() const;
     int trunk_bits() const;             // active MTP trunk precision: 4 (Q4_G64 default), 8 (Q8_G64), 16 (BF16), 32 (FP32)
     const int32_t* adaptive_vocab_ids_dev() const;
@@ -126,6 +128,12 @@ public:
                               const int mtp_depths[4], const int anc64[64], int b, DraftTopK out[4], std::string& err);
     bool refresh_and_sync_linear(const Q4Engine::SpecDev& sd, int N, int& keep_out, int& next_tok_out,
                                  DraftTopK& next_root_out, std::string& err);
+    // Overlaps target `eng.spec_commit_dev()` (on eng.stream()) concurrently with linear MTP refresh
+    // (on Q4Mtp's dedicated KFD hardware AQL queue when STRATA_HALO_Q4_OVERLAP_COMMIT_MTP=1), using hardware
+    // event fork/join and zero post-seal allocations; falls back cleanly to sequential execution when disabled.
+    bool overlap_commit_enabled() const;
+    bool commit_and_refresh_linear(Q4Engine& eng, int N, int& keep_out, int& next_tok_out,
+                                   DraftTopK& next_root_out, std::string& err);
     bool refresh_and_sync_tree(const Q4Engine::SpecDev& sd, const Q4Engine::TreeDev& td, int N, int& keep_out,
                                int win_slots_out[16], int& next_tok_out, DraftTopK& next_root_out, std::string& err);
     // Graphed single-token MTP step + root top-4 seed for N=1 fallback (reads d_tok_in on device; 1 graph launch + 1 sync).

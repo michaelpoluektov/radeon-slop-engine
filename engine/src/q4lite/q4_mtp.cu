@@ -9,6 +9,7 @@
 #include "q4_spec_sample_gpu.cuh"
 #include "q4_halo.hpp"
 #include "q4_adaptive_vocab.hpp"
+#include "q4_mtp_q4head.cuh"
 #include "q4_mtp_q4math.hpp"
 #include "q4/kfd_replay.hpp"
 #include "q4/mem_pool.hpp"
@@ -787,6 +788,18 @@ struct Q4Mtp::Impl {
     int adaptive_rows = 0;
     bool use_adaptive = false;
     mutable uint32_t av_save_ticks = 0;
+    // In-place GPU-maintained Q4_G64 adaptive draft head shadow in StaticPool::WeightsNonCoherent (1,088 B/row: -48% draft BW)
+    void* av_q4_slab = nullptr;
+    uint32_t* av_head_q4 = nullptr;
+    uint16_t* av_head_sc = nullptr;
+    size_t av_q4_bytes = 0;
+    bool av_q4_from_pool = false;
+    bool use_adaptive_q4 = false;
+    // Dedicated KFD hardware AQL queue + events for Top Win #3 (spec_commit_dev || refresh_and_sync_linear overlap)
+    cudaStream_t s_ovl = nullptr;
+    cudaEvent_t ev_ovl_fork = nullptr;
+    cudaEvent_t ev_ovl_join = nullptr;
+    bool overlap_commit_mtp = false;
 
     // Dynamic batched tree drafting (b = 1..4) + winning-path refresh
     struct MtpBatchMetaPod {
@@ -842,6 +855,7 @@ struct Q4Mtp::Impl {
     void head_top4(int b, const float* R_rows, gpu::MtpDraftTop4Dev* out_top4, cudaStream_t st);
     template <class BodyFn>
     bool run_graph(cudaGraphExec_t& ge, int& state, BodyFn&& body_fn, std::string& err, bool capture_only = false);
+    bool run_refresh_linear_graph(const Q4Engine::SpecDev& sd, int N, cudaStream_t run_s, std::string& err);
     bool apply_vocab_updates_gpu(const SlotUpdate* upd, int n, std::string& err);
 
     void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout) {
@@ -1333,6 +1347,20 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed (MTP)"; return false; }
 #endif
     I.have_gw = true;
+    // Top Win #3: create & pre-warm dedicated hardware AQL queue BEFORE global_pool().seal() for zero post-seal allocs.
+    const bool kfd_conc_env = mtp_env_bool("STRATA_KFD_CONCURRENT", true);
+    I.overlap_commit_mtp = halo_q4_env_sub("STRATA_HALO_Q4_OVERLAP_COMMIT_MTP", true) && kfd_conc_env;
+    if (I.overlap_commit_mtp) {
+        if (!cu_ok(cudaStreamCreateWithFlags(&I.s_ovl, cudaStreamNonBlocking), "MTP overlap stream", err) ||
+            !cu_ok(cudaEventCreateWithFlags(&I.ev_ovl_fork, cudaEventDisableTiming), "MTP overlap fork ev", err) ||
+            !cu_ok(cudaEventCreateWithFlags(&I.ev_ovl_join, cudaEventDisableTiming), "MTP overlap join ev", err)) {
+            return false;
+        }
+        if (!cu_ok(cudaEventRecord(I.ev_ovl_fork, I.s_ovl), "MTP overlap warm ev", err) ||
+            !cu_ok(cudaStreamSynchronize(I.s_ovl), "MTP overlap warm sync", err)) {
+            return false;
+        }
+    }
     reset();
     return cu_ok(cudaDeviceSynchronize(), "MTP init", err);
 }
@@ -1379,8 +1407,22 @@ void Q4Mtp::destroy() {
         I.d_av_upd = nullptr;
     }
     I.av_stage_from_pool = false;
+    if (I.av_q4_slab) {
+        if (I.av_q4_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::WeightsNonCoherent, I.av_q4_slab); }
+        else cudaFree(I.av_q4_slab);
+        I.av_q4_slab = nullptr;
+    }
+    I.av_head_q4 = nullptr;
+    I.av_head_sc = nullptr;
+    I.av_q4_bytes = 0;
+    I.av_q4_from_pool = false;
+    I.use_adaptive_q4 = false;
     I.adaptive_rows = 0;
     I.use_adaptive = false;
+    if (I.ev_ovl_fork) { cudaEventDestroy(I.ev_ovl_fork); I.ev_ovl_fork = nullptr; }
+    if (I.ev_ovl_join) { cudaEventDestroy(I.ev_ovl_join); I.ev_ovl_join = nullptr; }
+    if (I.s_ovl) { cudaStreamDestroy(I.s_ovl); I.s_ovl = nullptr; }
+    I.overlap_commit_mtp = false;
     if (I.h_report) {
         if (I.h_report_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::HostControl, I.h_report); }
         else cudaFreeHost(I.h_report);
@@ -1514,14 +1556,15 @@ void Q4Mtp::reset() {
     I.last_n = 0;
 }
 
-uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->qarena_bytes + p_->expert_bytes + p_->arena_bytes; }
+uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->qarena_bytes + p_->expert_bytes + p_->arena_bytes + p_->av_q4_bytes; }
 std::string Q4Mtp::report() const {
     char b[320];
     const double w_mib = (p_->warena_bytes + p_->qarena_bytes) / 1048576.0;
     const char* fmt = p_->qarena_bytes == 0 ? (p_->mtp_bits == 16 ? "bf16" : "fp32") : (p_->mtp_bits == 4 ? "Q4-MALL" : "Q8");
-    char hbuf[80] = "";
+    char hbuf[96] = "";
     if (p_->use_screen) std::snprintf(hbuf, sizeof hbuf, ", screen head S4_K (%dK)", p_->screen_rows / 1024);
-    else if (p_->use_adaptive && p_->adaptive_rows > 0) std::snprintf(hbuf, sizeof hbuf, ", adaptive head S8_K (%dK)", p_->adaptive_rows / 1024);
+    else if (p_->use_adaptive && p_->adaptive_rows > 0)
+        std::snprintf(hbuf, sizeof hbuf, ", adaptive head %s (%dK)", p_->use_adaptive_q4 ? "Q4_G64" : "S8_K", p_->adaptive_rows / 1024);
     else if (p_->head_rows > 0 && p_->head_rows < p_->c.V) std::snprintf(hbuf, sizeof hbuf, ", prefix head S8_K (%dK)", p_->head_rows / 1024);
     std::snprintf(b, sizeof b, "MTP: weights %.1f MiB (%s), experts %.0f MiB, scratch + KV %.0f MiB%s, load %.1f s", w_mib, fmt, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
                   hbuf, p_->load_seconds);
@@ -1673,6 +1716,12 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
             gemv_dense(screen, xlast, 1, lg, screen_rows, s);
             gpu::argmax_rows_q4(lg, 1, screen_rows, d_screen_idx, 2048, s);
             gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
+        } else if (use_adaptive && d_head_ids && adaptive_rows > 0 && use_adaptive_q4 && av_head_q4 && av_head_sc && q8tmp) {
+            // Contiguous in-place Q4_G64 adaptive draft head shadow (-48% DRAM BW/step, zero indirect row gathers)
+            gpu::quant_q8(xlast, q8tmp, 1, tgt->head.cols, false, s);
+            mtp_q4head::launch_q4head_gemv_q8(av_head_q4, av_head_sc, adaptive_rows, tgt->head.cols, q8tmp, 1, lg, s);
+            gpu::argmax_rows_q4(lg, 1, adaptive_rows, d_head_idx, 2048, s);
+            gather_token_kernel<<<1, 32, 0, s>>>(d_head_ids, d_head_idx, d_tok_out);
         } else if (use_adaptive && d_head_ids && adaptive_rows > 0 && tgt->head.p &&
                    (tgt->head.code == 8 || tgt->head.code == ling32::kCodeS8KT16) && (tgt->head.cols & 255) == 0) {
             // Adaptive sparse-indexed S8_K / S8_K_T16 draft head directly on tgt->head (0 duplicate head weights, 0 graph recaptures)
@@ -1729,6 +1778,11 @@ void Q4Mtp::Impl::head_top4(int b, const float* R_rows, gpu::MtpDraftTop4Dev* ou
     };
     if (use_screen && screen_rows > 0) {
         run_head_mat([&](const float* xin, int nb, float* out) { gemv_dense(screen, xin, nb, out, screen_rows, st); }, screen_rows, d_screen_ids, true);
+    } else if (use_adaptive && d_head_ids && adaptive_rows > 0 && use_adaptive_q4 && av_head_q4 && av_head_sc && q8tmp) {
+        run_head_mat([&](const float* xin, int nb, float* out) {
+            gpu::quant_q8(xin, q8tmp, nb, tgt->head.cols, false, st);
+            mtp_q4head::launch_q4head_gemv_q8(av_head_q4, av_head_sc, adaptive_rows, tgt->head.cols, q8tmp, nb, out, st);
+        }, adaptive_rows, d_head_ids, false);
     } else if (use_adaptive && d_head_ids && adaptive_rows > 0 && tgt->head.p &&
                (tgt->head.code == 8 || tgt->head.code == ling32::kCodeS8KT16) && (tgt->head.cols & 255) == 0) {
         if (tgt->head.code == ling32::kCodeS8KT16) {
@@ -1815,7 +1869,15 @@ bool Q4Mtp::Impl::apply_vocab_updates_gpu(const SlotUpdate* upd, int n, std::str
         std::memcpy(h_av_plan, upd + off, static_cast<size_t>(cnt) * sizeof(SlotUpdate));
         if (!cu_ok(cudaMemcpyAsync(d_av_upd, h_av_plan, static_cast<size_t>(cnt) * sizeof(SlotUpdate), cudaMemcpyHostToDevice, s), "av upd H2D", err))
             return false;
-        k_av_update_meta<<<1, 256, 0, s>>>(d_av_upd, cnt, c.V, adaptive_rows, d_head_ids, d_emb_lut);
+        {
+            const bool sync_q4 = use_adaptive_q4 && av_head_q4 && av_head_sc && tgt && tgt->head.p;
+            q4kfd::ConcurrentScope conc(s, sync_q4);
+            k_av_update_meta<<<1, 256, 0, s>>>(d_av_upd, cnt, c.V, adaptive_rows, d_head_ids, d_emb_lut);
+            if (sync_q4) {
+                mtp_q4head::launch_sync_q4head_from_s8k(tgt->head.p, tgt->head.code, tgt->head.rows, tgt->head.cols,
+                                                        d_av_upd, nullptr, cnt, adaptive_rows, av_head_q4, av_head_sc, s);
+            }
+        }
         if (emb_dev && emb_rb > 0 && h_av_emb_stage) {
             if (tgt->embed_disk.active()) {
                 int toks_tmp[kAvMaxBatch];
@@ -1872,6 +1934,12 @@ bool Q4Mtp::init_adaptive_vocab(int active_slots, const std::string& vocab_file,
     if (I.h_av_emb_stage) { sfree(I.h_av_emb_stage, ArenaKind::HostControl, I.av_stage_from_pool); I.h_av_emb_stage = nullptr; }
     if (I.d_av_upd) { sfree(I.d_av_upd, ArenaKind::DeviceMutable, I.av_stage_from_pool); I.d_av_upd = nullptr; }
     I.av_stage_from_pool = false;
+    if (I.av_q4_slab) { sfree(I.av_q4_slab, ArenaKind::WeightsNonCoherent, I.av_q4_from_pool); I.av_q4_slab = nullptr; }
+    I.av_head_q4 = nullptr;
+    I.av_head_sc = nullptr;
+    I.av_q4_bytes = 0;
+    I.av_q4_from_pool = false;
+    I.use_adaptive_q4 = false;
     I.adaptive_rows = 0;
     I.use_adaptive = false;
 
@@ -1905,6 +1973,41 @@ bool Q4Mtp::init_adaptive_vocab(int active_slots, const std::string& vocab_file,
     if (!salloc(reinterpret_cast<void**>(&I.d_head_ids), static_cast<size_t>(eff_m) * sizeof(int32_t), ArenaKind::DeviceMutable, "MTP adaptive head_ids") ||
         !cu_ok(cudaMemcpy(I.d_head_ids, I.av.slot_to_tok(), static_cast<size_t>(eff_m) * sizeof(int32_t), cudaMemcpyHostToDevice), "MTP head_ids H2D", err))
         return false;
+
+    // Top Win #1: In-place GPU-maintained Q4_G64 shadow draft head inside StaticPool::WeightsNonCoherent (1,088 B/row:
+    // 25.50 MiB at 24K vs 49.12 MiB S8_K read/step -> -48% draft-head BW, contiguous coalesced reads; STRATA_HALO_Q4_MTP_HEAD_Q4=0 disables).
+    const bool want_q4_head = (I.q8tmp != nullptr) && halo_q4_env_sub("STRATA_HALO_Q4_MTP_HEAD_Q4", true);
+    if (want_q4_head) {
+        const size_t q4_tot = mtp_q4head::q4_total_bytes(eff_m, I.tgt->head.cols);
+        const bool pool_room_ok = !use_pool || (global_pool().remaining_bytes() >= q4_tot);
+        if (pool_room_ok) {
+            std::string qerr;
+            void* qslab = nullptr;
+            bool qok = false;
+            if (use_pool) {
+                qslab = global_pool().alloc(ArenaKind::WeightsNonCoherent, q4_tot, 256, "MTP adaptive Q4 head", qerr);
+                qok = (qslab != nullptr);
+            } else {
+                qok = cu_ok(cudaMalloc(&qslab, q4_tot), "MTP adaptive Q4 head", qerr);
+            }
+            if (qok && qslab) {
+                I.av_q4_slab = qslab;
+                I.av_q4_from_pool = use_pool;
+                I.av_q4_bytes = q4_tot;
+                I.av_head_q4 = reinterpret_cast<uint32_t*>(qslab);
+                I.av_head_sc = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(qslab) + mtp_q4head::q4_data_bytes(eff_m, I.tgt->head.cols));
+                I.use_adaptive_q4 = true;
+                mtp_q4head::launch_sync_q4head_from_s8k(I.tgt->head.p, I.tgt->head.code, I.tgt->head.rows, I.tgt->head.cols,
+                                                        nullptr, I.d_head_ids, eff_m, eff_m, I.av_head_q4, I.av_head_sc, I.s);
+                if (!cu_ok(cudaStreamSynchronize(I.s), "MTP adaptive Q4 head init sync", err)) return false;
+            } else {
+                std::fprintf(stderr, "MTP adaptive Q4 head alloc skipped (%s); falling back to indexed S8_K\n", qerr.c_str());
+            }
+        } else {
+            std::fprintf(stderr, "MTP adaptive Q4 head skipped (pool remaining < %.2f MiB); falling back to indexed S8_K\n",
+                         q4_tot / 1048576.0);
+        }
+    }
 
     I.av_stage_from_pool = use_pool;
     if (!salloc(reinterpret_cast<void**>(&I.h_av_plan), static_cast<size_t>(Impl::kAvMaxPlan) * sizeof(SlotUpdate), ArenaKind::HostControl, "MTP av plan") ||
@@ -2004,15 +2107,25 @@ bool Q4Mtp::init_adaptive_vocab(int active_slots, const std::string& vocab_file,
     I.head_rows = eff_m;
     I.destroy_graphs();
     if (I.halo) {
-        std::printf("MTP adaptive vocab: %d active S8_K rows (0 MiB head copy, %.2f MiB head BW/step%s%s)\n",
-                    eff_m, (static_cast<double>(eff_m) * (I.c.D / 256) * sk_bytes(8)) / 1048576.0,
-                    rebuild_emb ? ", adaptive emb matched" : "",
-                    loaded_file ? ", restored snapshot" : "");
+        if (I.use_adaptive_q4) {
+            std::printf("MTP adaptive vocab: %d active Q4_G64 rows (%.2f MiB shadow in Weights, %.2f MiB head BW/step%s%s)\n",
+                        eff_m, I.av_q4_bytes / 1048576.0, I.av_q4_bytes / 1048576.0,
+                        rebuild_emb ? ", adaptive emb matched" : "",
+                        loaded_file ? ", restored snapshot" : "");
+        } else {
+            std::printf("MTP adaptive vocab: %d active S8_K rows (0 MiB head copy, %.2f MiB head BW/step%s%s)\n",
+                        eff_m, (static_cast<double>(eff_m) * (I.c.D / 256) * sk_bytes(8)) / 1048576.0,
+                        rebuild_emb ? ", adaptive emb matched" : "",
+                        loaded_file ? ", restored snapshot" : "");
+        }
     }
     return true;
 }
 
 bool Q4Mtp::using_adaptive_vocab() const { return p_ && p_->use_adaptive && p_->d_head_ids != nullptr; }
+bool Q4Mtp::using_q4_adaptive_head() const {
+    return p_ && p_->use_adaptive && p_->use_adaptive_q4 && p_->av_head_q4 != nullptr && p_->av_head_sc != nullptr;
+}
 int Q4Mtp::adaptive_vocab_rows() const { return p_ ? p_->adaptive_rows : 0; }
 int Q4Mtp::trunk_bits() const { return p_ ? p_->mtp_bits : 32; }
 const int32_t* Q4Mtp::adaptive_vocab_ids_dev() const { return (p_ && p_->use_adaptive) ? p_->d_head_ids : nullptr; }
@@ -2324,30 +2437,84 @@ bool Q4Mtp::draft_frontier_batch(const int parent_slots[4], const int dst_slots[
     return true;
 }
 
+bool Q4Mtp::Impl::run_refresh_linear_graph(const Q4Engine::SpecDev& sd, int N, cudaStream_t run_s, std::string& err) {
+    cudaStream_t prev_s = s;
+    struct StreamRestore { Q4Mtp::Impl& impl; cudaStream_t prev; ~StreamRestore() { impl.s = prev; } } restore{*this, prev_s};
+    s = run_s;
+    auto fn = [&](cudaStream_t st) -> bool {
+        const int HD = c.hcD();
+        {
+            q4kfd::ConcurrentScope conc(st);
+            gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, d_ids, st);
+            gpu::scalar_sub(d_mtp_p0, sd.p0, d_pos_off, st);
+        }
+        attn_win_set_pos_dev(as, win, d_mtp_p0, 0, N, st);
+        auto nosec = [](const char*) {};
+        if (!body(N, sd.R, d_ids, 2, 0, sd.keep, nullptr, nosec, err)) return false;
+        {
+            q4kfd::ConcurrentScope conc(st);
+            gpu::scalar_sum(d_pn, d_mtp_p0, sd.keep, 0, st);
+            if (!cu_ok(cudaMemcpyAsync(d_Rtree, Rsel, static_cast<size_t>(HD) * sizeof(float), cudaMemcpyDeviceToDevice, st), "Rtree0 D2D", err)) return false;
+            pack_lin_report_kernel<<<1, 32, 0, st>>>(sd.keep, sd.am, d_report);
+        }
+        head_top4(1, Rsel, d_top4, st);
+        return true;
+    };
+    return run_graph(g_dyn_ref_lin[N], gstate_dyn_ref_lin[N], fn, err);
+}
+
 bool Q4Mtp::refresh_and_sync_linear(const Q4Engine::SpecDev& sd, int N, int& keep_out, int& next_tok_out,
                                     DraftTopK& next_root_out, std::string& err) {
     Impl& I = *p_;
     if (N < 2 || N > 16) { err = "refresh_and_sync_linear: N out of range (2..16)"; return false; }
     cudaStream_t s = I.s;
-    auto fn = [&](cudaStream_t st) -> bool {
-        const int HD = I.c.hcD();
-        gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
-        gpu::scalar_sub(I.d_mtp_p0, sd.p0, I.d_pos_off, st);
-        attn_win_set_pos_dev(I.as, I.win, I.d_mtp_p0, 0, N, st);
-        auto nosec = [](const char*) {};
-        if (!I.body(N, sd.R, I.d_ids, 2, 0, sd.keep, nullptr, nosec, err)) return false;
-        gpu::scalar_sum(I.d_pn, I.d_mtp_p0, sd.keep, 0, st);
-        if (!cu_ok(cudaMemcpyAsync(I.d_Rtree, I.Rsel, static_cast<size_t>(HD) * sizeof(float), cudaMemcpyDeviceToDevice, st), "Rtree0 D2D", err)) return false;
-        I.head_top4(1, I.Rsel, I.d_top4, st);
-        pack_lin_report_kernel<<<1, 32, 0, st>>>(sd.keep, sd.am, I.d_report);
-        return true;
-    };
-    if (!I.run_graph(I.g_dyn_ref_lin[N], I.gstate_dyn_ref_lin[N], fn, err)) return false;
+    if (!I.run_refresh_linear_graph(sd, N, s, err)) return false;
     if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 17 * sizeof(int), cudaMemcpyDeviceToHost, s), "dyn lin report D2H", err) ||
         !cu_ok(cudaMemcpyAsync(I.h_top4, I.d_top4, sizeof(gpu::MtpDraftTop4Dev), cudaMemcpyDeviceToHost, s), "dyn lin top4 D2H", err) ||
         !cu_ok(cudaStreamSynchronize(s), "refresh_and_sync_linear", err)) return false;
     keep_out = I.h_report[0];
     if (keep_out < 1 || keep_out > N) { err = "refresh_and_sync_linear: bad keep " + std::to_string(keep_out); return false; }
+    next_tok_out = I.h_report[keep_out];
+    unpack_top4_dev(I.h_top4[0], next_root_out);
+    return true;
+}
+
+bool Q4Mtp::overlap_commit_enabled() const {
+    return p_ && p_->overlap_commit_mtp && p_->s_ovl != nullptr && p_->ev_ovl_fork != nullptr && p_->ev_ovl_join != nullptr;
+}
+
+bool Q4Mtp::commit_and_refresh_linear(Q4Engine& eng, int N, int& keep_out, int& next_tok_out,
+                                      DraftTopK& next_root_out, std::string& err) {
+    Impl& I = *p_;
+    if (N < 2 || N > 16) { err = "commit_and_refresh_linear: N out of range (2..16)"; return false; }
+    cudaStream_t eng_s = eng.stream();
+    const Q4Engine::SpecDev sd = eng.spec_dev();
+    const bool can_ovl = overlap_commit_enabled() && (I.s_ovl != eng_s);
+    if (!can_ovl) {
+        if (!eng.spec_commit_dev(err)) return false;
+        return refresh_and_sync_linear(sd, N, keep_out, next_tok_out, next_root_out, err);
+    }
+    // Buffer-hazard invariant (verified against q4_engine.cu, q4_mixers_fn.cu, q4_gdn.cu, q4_attn.cu):
+    //   - eng.spec_commit_dev() ONLY reads sd.keep (const) + GdnSlots verify bufs + dedicated ple_gvn/d_win_ridx and
+    //     ONLY writes GdnSlots recurrent/conv/indexer state + dedicated ple_hist/ple_tmp/d_commit_ridx/h_commit_ridx.
+    //     It NEVER touches scratch_union (shared_transient), sd.R, sd.ids, sd.am, or sd.p0.
+    //   - Linear MTP refresh ONLY reads sd.{R, ids, am, keep, p0} + read-only weights and ONLY writes Q4Mtp::arena +
+    //     shared_transient. Therefore gcomS[N] (Queue 1: eng_s) || g_dyn_ref_lin[N] (Queue 2: I.s_ovl) has ZERO RAW/WAR/WAW hazards!
+    if (!cu_ok(cudaEventRecord(I.ev_ovl_fork, eng_s), "ovl fork record", err) ||
+        !cu_ok(cudaStreamWaitEvent(I.s_ovl, I.ev_ovl_fork, 0), "ovl fork wait", err)) {
+        return false;
+    }
+    if (!eng.spec_commit_dev(err)) return false;
+    if (!cu_ok(cudaEventRecord(I.ev_ovl_join, eng_s), "ovl join record", err)) return false;
+    if (!I.run_refresh_linear_graph(sd, N, I.s_ovl, err)) return false;
+    if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 17 * sizeof(int), cudaMemcpyDeviceToHost, I.s_ovl), "dyn lin report D2H", err) ||
+        !cu_ok(cudaMemcpyAsync(I.h_top4, I.d_top4, sizeof(gpu::MtpDraftTop4Dev), cudaMemcpyDeviceToHost, I.s_ovl), "dyn lin top4 D2H", err) ||
+        !cu_ok(cudaStreamWaitEvent(I.s_ovl, I.ev_ovl_join, 0), "ovl join wait", err) ||
+        !cu_ok(cudaStreamSynchronize(I.s_ovl), "commit_and_refresh_linear", err)) {
+        return false;
+    }
+    keep_out = I.h_report[0];
+    if (keep_out < 1 || keep_out > N) { err = "commit_and_refresh_linear: bad keep " + std::to_string(keep_out); return false; }
     next_tok_out = I.h_report[keep_out];
     unpack_top4_dev(I.h_top4[0], next_root_out);
     return true;
@@ -2511,7 +2678,7 @@ bool Q4Mtp::bench_draft(Q4Engine& eng, int reps, std::string& report_out, std::s
     const int eff_reps = std::max(1, reps);
     const int V = std::max(1, eng.vocab());
     const int active_vocab = I.use_adaptive ? I.adaptive_rows : (I.use_screen ? I.screen_rows : (I.head_rows > 0 ? I.head_rows : I.c.V));
-    const char* mode_str = I.use_adaptive ? "adaptive" : (I.use_screen ? "screen" : "prefix");
+    const char* mode_str = I.use_adaptive ? (I.use_adaptive_q4 ? "adaptive_q4" : "adaptive") : (I.use_screen ? "screen" : "prefix");
 
     auto emit_stats = [&](const char* op, int b, int n, std::vector<double>& times) {
         double sum = 0.0;
@@ -2919,6 +3086,13 @@ void SpecDecoder::set_dynamic(const DynamicMtpCfg& cfg) {
     cost.direct_ple_per_tok_ms = 0.0f;   // P4 incremental prefetch hides PleIo::Direct latency during drafting
     if (mtp_.using_adaptive_vocab()) {
         cost.set_adaptive_vocab(mtp_.adaptive_vocab_rows(), mtp_.trunk_bits());
+        if (mtp_.using_q4_adaptive_head()) {
+            // Contiguous Q4_G64 shadow head cuts draft-head DRAM read by ~48% (49.1 -> 25.5 MiB at 24K,
+            // ~0.74 -> ~0.37 ms/step), saving ~0.236 ms per 16K active rows (~0.354 ms at 24K).
+            const float m_ratio = static_cast<float>(mtp_.adaptive_vocab_rows()) / 16384.0f;
+            cost.draft_base_ms = std::clamp(cost.draft_base_ms - 0.236f * m_ratio, 0.90f, 6.00f);
+            cost.refresh_base_ms = cost.draft_base_ms;
+        }
     } else {
         cost.set_screen_head(mtp_.using_screen(), mtp_.trunk_bits());
     }
@@ -3205,8 +3379,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                                                     round_sp.has_penalty(), round_sp.pen_repeat, round_sp.pen_freq, round_sp.pen_present,
                                                     round_sp.pen_last_n, round_sp.pen_from, seq, scratch, pen_host, u_rand,
                                                     eng_.keep_dev(), eng_.argmax_dev(), eng_.stream())) {
-                        if (!eng_.spec_commit_dev(err)) return false;
-                        if (!mtp_.refresh_and_sync_linear(eng_.spec_dev(), N, keep, next_tok, root_draft_, err)) return false;
+                        if (!mtp_.commit_and_refresh_linear(eng_, N, keep, next_tok, root_draft_, err)) return false;
                         gpu_done = true;
                     }
                 }
