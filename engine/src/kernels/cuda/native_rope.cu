@@ -42,6 +42,18 @@ bool overlaps(const void* a, size_t an, const void* b, size_t bn) {
 // TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
 // no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
 // with it merely skipped at run time, the compiled default path changed its results).
+// Shared angle evaluator (keeps <false> and <true> instantiations distinct per #280 numerical contract!)
+template <bool TAB>
+__device__ __forceinline__ void eval_rope_cs(const RopeTab& rt, const int32_t* mtab, int pos, int pair,
+                                             float theta_scale, float freq_scale, float corr_low, float corr_high,
+                                             float ext_factor, float mscale, float& c, float& s) {
+    const int mp = mrope_pos(mtab, pos, pair);
+    if (!(TAB && rope_tab_cs(rt, mp, pair, c, s))) {
+        const float theta_extrap = mp * powf(theta_scale, float(pair));
+        rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
+    }
+}
+
 template <bool TAB>
 __global__ void apply(const float* x, float* out, int rows, int width,
                       int n_rot, float theta_scale, float freq_scale, float corr_low, float corr_high,
@@ -58,10 +70,7 @@ __global__ void apply(const float* x, float* out, int rows, int width,
         return;
     }
     float c, s;
-    if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, positions[row], pair), pair, c, s))) {
-        const float theta_extrap = mrope_pos(mtab, positions[row], pair) * powf(theta_scale, float(pair));
-        rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
-    }
+    eval_rope_cs<TAB>(rt, mtab, positions[row], pair, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, c, s);
     const float a = x[start + pair], b = x[start + pair + n_rot / 2];
     out[start + pair] = a * c - b * s;
     out[start + pair + n_rot / 2] = a * s + b * c;
@@ -109,10 +118,7 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
         asm volatile("mov.f32 %0, %1;" : "=f"(b) : "f"(b));
 #endif
         float c, s;
-        if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, positions[row], pair), pair, c, s))) {
-            const float theta_extrap = mrope_pos(mtab, positions[row], pair) * powf(theta_scale, float(pair));
-            rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
-        }
+        eval_rope_cs<TAB>(rt, mtab, positions[row], pair, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, c, s);
         float bs = b * s;
         float bc = b * c;
 #if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)

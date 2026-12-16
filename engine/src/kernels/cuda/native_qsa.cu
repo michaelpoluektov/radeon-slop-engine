@@ -41,12 +41,14 @@ __device__ __forceinline__ float warp_sum(float value) {
         value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
     return value;
 }
+// Unified weighted & grouped RMSNorm kernel (replaces duplicate norm<B> + norm_grouped<B>!)
 template<int BlockSize>
-__global__ void norm(const float* input, const float* __restrict__ gamma, float* output,
-                     int n_cols, float epsilon) {
+__global__ void norm_unified(const float* input, const float* __restrict__ gamma, float* output,
+                             int n_cols, int groups, float epsilon) {
     const int tid = threadIdx.x;
     const std::size_t row_offset = std::size_t(blockIdx.x) * n_cols;
     input += row_offset; output += row_offset;
+    if (groups > 1) gamma += std::size_t(blockIdx.x % unsigned(groups)) * n_cols;
     float partial = 0.0f;
     for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize) {
         const float x = input[col];
@@ -58,31 +60,6 @@ __global__ void norm(const float* input, const float* __restrict__ gamma, float*
     if (lane == 0) sums[tid / 32] = partial;
     // All reads of input for the reduction precede this barrier. Afterwards,
     // each thread reads/writes only its own elements, allowing exact in-place use.
-    __syncthreads();
-    partial = lane < BlockSize / 32 ? sums[lane] : 0.0f;
-    partial = warp_sum(partial);
-    const float mean = partial / n_cols;
-    const float scale = rsqrtf(mean + epsilon);
-    for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)
-        output[col] = scale * input[col] * gamma[col];
-}
-// As norm, with gamma[groups * n_cols]: row r is group r % groups and reads its own slice of gamma.
-template<int BlockSize>
-__global__ void norm_grouped(const float* input, const float* __restrict__ gamma, float* output,
-                             int n_cols, int groups, float epsilon) {
-    const int tid = threadIdx.x;
-    const std::size_t row_offset = std::size_t(blockIdx.x) * n_cols;
-    input += row_offset; output += row_offset;
-    gamma += std::size_t(blockIdx.x % unsigned(groups)) * n_cols;
-    float partial = 0.0f;
-    for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize) {
-        const float x = input[col];
-        partial += x * x;
-    }
-    __shared__ float sums[32];
-    partial = warp_sum(partial);
-    const int lane = tid % 32;
-    if (lane == 0) sums[tid / 32] = partial;
     __syncthreads();
     partial = lane < BlockSize / 32 ? sums[lane] : 0.0f;
     partial = warp_sum(partial);
@@ -137,9 +114,9 @@ void native_qsa_rms_norm_weighted(const float* input, const float* gamma, float*
         throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
     buffers(input, count * 4, gamma, std::size_t(n_cols) * 4, output, stream);
     if (n_cols < 1024)
-        norm<256><<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon);
+        norm_unified<256><<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, 1, epsilon);
     else
-        norm<1024><<<unsigned(n_rows), 1024, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon);
+        norm_unified<1024><<<unsigned(n_rows), 1024, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, 1, epsilon);
     check_launch();
 }
 void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* output,
@@ -150,11 +127,11 @@ void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* 
         throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
     buffers(input, count * 4, gamma, std::size_t(n_cols) * groups * 4, output, stream);
     if (n_cols < 1024)
-        norm_grouped<256><<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols,
-                                                                                         groups, epsilon);
-    else
-        norm_grouped<1024><<<unsigned(n_rows), 1024, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols,
+        norm_unified<256><<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols,
                                                                                            groups, epsilon);
+    else
+        norm_unified<1024><<<unsigned(n_rows), 1024, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols,
+                                                                                             groups, epsilon);
     check_launch();
 }
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,

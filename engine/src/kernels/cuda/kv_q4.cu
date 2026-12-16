@@ -96,15 +96,19 @@ __device__ __forceinline__ void q4_store(uint8_t* pool, long long row, int b, in
     if (lane < 16) blk->qs[lane] = byte;
 }
 
-// One block = one 32-value group of one KV head of K (plane 0) or V (plane 1) for token step_idx; 32 threads.
+// Unified Q4_0 KV append kernel (replaces both kv_append_q4_kernel and kv_append_q4_batch_kernel!):
+//   - step != nullptr: step-array mode (reads step[step_idx * step_stride + kStepPos])
+//   - step == nullptr: contiguous prompt batch mode (pos = pos0 + step_idx, optional stage pool)
 __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
-                                    int step_stride, int planes,
+                                    int step_stride, int64_t pos0, int planes,
                                     const float* __restrict__ kcur, const float* __restrict__ vcur,
-                                    int kv_heads, int head_dim, int page_size, KvHostPools host) {
+                                    int kv_heads, int head_dim, int page_size, KvHostPools host,
+                                    KvHostPools stage) {
     const int step_idx = (int) (blockIdx.z / (unsigned) planes);
     const bool is_v = (blockIdx.z % (unsigned) planes) == 1u;
-    const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
+    const long long pos = step ? (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos)
+                               : (long long) (pos0 + step_idx);
     if (pos < 0) return;
     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
     const long long step_off = (long long) step_idx * kv_heads * head_dim;
@@ -112,30 +116,10 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
     uint8_t byte;
     const uint16_t d = q4_group(x, t, byte);
     const long long page = (long long) table[pos / page_size];
-    if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
-    if (host.k_q4 != nullptr)
-        q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
-                 d, byte);
-}
-
-// The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
-__global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
-                                          const int32_t* __restrict__ table, int64_t pos0,
-                                          const float* __restrict__ K, const float* __restrict__ V,
-                                          int kv_heads, int head_dim, int page_size, int is_v_grid, KvHostPools host,
-                                          KvHostPools stage) {
-    const long long t = blockIdx.x;
-    const long long pos = pos0 + t;
-    const int h = blockIdx.y, b = blockIdx.z, th = threadIdx.x;
-    const bool is_v = is_v_grid != 0;
-    const float x = (is_v ? V : K)[t * (kv_heads * head_dim) + h * head_dim + b * QK4_0 + th];
-    uint8_t byte;
-    const uint16_t d = q4_group(x, th, byte);
-    const long long page = (long long) table[pos / page_size];
     const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-    if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, th, d, byte);
-    if (host.k_q4 != nullptr) q4_store(is_v ? host.v_q4 : host.k_q4, row_id, b, th, d, byte);
-    if (stage.k_q4 != nullptr) q4_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, d, byte);
+    if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+    if (host.k_q4 != nullptr) q4_store(is_v ? host.v_q4 : host.k_q4, row_id, b, t, d, byte);
+    if (stage.k_q4 != nullptr) q4_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, t, d, byte);
 }
 
 // Gather step[kStepWidth] cells into FP16 scratch (the non-fused attention paths)
@@ -201,8 +185,8 @@ void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table,
     const int planes = (v_q4 == nullptr || (v_q4 == k_q4 && vcur == kcur)) ? 1 : 2;
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) (n_steps * planes));
     kv_append_q4_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
-        k_q4, v_q4, page_table, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{});
+        k_q4, v_q4, page_table, step, step_stride, 0, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+        (int) s.page_size, host ? *host : KvHostPools{}, KvHostPools{});
     check("kv_append_q4 launch");
 }
 
@@ -216,12 +200,18 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
                   const float* V, const QsaShapes& s, void* stream, const KvHostPools* host, const KvHostPools* stage) {
     if (T <= 0) return;
     need_256(s, "kv_append_q4");
-    const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0));
     cudaStream_t cs = (cudaStream_t) stream;
     const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
-    for (int is_v = 0; is_v < 2; ++is_v)
-        kv_append_q4_batch_kernel<<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V, (int) s.n_head_kv,
-                                                       (int) s.head_dim, (int) s.page_size, is_v, h, st);
+    constexpr int64_t kMaxChunk = 16384;   // keeps grid.z = 2 * chunk <= 32768 < 65535
+    const size_t tok_stride = (size_t) s.n_head_kv * (size_t) s.head_dim;
+    for (int64_t t0 = 0; t0 < T; t0 += kMaxChunk) {
+        const int64_t nt = (T - t0) < kMaxChunk ? (T - t0) : kMaxChunk;
+        const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) (nt * 2));
+        kv_append_q4_kernel<<<grid, 32, 0, cs>>>(
+            k_q4, v_q4, page_table, nullptr, 0, pos0 + t0, 2,
+            K + (size_t) t0 * tok_stride, V + (size_t) t0 * tok_stride,
+            (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, h, st);
+    }
     check("kv_append_q4 batch launch");
 }
 
