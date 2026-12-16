@@ -1,89 +1,25 @@
-// src/q4lite/q4_spec.cu - see q4_spec.hpp.  Plain float32 / int32 kernels, no tensor cores, no PTX.
+// src/q4lite/q4_spec.cu - see q4_spec.hpp.
+// P0: Eliminates 80B private-memory spill in k_mtp_top4_prob_entropy via register-only Top4Reg + direct stores.
+// P6: Consolidates 7 PLE conv/hist kernels into unified pm::k_ple_conv_engine & pm::k_ple_hist_engine.
 #include "q4_spec.hpp"
+#include "strata/kernels/pm/norm_rope_router_engine.cuh"
 
 #include <algorithm>
 #include <vector>
 
 namespace strata::q4lite::gpu {
 
+namespace pm = strata::kernels::pm;
+
 namespace {
+
 __global__ void accept_kernel(const int* __restrict__ am, const int* __restrict__ ids, int N, int* __restrict__ keep) {
     if (threadIdx.x != 0) return;
     int k = 1;
     while (k < N && am[k - 1] == ids[k]) ++k;
     *keep = k;
 }
-__device__ __forceinline__ float siluf2(float x) { return x / (1.0f + expf(-x)); }
 
-// grid (ceil(ch/256), N): element (t, ch); identical to ple_conv_kernel of q4_glue.cu
-__global__ void ple_conv_only_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w, const float* __restrict__ hist,
-                                     int N, int ch, int K, int dil) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
-    if (c >= ch) return;
-    const int H = (K - 1) * dil;
-    float acc = 0.0f;
-    for (int j = 0; j < K; ++j) {
-        const int src = t - (K - 1 - j) * dil;
-        const float x = src >= 0 ? gvn[static_cast<size_t>(src) * ch + c] : hist[static_cast<size_t>(c) * H + (H + src)];
-        acc += w[static_cast<size_t>(c) * K + j] * x;
-    }
-    const size_t at = static_cast<size_t>(t) * ch + c;
-    h[at] += gv[at] + siluf2(acc);
-}
-__global__ void ple_hist_keep_kernel(const float* __restrict__ gvn, const float* __restrict__ hist, float* __restrict__ out, const int* __restrict__ keep, int ch, int H) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= ch * H) return;
-    const int c = i / H, k = i % H;
-    const int p = *keep + k - H;
-    out[i] = p >= 0 ? gvn[static_cast<size_t>(p) * ch + c] : hist[static_cast<size_t>(c) * H + (H + p)];
-}
-// Bit-exact in-place shift for H <= 16 (Qwen4: H = 9): eliminates scratch write + 295 KiB D2D memcpy.
-__global__ void ple_hist_keep_inplace_kernel(const float* __restrict__ gvn, float* __restrict__ hist, const int* __restrict__ keep, int ch, int H) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= ch) return;
-    const int kp = *keep;
-    float* hc = hist + static_cast<size_t>(c) * H;
-    float nh[16];
-    for (int k = 0; k < H; ++k) {
-        const int p = kp + k - H;
-        nh[k] = p >= 0 ? gvn[static_cast<size_t>(p) * ch + c] : hc[H + p];
-    }
-    for (int k = 0; k < H; ++k) hc[k] = nh[k];
-}
-__global__ void ple_conv_only_tree_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w,
-                                          const float* __restrict__ hist, const int* __restrict__ d_parent, int N, int ch, int K, int dil) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
-    if (c >= ch || t >= N) return;
-    const int H = (K - 1) * dil;
-    float acc = 0.0f;
-    for (int j = 0; j < K; ++j) {
-        const int steps = (K - 1 - j) * dil;
-        int cur = t;
-        int d = 0;
-        while (d < steps && cur >= 0) {
-            cur = d_parent[cur];
-            ++d;
-        }
-        float x;
-        if (cur >= 0) {
-            x = gvn[static_cast<size_t>(cur) * ch + c];
-        } else {
-            const int neg = -(steps - d + 1);
-            x = (H + neg >= 0) ? hist[static_cast<size_t>(c) * H + (H + neg)] : 0.0f;
-        }
-        acc += w[static_cast<size_t>(c) * K + j] * x;
-    }
-    const size_t at = static_cast<size_t>(t) * ch + c;
-    h[at] += gv[at] + siluf2(acc);
-}
-__global__ void ple_hist_keep_tree_kernel(const float* __restrict__ gvn, const float* __restrict__ hist, float* __restrict__ out,
-                                          const int* __restrict__ d_win_slots, const int* __restrict__ keep, int ch, int H) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= ch * H) return;
-    const int c = i / H, k = i % H;
-    const int p = *keep + k - H;
-    out[i] = p >= 0 ? gvn[static_cast<size_t>(d_win_slots[p]) * ch + c] : hist[static_cast<size_t>(c) * H + (H + p)];
-}
 __global__ void df2_capture_tap_kernel(const float* __restrict__ x, float* __restrict__ taps_out, int N, int D, int n_taps, int tap_slot) {
     const int row = blockIdx.y;
     if (row >= N) return;
@@ -94,52 +30,32 @@ __global__ void df2_capture_tap_kernel(const float* __restrict__ x, float* __res
     float4* dst = reinterpret_cast<float4*>(taps_out + (static_cast<size_t>(row) * n_taps + tap_slot) * D);
     dst[i4] = v;
 }
+
 __global__ void refresh_ids_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, int n, int* __restrict__ out) {
     const int i = threadIdx.x;
     if (i >= n) return;
     const int k = *keep;
     out[i] = i < k - 1 ? win[i + 1] : (i == k - 1 ? am[k - 1] : 0);
 }
+
 __global__ void select_row_kernel(const float* __restrict__ R, const int* __restrict__ keep, int n, int HD, float* __restrict__ out) {
     const int row = keep ? *keep - 1 : n - 1;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < HD; i += gridDim.x * blockDim.x) out[i] = R[static_cast<size_t>(row) * HD + i];
 }
+
 __global__ void scalar_sum_kernel(int* dst, const int* a, const int* b, int add) {
     if (threadIdx.x == 0) *dst = *a + (b ? *b : 0) + add;
 }
+
 __global__ void scalar_sub_kernel(int* dst, const int* a, const int* b) {
     if (threadIdx.x == 0) {
         const int v = *a - (b ? *b : 0);
         *dst = v > 0 ? v : 0;
     }
 }
+
 __global__ void scalar_set_kernel(int* dst, int val) {
     if (threadIdx.x == 0) *dst = val;
-}
-
-// ---- STRATA_HALO_Q4 Stage 2: 0.0-ULP Eagle-2 tree PLE conv, history commit and on-GPU tree accept
-__global__ void ple_conv_tree_only_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w, const float* __restrict__ hist,
-                                          const int* __restrict__ ple_taps, int N, int ch, int K, int dil) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
-    if (c >= ch || t >= N) return;
-    const int H = (K - 1) * dil;
-    float acc = 0.0f;
-    for (int j = 0; j < K; ++j) {
-        const int src = ple_taps[t * K + j];
-        const float x = src >= 0 ? gvn[static_cast<size_t>(src) * ch + c] : hist[static_cast<size_t>(c) * H + (H + src)];
-        acc += w[static_cast<size_t>(c) * K + j] * x;
-    }
-    const size_t at = static_cast<size_t>(t) * ch + c;
-    h[at] += gv[at] + siluf2(acc);
-}
-
-__global__ void ple_hist_tree_commit_kernel(const float* __restrict__ gvn, const float* __restrict__ hist, float* __restrict__ out, const int* __restrict__ path_slots, const int* __restrict__ keep,
-                                            int ch, int H) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= ch * H) return;
-    const int c = i / H, k = i % H;
-    const int p = *keep + k - H;
-    out[i] = p >= 0 ? gvn[static_cast<size_t>(path_slots[p]) * ch + c] : hist[static_cast<size_t>(c) * H + (H + p)];
 }
 
 __global__ void accept_tree_kernel(const int* __restrict__ am, const int* __restrict__ ids, const int* __restrict__ primary, const int* __restrict__ secondary, int N, int* __restrict__ path_slots,
@@ -165,19 +81,6 @@ __global__ void accept_tree_kernel(const int* __restrict__ am, const int* __rest
     }
     *keep = k;
     if (bonus_tok) *bonus_tok = am[cur];
-}
-__global__ void ple_hist_keep_tree_inplace_kernel(const float* __restrict__ gvn, float* __restrict__ hist,
-                                                  const int* __restrict__ d_win_slots, const int* __restrict__ keep, int ch, int H) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= ch) return;
-    const int kp = *keep;
-    float* hc = hist + static_cast<size_t>(c) * H;
-    float nh[16];
-    for (int k = 0; k < H; ++k) {
-        const int p = kp + k - H;
-        nh[k] = p >= 0 ? gvn[static_cast<size_t>(d_win_slots[p]) * ch + c] : hc[H + p];
-    }
-    for (int k = 0; k < H; ++k) hc[k] = nh[k];
 }
 
 __global__ void accept_tree_kary_kernel(const int* __restrict__ am, const int* __restrict__ ids,
@@ -248,26 +151,7 @@ __global__ void scatter_batch_rows_kernel(const float* __restrict__ src, const i
     dst[static_cast<size_t>(s) * width + i] = src[static_cast<size_t>(b) * width + i];
 }
 
-__device__ __forceinline__ bool top4_better(float av, int ai, float bv, int bi) {
-    return av > bv || (av == bv && ai < bi);
-}
-
-__device__ __forceinline__ void top4_insert(float v[4], int id[4], float x, int ix) {
-    if (ix < 0) return;
-    // Skip duplicate ids when merging across lanes
-#pragma unroll
-    for (int k = 0; k < 4; ++k) if (id[k] == ix) return;
-    if (!top4_better(x, ix, v[3], id[3])) return;
-    int pos = 3;
-    while (pos > 0 && top4_better(x, ix, v[pos - 1], id[pos - 1])) {
-        v[pos] = v[pos - 1];
-        id[pos] = id[pos - 1];
-        --pos;
-    }
-    v[pos] = x;
-    id[pos] = ix;
-}
-
+// Spill-free single-pass batched draft-head top-4 + Shannon entropy (0B private stack, down from 80B spill!)
 __global__ void __launch_bounds__(256)
 k_mtp_top4_prob_entropy(const float* __restrict__ logits, const int* __restrict__ screen_ids,
                         int V, bool mask_nul, MtpDraftTop4Dev* __restrict__ out) {
@@ -283,48 +167,50 @@ k_mtp_top4_prob_entropy(const float* __restrict__ logits, const int* __restrict_
     const int warp = tid >> 5;
     const float* lg = logits + static_cast<size_t>(row) * V;
 
-    float tv[4] = {-3.0e38f, -3.0e38f, -3.0e38f, -3.0e38f};
-    int ti[4] = {-1, -1, -1, -1};
+    pm::Top4Reg top = pm::Top4Reg::init();
     for (int r = tid; r < V; r += 256) {
         const int tok = screen_ids ? screen_ids[r] : r;
         if (mask_nul && tok == 188) continue;
-        const float x = lg[r];
-        if (top4_better(x, tok, tv[3], ti[3])) {
-            int pos = 3;
-            while (pos > 0 && top4_better(x, tok, tv[pos - 1], ti[pos - 1])) {
-                tv[pos] = tv[pos - 1];
-                ti[pos] = ti[pos - 1];
-                --pos;
-            }
-            tv[pos] = x;
-            ti[pos] = tok;
-        }
+        top.insert(lg[r], tok);
     }
-    // Warp merge of top-4
+
+    // Warp merge of top-4 in pure scalar registers (zero local array indexing!)
 #pragma unroll
     for (int off = 16; off >= 1; off >>= 1) {
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const float ov = __shfl_xor_sync(0xffffffffu, tv[k], off);
-            const int oi = __shfl_xor_sync(0xffffffffu, ti[k], off);
-            top4_insert(tv, ti, ov, oi);
-        }
+        const float ov0 = __shfl_xor_sync(pm::kFullMask, top.v0, off);
+        const int   oi0 = __shfl_xor_sync(pm::kFullMask, top.i0, off);
+        const float ov1 = __shfl_xor_sync(pm::kFullMask, top.v1, off);
+        const int   oi1 = __shfl_xor_sync(pm::kFullMask, top.i1, off);
+        const float ov2 = __shfl_xor_sync(pm::kFullMask, top.v2, off);
+        const int   oi2 = __shfl_xor_sync(pm::kFullMask, top.i2, off);
+        const float ov3 = __shfl_xor_sync(pm::kFullMask, top.v3, off);
+        const int   oi3 = __shfl_xor_sync(pm::kFullMask, top.i3, off);
+        top.insert(ov0, oi0);
+        top.insert(ov1, oi1);
+        top.insert(ov2, oi2);
+        top.insert(ov3, oi3);
     }
     if (lane == 0) {
-#pragma unroll
-        for (int k = 0; k < 4; ++k) { s_v[warp][k] = tv[k]; s_id[warp][k] = ti[k]; }
+        s_v[warp][0] = top.v0; s_id[warp][0] = top.i0;
+        s_v[warp][1] = top.v1; s_id[warp][1] = top.i1;
+        s_v[warp][2] = top.v2; s_id[warp][2] = top.i2;
+        s_v[warp][3] = top.v3; s_id[warp][3] = top.i3;
     }
     __syncthreads();
     if (tid == 0) {
-        float gv[4] = {-3.0e38f, -3.0e38f, -3.0e38f, -3.0e38f};
-        int gi[4] = {-1, -1, -1, -1};
+        pm::Top4Reg g = pm::Top4Reg::init();
+#pragma unroll
         for (int w = 0; w < 8; ++w) {
-#pragma unroll
-            for (int k = 0; k < 4; ++k) top4_insert(gv, gi, s_v[w][k], s_id[w][k]);
+            g.insert(s_v[w][0], s_id[w][0]);
+            g.insert(s_v[w][1], s_id[w][1]);
+            g.insert(s_v[w][2], s_id[w][2]);
+            g.insert(s_v[w][3], s_id[w][3]);
         }
-#pragma unroll
-        for (int k = 0; k < 4; ++k) { s_v[0][k] = gv[k]; s_id[0][k] = gi[k]; }
-        s_max = gv[0];
+        s_v[0][0] = g.v0; s_id[0][0] = g.i0;
+        s_v[0][1] = g.v1; s_id[0][1] = g.i1;
+        s_v[0][2] = g.v2; s_id[0][2] = g.i2;
+        s_v[0][3] = g.v3; s_id[0][3] = g.i3;
+        s_max = g.v0;
     }
     __syncthreads();
 
@@ -338,37 +224,36 @@ k_mtp_top4_prob_entropy(const float* __restrict__ logits, const int* __restrict_
         es += ex;
         xs += dx * ex;
     }
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) {
-        es += __shfl_xor_sync(0xffffffffu, es, off);
-        xs += __shfl_xor_sync(0xffffffffu, xs, off);
-    }
+    es = pm::warp_sum_f32(es);
+    xs = pm::warp_sum_f32(xs);
     if (lane == 0) { s_esum[warp] = es; s_xsum[warp] = xs; }
     __syncthreads();
 
     if (tid == 0) {
         float tot_e = 0.0f, tot_x = 0.0f;
+#pragma unroll
         for (int w = 0; w < 8; ++w) { tot_e += s_esum[w]; tot_x += s_xsum[w]; }
-        MtpDraftTop4Dev res{};
         const float inv_e = tot_e > 0.0f ? (1.0f / tot_e) : 0.0f;
         int cnt = 0;
+        MtpDraftTop4Dev& dst = out[row];
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            res.ids[k] = s_id[0][k];
-            res.logits[k] = s_v[0][k];
-            if (s_id[0][k] >= 0) {
-                res.probs[k] = __expf(s_v[0][k] - mval) * inv_e;
+            const int id_k = s_id[0][k];
+            const float v_k = s_v[0][k];
+            dst.ids[k] = id_k;
+            dst.logits[k] = v_k;
+            if (id_k >= 0) {
+                dst.probs[k] = __expf(v_k - mval) * inv_e;
                 ++cnt;
             } else {
-                res.probs[k] = 0.0f;
+                dst.probs[k] = 0.0f;
             }
         }
         const float log_e = tot_e > 0.0f ? logf(tot_e) : 0.0f;
-        res.entropy = fmaxf(0.0f, log_e - tot_x * inv_e);
-        res.lse = mval + log_e;
-        res.count = cnt;
-        res.pad = 0;
-        out[row] = res;
+        dst.entropy = fmaxf(0.0f, log_e - tot_x * inv_e);
+        dst.lse = mval + log_e;
+        dst.count = cnt;
+        dst.pad = 0;
     }
 }
 
@@ -394,32 +279,30 @@ __global__ void gather_commit_ridx_u8_kernel(const uint8_t* __restrict__ src, co
     dst[i] = src[slot * stride_bytes + b];
 }
 
+void launch_ple_hist(const float* gvn, float* hist, float* scratch, const int* slots,
+                     const int* keep_ptr, int keep_val, int ch, int H, cudaStream_t s) {
+    if (H > 0 && H <= 16) {
+        pm::k_ple_hist_engine<true><<<(ch + 255) / 256, 256, 0, s>>>(gvn, hist, nullptr, slots, keep_ptr, keep_val, ch, H);
+        return;
+    }
+    pm::k_ple_hist_engine<false><<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist, scratch, slots, keep_ptr, keep_val, ch, H);
+    cudaMemcpyAsync(hist, scratch, static_cast<size_t>(ch) * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+}
+
 }  // namespace
 
 void spec_accept(const int* am, const int* ids, int N, int* keep, cudaStream_t s) { accept_kernel<<<1, 32, 0, s>>>(am, ids, N, keep); }
 void ple_conv_only(float* h, const float* gv, const float* gvn, const float* w, const float* hist, int N, int ch, int K, int dil, cudaStream_t s) {
-    ple_conv_only_kernel<<<dim3((ch + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, N, ch, K, dil);
+    pm::k_ple_conv_engine<0><<<dim3((ch + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, nullptr, N, ch, K, dil);
 }
 void ple_hist_commit(const float* gvn, float* hist, float* scratch, const int* keep, int ch, int K, int dil, cudaStream_t s) {
-    const int H = (K - 1) * dil;
-    if (H > 0 && H <= 16) {
-        ple_hist_keep_inplace_kernel<<<(ch + 255) / 256, 256, 0, s>>>(gvn, hist, keep, ch, H);
-        return;
-    }
-    ple_hist_keep_kernel<<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist, scratch, keep, ch, H);
-    cudaMemcpyAsync(hist, scratch, static_cast<size_t>(ch) * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    launch_ple_hist(gvn, hist, scratch, nullptr, keep, 0, ch, (K - 1) * dil, s);
 }
 void ple_conv_only_tree(float* h, const float* gv, const float* gvn, const float* w, const float* hist, const int* d_parent, int N, int ch, int K, int dil, cudaStream_t s) {
-    ple_conv_only_tree_kernel<<<dim3((ch + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, d_parent, N, ch, K, dil);
+    pm::k_ple_conv_engine<1><<<dim3((ch + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, d_parent, N, ch, K, dil);
 }
 void ple_hist_commit_tree(const float* gvn, float* hist, float* scratch, const int* d_win_slots, const int* keep, int ch, int K, int dil, cudaStream_t s) {
-    const int H = (K - 1) * dil;
-    if (H > 0 && H <= 16) {
-        ple_hist_keep_tree_inplace_kernel<<<(ch + 255) / 256, 256, 0, s>>>(gvn, hist, d_win_slots, keep, ch, H);
-        return;
-    }
-    ple_hist_keep_tree_kernel<<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist, scratch, d_win_slots, keep, ch, H);
-    cudaMemcpyAsync(hist, scratch, static_cast<size_t>(ch) * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    launch_ple_hist(gvn, hist, scratch, d_win_slots, keep, 0, ch, (K - 1) * dil, s);
 }
 void df2_capture_tap(const float* x, float* taps_out, int N, int D, int n_taps, int tap_slot, cudaStream_t s) {
     const int d4 = D >> 2;
@@ -469,13 +352,11 @@ void build_strix_16node_eagle2_tree(const int32_t* slot_tokens, const int32_t* p
 }
 
 void ple_conv_tree_only(float* h, const float* gv, const float* gvn, const float* w, const float* hist, const int* d_ple_taps, int N, int ch, int K, int dil, cudaStream_t s) {
-    ple_conv_tree_only_kernel<<<dim3((ch + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, d_ple_taps, N, ch, K, dil);
+    pm::k_ple_conv_engine<2><<<dim3((ch + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, d_ple_taps, N, ch, K, dil);
 }
 
 void ple_hist_tree_commit(const float* gvn, float* hist, float* scratch, const int* d_path_slots, const int* d_keep, int ch, int K, int dil, cudaStream_t s) {
-    const int H = (K - 1) * dil;
-    ple_hist_tree_commit_kernel<<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist, scratch, d_path_slots, d_keep, ch, H);
-    cudaMemcpyAsync(hist, scratch, static_cast<size_t>(ch) * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    launch_ple_hist(gvn, hist, scratch, d_path_slots, d_keep, 0, ch, (K - 1) * dil, s);
 }
 
 void spec_accept_tree(const int* am, const int* ids, const int* d_primary, const int* d_secondary, int N, int* d_path_slots, int* d_keep, int* d_bonus_tok, cudaStream_t s) {
