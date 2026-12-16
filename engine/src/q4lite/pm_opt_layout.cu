@@ -3,6 +3,7 @@
 //   2. Exact Lossless Cauchy-Schwarz lm_head pruning pipeline (N = 1 greedy / top_k <= 64, 0 host syncs, 0 spills)
 #include "q4_opt_layout.hpp"
 #include "q4_hc.hpp"
+#include "q4_lmhead_fused.cuh"
 #include "q4/mem_pool.hpp"
 #include "strata/kernels/pm/quant_gemv_engine.cuh"
 
@@ -298,68 +299,6 @@ k_cs_pick_seeds(const float* __restrict__ d_blk_val,
     }
 }
 
-template <bool IS_T16>
-__device__ __forceinline__ float cs_exact_row_dot_f32(const uint8_t* __restrict__ W, int total_rows, int D,
-                                                      int row, const float* __restrict__ x, int lane) {
-    const int nsb = D >> 8;
-    const int g = lane >> 3;
-    float acc = 0.0f;
-    if constexpr (!IS_T16) {
-        const int idx0 = lane * 8;
-        const uint8_t* wr = W + static_cast<size_t>(row) * nsb * 262;
-#pragma unroll 1
-        for (int sb = 0; sb < nsb; ++sb) {
-            const uint8_t* sbp = wr + static_cast<size_t>(sb) * 262;
-            const float eff = pm::ld_sb_eff_nt<true>(sbp, g);
-            uint32_t w0, w1;
-            pm::unpack8<8, true>(sbp, lane, nullptr, w0, w1);
-            const float4 xa = *reinterpret_cast<const float4*>(x + sb * 256 + idx0);
-            const float4 xb = *reinterpret_cast<const float4*>(x + sb * 256 + idx0 + 4);
-            float s = 0.0f;
-            s = fmaf(static_cast<float>(static_cast<int8_t>(w0 & 0xFFu)), xa.x, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu)), xa.y, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu)), xa.z, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu)), xa.w, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>(w1 & 0xFFu)), xb.x, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu)), xb.y, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu)), xb.z, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu)), xb.w, s);
-            acc = fmaf(eff, s, acc);
-        }
-    } else {
-        const int kt = D >> 6;
-        const int tm = row >> 4;
-        const int r = row & 15;
-        const int s_sub = (lane >> 1) & 3;
-        const int h8 = lane & 1;
-        const uint16_t* scales = reinterpret_cast<const uint16_t*>(W);
-        const uint8_t* weights = W + pm::s8k_t16_weights_offset(total_rows, D);
-#pragma unroll 1
-        for (int sb = 0; sb < nsb; ++sb) {
-            const int tk = sb * 4 + g;
-            const size_t tidx = static_cast<size_t>(tm) * kt + tk;
-            const float eff = __half2float(__ushort_as_half(
-                pm::ld_u16_a2<true>(reinterpret_cast<const uint8_t*>(scales + tidx * 16 + r))));
-            const uint2 w01 = pm::ld_u2<true>(reinterpret_cast<const uint2*>(
-                weights + tidx * 1024 + static_cast<size_t>(s_sub) * 256 + r * 16 + h8 * 8));
-            const int xoff = tk * 64 + s_sub * 16 + h8 * 8;
-            const float4 xa = *reinterpret_cast<const float4*>(x + xoff);
-            const float4 xb = *reinterpret_cast<const float4*>(x + xoff + 4);
-            float s = 0.0f;
-            s = fmaf(static_cast<float>(static_cast<int8_t>(w01.x & 0xFFu)), xa.x, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w01.x >> 8) & 0xFFu)), xa.y, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w01.x >> 16) & 0xFFu)), xa.z, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w01.x >> 24) & 0xFFu)), xa.w, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>(w01.y & 0xFFu)), xb.x, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w01.y >> 8) & 0xFFu)), xb.y, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w01.y >> 16) & 0xFFu)), xb.z, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w01.y >> 24) & 0xFFu)), xb.w, s);
-            acc = fmaf(eff, s, acc);
-        }
-    }
-    return pm::warp_sum_dpp(acc);
-}
-
 // Persistent warp-per-row exact S8_K / S8_K_T16 scorer (used for both seeds and surviving rows, 0 CPU syncs).
 template <bool IS_T16, bool SCATTER_OUT>
 __global__ void __launch_bounds__(128)
@@ -374,7 +313,7 @@ k_cs_score_rows_exact(const uint8_t* __restrict__ W, int total_rows, int D,
     for (int idx = warp_gid; idx < count; idx += total_warps) {
         const int row = row_ids[idx];
         if (row < 0 || row >= total_rows) continue;
-        const float val = cs_exact_row_dot_f32<IS_T16>(W, total_rows, D, row, x, lane);
+        const float val = fused_detail::cs_exact_row_dot_f32<IS_T16>(W, total_rows, D, row, x, lane);
         if (lane == 0) {
             if constexpr (SCATTER_OUT) out[row] = val;
             else out[idx] = val;
@@ -690,6 +629,237 @@ void lm_head_cs_forward(const LmHeadCsWs& ws,
     } else {
         k_cs_score_rows_exact<false, true><<<64, 128, 0, s>>>(W_head, V, D, ws.d_surv_ids, ws.d_meta_i + 1, x_rot, out_lg);
     }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Fused lm_head + Stage-1 Top-K / Argmax Epilogue Launchers (Part A A3)
+// ------------------------------------------------------------------------------------------------
+
+bool lm_head_fused_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("STRATA_LM_HEAD_FUSED");
+        if (!e || !e[0]) return true;
+        return e[0] != '0' && e[0] != 'f' && e[0] != 'F' && e[0] != 'n' && e[0] != 'N';
+    }();
+    return on;
+}
+
+void lm_head_stage2_argmax(const float* blk_val, const int32_t* blk_idx,
+                           int N, int32_t* d_argmax, cudaStream_t s,
+                           int nb, int stride) {
+    if (!blk_val || !blk_idx || !d_argmax || N <= 0 || nb <= 0 || nb > kLmHeadFusedNb || stride <= 0) return;
+    fused_detail::k_lmhead_stage2_argmax<<<static_cast<unsigned>(N), 64, 0, s>>>(
+        blk_val, blk_idx, nb, stride, d_argmax);
+}
+
+bool lm_head_s8t16_fused_stage1(const uint8_t* W, int rows, int V, int D,
+                                const float* x_rot, int N, int top_k,
+                                float* blk_val, int32_t* blk_idx,
+                                int32_t* d_argmax, int32_t* d_fin,
+                                bool use_q8, cudaStream_t s,
+                                int total_rows,
+                                strata::ling32::gpu::Q8Blk* q8_scratch) {
+    if (!lm_head_fused_enabled()) return false;
+    if (!W || !x_rot || !blk_val || !blk_idx) return false;
+    if (rows <= 0 || V <= 0 || V > rows || (rows & 15) != 0 || (D & 255) != 0) return false;
+    if (N <= 0 || N > kLmHeadFusedMaxN || top_k < 1 || top_k > kLmHeadFusedMaxK) return false;
+
+    const int tot = (total_rows > 0) ? total_rows : rows;
+    const int m_tiles = rows >> 4;
+    const unsigned nb_active = static_cast<unsigned>(std::min(fused_detail::kFusedActiveCtas, std::max(1, m_tiles)));
+
+    strata::ling32::gpu::Q8Blk* q8buf = q8_scratch ? q8_scratch : halo_dense_q8_buf();
+    const bool q8_ok = use_q8 && q8buf != nullptr &&
+                       (q8_scratch != nullptr || (N <= kLmHeadFusedMaxN && N * (D >> 6) <= halo_dense_q8_cap()));
+
+    if (q8_ok) {
+        strata::ling32::gpu::quant_q8(x_rot, q8buf, N, D, false, s);
+        const auto* xq = reinterpret_cast<const pm::Q8Block64*>(q8buf);
+        if (top_k == 1) {
+            if (N == 1) {
+                fused_detail::k_lmhead_s8t16_q8_argmax<1, false><<<dim3(nb_active, 1u), 128, 0, s>>>(
+                    W, rows, tot, V, D, xq, 1, blk_val, blk_idx, d_fin, kLmHeadFusedMaxK);
+            } else if (N == 2) {
+                fused_detail::k_lmhead_s8t16_q8_argmax<2, false><<<dim3(nb_active, 1u), 128, 0, s>>>(
+                    W, rows, tot, V, D, xq, 2, blk_val, blk_idx, d_fin, kLmHeadFusedMaxK);
+            } else if (N <= 4) {
+                fused_detail::k_lmhead_s8t16_q8_argmax<4, false><<<dim3(nb_active, 1u), 128, 0, s>>>(
+                    W, rows, tot, V, D, xq, N, blk_val, blk_idx, d_fin, kLmHeadFusedMaxK);
+            } else {
+#if defined(STRATA_WMMA_GFX11)
+                // Single weight pass for ALL N = 5..16 at 58 VGPR (2.1 KiB LDS, 15.58 TOPS INT8 WMMA)
+                fused_detail::k_lmhead_s8t16_wmma_fused<true, false><<<dim3(nb_active, 1u), 128, 0, s>>>(
+                    W, rows, tot, V, D, xq, nullptr, nullptr, N, 1, blk_val, blk_idx, d_fin, kLmHeadFusedMaxK);
+#else
+                fused_detail::k_lmhead_s8t16_q8_argmax<4, false><<<dim3(nb_active, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(
+                    W, rows, tot, V, D, xq, N, blk_val, blk_idx, d_fin, kLmHeadFusedMaxK);
+#endif
+            }
+            if (d_argmax) {
+                lm_head_stage2_argmax(blk_val, blk_idx, N, d_argmax, s, kLmHeadFusedNb, kLmHeadFusedMaxK);
+            }
+        } else {
+            if (N == 1) {
+                fused_detail::k_lmhead_s8t16_q8_topk<1, false><<<dim3(nb_active, 1u), 128, 0, s>>>(
+                    W, rows, tot, V, D, xq, 1, top_k, blk_val, blk_idx, d_fin);
+            } else if (N == 2) {
+                fused_detail::k_lmhead_s8t16_q8_topk<2, false><<<dim3(nb_active, 1u), 128, 0, s>>>(
+                    W, rows, tot, V, D, xq, 2, top_k, blk_val, blk_idx, d_fin);
+            } else if (N <= 4) {
+                fused_detail::k_lmhead_s8t16_q8_topk<4, false><<<dim3(nb_active, 1u), 128, 0, s>>>(
+                    W, rows, tot, V, D, xq, N, top_k, blk_val, blk_idx, d_fin);
+            } else {
+#if defined(STRATA_WMMA_GFX11)
+                // Single weight pass for ALL N = 5..16 at 68 VGPR (14.4 KiB LDS -> 4 CTAs/CU, 0 spills)
+                fused_detail::k_lmhead_s8t16_wmma_fused<true, true><<<dim3(nb_active, 1u), 128, 0, s>>>(
+                    W, rows, tot, V, D, xq, nullptr, nullptr, N, top_k, blk_val, blk_idx, d_fin, kLmHeadFusedMaxK);
+#else
+                fused_detail::k_lmhead_s8t16_q8_topk<4, false><<<dim3(nb_active, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(
+                    W, rows, tot, V, D, xq, N, top_k, blk_val, blk_idx, d_fin);
+#endif
+            }
+        }
+        return true;
+    }
+
+    // Exact FP32-activation S8_K_T16 fused path (STRATA_HALO_Q4_EXACT=1 or Q8 scratch unavailable)
+    if (top_k == 1) {
+        if (N == 1) {
+            fused_detail::k_lmhead_s8t16_f32_fused<1, false><<<dim3(nb_active, 1u), 128, 0, s>>>(
+                W, rows, tot, V, D, x_rot, 1, 1, blk_val, blk_idx, d_fin, kLmHeadFusedMaxK);
+        } else {
+            fused_detail::k_lmhead_s8t16_f32_fused<4, false><<<dim3(nb_active, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(
+                W, rows, tot, V, D, x_rot, N, 1, blk_val, blk_idx, d_fin, kLmHeadFusedMaxK);
+        }
+        if (d_argmax) {
+            lm_head_stage2_argmax(blk_val, blk_idx, N, d_argmax, s, kLmHeadFusedNb, kLmHeadFusedMaxK);
+        }
+    } else {
+        if (N == 1) {
+            fused_detail::k_lmhead_s8t16_f32_fused<1, true><<<dim3(nb_active, 1u), 128, 0, s>>>(
+                W, rows, tot, V, D, x_rot, 1, top_k, blk_val, blk_idx, d_fin, kLmHeadFusedMaxK);
+        } else {
+            fused_detail::k_lmhead_s8t16_f32_fused<4, true><<<dim3(nb_active, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(
+                W, rows, tot, V, D, x_rot, N, top_k, blk_val, blk_idx, d_fin, kLmHeadFusedMaxK);
+        }
+    }
+    return true;
+}
+
+bool lm_head_s8t16_i8_wmma_fused_stage1(const uint8_t* W, int rows, int V, int D,
+                                        const int8_t* x1, const float* xs, int N, int top_k,
+                                        float* blk_val, int32_t* blk_idx,
+                                        int32_t* d_argmax, int32_t* d_fin,
+                                        cudaStream_t s, int total_rows) {
+#if defined(STRATA_WMMA_GFX11)
+    if (!lm_head_fused_enabled()) return false;
+    if (!W || !x1 || !xs || !blk_val || !blk_idx) return false;
+    if (rows <= 0 || V <= 0 || V > rows || (rows & 15) != 0 || (D & 255) != 0) return false;
+    if (N <= 0 || N > kLmHeadFusedMaxN || top_k < 1 || top_k > kLmHeadFusedMaxK) return false;
+
+    const int tot = (total_rows > 0) ? total_rows : rows;
+    const int m_tiles = rows >> 4;
+    const unsigned nb_active = static_cast<unsigned>(std::min(fused_detail::kFusedActiveCtas, std::max(1, m_tiles)));
+
+    if (top_k == 1) {
+        fused_detail::k_lmhead_s8t16_wmma_fused<false, false><<<dim3(nb_active, 1u), 128, 0, s>>>(
+            W, rows, tot, V, D, nullptr, x1, xs, N, 1, blk_val, blk_idx, d_fin, kLmHeadFusedMaxK);
+        if (d_argmax) {
+            lm_head_stage2_argmax(blk_val, blk_idx, N, d_argmax, s, kLmHeadFusedNb, kLmHeadFusedMaxK);
+        }
+    } else {
+        fused_detail::k_lmhead_s8t16_wmma_fused<false, true><<<dim3(nb_active, 1u), 128, 0, s>>>(
+            W, rows, tot, V, D, nullptr, x1, xs, N, top_k, blk_val, blk_idx, d_fin, kLmHeadFusedMaxK);
+    }
+    return true;
+#else
+    (void)W; (void)rows; (void)V; (void)D; (void)x1; (void)xs; (void)N; (void)top_k;
+    (void)blk_val; (void)blk_idx; (void)d_argmax; (void)d_fin; (void)s; (void)total_rows;
+    return false;
+#endif
+}
+
+bool lm_head_cs_fused_stage1(const LmHeadCsWs& ws,
+                             const uint8_t* W_head, int head_code, int V, int D,
+                             const uint8_t* proxy_base, uint32_t scales_off, uint32_t weights_off,
+                             const uint16_t* err_norms_fp16,
+                             const float* x_rot, int top_k,
+                             const int32_t* opt_seed_ids, int opt_seed_n,
+                             float* blk_val, int32_t* blk_idx,
+                             int32_t* d_argmax, int32_t* d_fin,
+                             cudaStream_t s, int total_rows) {
+    if (!lm_head_fused_enabled() || !lm_head_cs_enabled()) return false;
+    if (!ws.slab || !W_head || !proxy_base || !err_norms_fp16 || !x_rot) return false;
+    if (V <= 0 || V > ws.vocab || (D & 255) != 0) return false;
+    if (top_k < 1 || top_k > kLmHeadFusedMaxK) return false;
+    if (head_code != 8 && head_code != pm::kCodeS8KT16) return false;
+
+    const bool use_ws_scratch_argmax = (top_k == 1 && !blk_val && !blk_idx && d_argmax != nullptr);
+    if (!use_ws_scratch_argmax && (!blk_val || !blk_idx)) return false;
+
+    const int tot = (total_rows > 0) ? total_rows : V;
+    const int k_req = std::clamp(top_k, 1, kLmHeadFusedMaxK);
+    const int s_coarse = std::min(std::max(k_req, 16), 64);
+    const unsigned n_blocks = static_cast<unsigned>((V + 63) / 64);
+    const uint16_t* proxy_scales = reinterpret_cast<const uint16_t*>(proxy_base + scales_off);
+    const uint8_t* proxy_weights = proxy_base + weights_off;
+    const bool is_t16 = (head_code == pm::kCodeS8KT16);
+
+    // 1. Compute ||x||_2 and zero device counters
+    k_cs_xnorm_init<<<1, 256, 0, s>>>(x_rot, D, ws.d_meta_f, ws.d_meta_i);
+
+    // 2. Stream Q4_G256 proxy + FP16 error norms -> d_ub[V] and block top-2 (out_lg = nullptr: NEVER touches I.lg!)
+    k_cs_proxy_scan<<<n_blocks, 128, 0, s>>>(
+        proxy_scales, proxy_weights, err_norms_fp16, V, D, x_rot, ws.d_meta_f,
+        ws.d_ub, nullptr, ws.d_blk_val, ws.d_blk_id);
+
+    // 3. Select <= 64 coarse top candidates + <= 32 deduplicated active adaptive-vocab seed IDs
+    k_cs_pick_seeds<<<1, 256, 0, s>>>(
+        ws.d_blk_val, ws.d_blk_id, static_cast<int>(n_blocks) * 2,
+        opt_seed_ids, opt_seed_n, V, s_coarse, k_req, ws.d_seed_ids, ws.d_meta_i);
+
+    // 4. Score exact S8_K / S8_K_T16 on the <= 96 seed rows and compute exact lower-bound threshold tau_K
+    if (is_t16) {
+        k_cs_score_rows_exact<true, false><<<24, 128, 0, s>>>(W_head, tot, D, ws.d_seed_ids, ws.d_meta_i, x_rot, ws.d_seed_scores);
+    } else {
+        k_cs_score_rows_exact<false, false><<<24, 128, 0, s>>>(W_head, tot, D, ws.d_seed_ids, ws.d_meta_i, x_rot, ws.d_seed_scores);
+    }
+    k_cs_compute_tau<<<1, 32, 0, s>>>(ws.d_seed_scores, ws.d_meta_i, k_req, ws.d_meta_f);
+
+    // 5. Compact surviving rows (ub[i] >= tau_K) via Wave32 ballot
+    k_cs_compact_survivors<<<static_cast<unsigned>((V + 255) / 256), 256, 0, s>>>(
+        ws.d_ub, V, ws.d_meta_f, ws.d_surv_ids, ws.d_meta_i);
+
+    // 6. Fused exact survivor scoring directly into Stage-1 Top-K / Argmax (zero I.lg scatter, zero I.lg read!)
+    if (top_k == 1) {
+        float* dst_v = use_ws_scratch_argmax ? ws.d_blk_val : blk_val;
+        int32_t* dst_i = use_ws_scratch_argmax ? ws.d_blk_id : blk_idx;
+        const int out_nb = use_ws_scratch_argmax
+                               ? std::min(fused_detail::kFusedActiveCtas, std::max(1, ws.max_blocks * 2))
+                               : kLmHeadFusedNb;
+        const unsigned nb_active = static_cast<unsigned>(std::min(fused_detail::kFusedActiveCtas, out_nb));
+        const int out_stride = use_ws_scratch_argmax ? 1 : kLmHeadFusedMaxK;
+        if (is_t16) {
+            fused_detail::k_cs_score_survivors_fused<true, false><<<nb_active, 128, 0, s>>>(
+                W_head, V, tot, D, ws.d_surv_ids, ws.d_meta_i + 1, x_rot, 1, dst_v, dst_i, d_fin, out_nb, out_stride);
+        } else {
+            fused_detail::k_cs_score_survivors_fused<false, false><<<nb_active, 128, 0, s>>>(
+                W_head, V, tot, D, ws.d_surv_ids, ws.d_meta_i + 1, x_rot, 1, dst_v, dst_i, d_fin, out_nb, out_stride);
+        }
+        if (d_argmax) {
+            lm_head_stage2_argmax(dst_v, dst_i, 1, d_argmax, s, out_nb, out_stride);
+        }
+    } else {
+        const unsigned nb_active = static_cast<unsigned>(fused_detail::kFusedActiveCtas);
+        if (is_t16) {
+            fused_detail::k_cs_score_survivors_fused<true, true><<<nb_active, 128, 0, s>>>(
+                W_head, V, tot, D, ws.d_surv_ids, ws.d_meta_i + 1, x_rot, k_req, blk_val, blk_idx, d_fin, kLmHeadFusedNb, kLmHeadFusedMaxK);
+        } else {
+            fused_detail::k_cs_score_survivors_fused<false, true><<<nb_active, 128, 0, s>>>(
+                W_head, V, tot, D, ws.d_surv_ids, ws.d_meta_i + 1, x_rot, k_req, blk_val, blk_idx, d_fin, kLmHeadFusedNb, kLmHeadFusedMaxK);
+        }
+    }
+    return true;
 }
 
 }  // namespace strata::q4lite::gpu
