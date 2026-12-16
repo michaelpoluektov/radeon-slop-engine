@@ -294,9 +294,19 @@ k_route_grouped(const int* __restrict__ idx, int P, int E, int* perm,
         }
     }
     __syncthreads();
-    for (int p = tid; p < P; p += 256) {
-        const int e = idx[p];
-        perm[exp_start[e] + atomicAdd(&cur[e], 1)] = p;
+    // Deterministic strictly-ascending scatter (reuses cur[256] as LDS chunk buffer, 0 atomics -> 100% repeatable perm[]).
+    int* s_idx = cur;
+    int out_pos = my_start;
+    for (int base = 0; base < P; base += 256) {
+        const int n_ch = min(256, P - base);
+        if (tid < n_ch) s_idx[tid] = idx[base + tid];
+        __syncthreads();
+        if (tid < E && my_cnt > 0) {
+            for (int j = 0; j < n_ch; ++j) {
+                if (s_idx[j] == tid) perm[out_pos++] = base + j;
+            }
+        }
+        __syncthreads();
     }
 }
 

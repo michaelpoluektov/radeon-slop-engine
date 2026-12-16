@@ -257,6 +257,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                 sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
                 sp.post_temp = solo_fsm.post_temp; sp.think_start_id = solo_fsm.think_start_id; sp.think_end_id = solo_fsm.think_end_id; sp.in_think = solo_fsm.in_think ? 1 : 0;
                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
+                set_spec_stop_tokens(spec.get(), cfg.eos, {});
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
                     !spec->decode(s.tok, made, limit, sp, rng,
                                   [&](int t) {
@@ -858,6 +859,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                         const size_t fed_tok_idx = s.tok.size() - 1;
                         const int pos_base = E.pos();
                         const int made_before = made;
+                        set_spec_stop_tokens(spec.get(), cfg.eos, s.stop_ids);
                         const double ts0 = now_s();
                         const bool start_ok = spec->start(seed_ptr, seed_n, seed_off, next, err);
                         const double ts1 = now_s();

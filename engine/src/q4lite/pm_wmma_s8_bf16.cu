@@ -66,10 +66,10 @@ k_split_act_i8_s1(const float* __restrict__ x, size_t n_groups, int8_t* __restri
 #pragma unroll
     for (int off = 8; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(pm::kFullMask, am, off));
     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-    const uint32_t h = (static_cast<uint32_t>(static_cast<int>(rintf(v.x * inv))) & 0xFFu) |
-                       ((static_cast<uint32_t>(static_cast<int>(rintf(v.y * inv))) & 0xFFu) << 8) |
-                       ((static_cast<uint32_t>(static_cast<int>(rintf(v.z * inv))) & 0xFFu) << 16) |
-                       ((static_cast<uint32_t>(static_cast<int>(rintf(v.w * inv))) & 0xFFu) << 24);
+    const uint32_t h = (static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.x * inv)))) & 0xFFu) |
+                       ((static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.y * inv)))) & 0xFFu) << 8) |
+                       ((static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.z * inv)))) & 0xFFu) << 16) |
+                       ((static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.w * inv)))) & 0xFFu) << 24);
     reinterpret_cast<uint32_t*>(q1 + gi * 64)[sub] = h;
     if (sub == 0) sc_out[gi] = am / 127.0f;
 }
@@ -96,10 +96,10 @@ k_fwht_split_i8_s1(const void* __restrict__ x_in, size_t n128, int8_t* __restric
 #pragma unroll
     for (int off = 8; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(pm::kFullMask, am, off));
     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-    const uint32_t h = (static_cast<uint32_t>(static_cast<int>(rintf(v[0] * inv))) & 0xFFu) |
-                       ((static_cast<uint32_t>(static_cast<int>(rintf(v[1] * inv))) & 0xFFu) << 8) |
-                       ((static_cast<uint32_t>(static_cast<int>(rintf(v[2] * inv))) & 0xFFu) << 16) |
-                       ((static_cast<uint32_t>(static_cast<int>(rintf(v[3] * inv))) & 0xFFu) << 24);
+    const uint32_t h = (static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v[0] * inv)))) & 0xFFu) |
+                       ((static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v[1] * inv)))) & 0xFFu) << 8) |
+                       ((static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v[2] * inv)))) & 0xFFu) << 16) |
+                       ((static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v[3] * inv)))) & 0xFFu) << 24);
     *reinterpret_cast<uint32_t*>(q1 + blk * 128 + lane * 4) = h;
     if ((lane & 15) == 0) sc_out[blk * 2 + (lane >> 4)] = am / 127.0f;
 }

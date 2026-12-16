@@ -225,6 +225,7 @@ public:
     const LookupCfg& lookup() const { return lk_; }
     void set_dynamic(const DynamicMtpCfg& cfg);
     const DynamicMtpCfg& dynamic_cfg() const { return dcfg_; }
+    void set_stop_tokens(const int* ids, int n);  // stops drafting children past any stop/EOS token (prevents post-EOS GDN/KV over-commit)
 private:
     struct Scratch;
     Q4Engine& eng_;

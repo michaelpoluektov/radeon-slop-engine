@@ -120,13 +120,25 @@ inline void emit_spec_stats(int slot, const SpecStats& sstats) noexcept {
         tried_sum += sstats.tried[j];
         acc_sum += sstats.accepted[j];
     }
-    tried_sum += sstats.ext_drafted;
-    acc_sum += sstats.ext_accepted;
     const double avg_n = sstats.rounds > 0 ? static_cast<double>(sstats.width_sum) / static_cast<double>(sstats.rounds) : 0.0;
     const double acc_rate = tried_sum > 0 ? static_cast<double>(acc_sum) / static_cast<double>(tried_sum) : 0.0;
     proto("SPEC_STATS %d rounds=%ld emitted=%ld avg_n=%.2f accept_rate=%.4f lookup_rounds=%ld mtp_rounds=%ld plain_fb=%ld verify_ms=%.1f mtp_ms=%.1f",
           slot, sstats.rounds, sstats.emitted, avg_n, acc_rate,
           sstats.src_rounds[1], sstats.src_rounds[0], sstats.plain_fallback_rounds, sstats.verify_ms, sstats.mtp_ms);
+}
+
+// Zero-alloc helper: forwards EOS + per-request stop IDs to SpecDecoder so drafts never expand past a stop token.
+inline void set_spec_stop_tokens(SpecDecoder* spec, const std::vector<int>& eos, const std::vector<int>& extra) noexcept {
+    if (!spec) return;
+    int stops[16];
+    int n = 0;
+    for (int id : eos) {
+        if (id >= 0 && n < 16) stops[n++] = id;
+    }
+    for (int id : extra) {
+        if (id >= 0 && n < 16) stops[n++] = id;
+    }
+    spec->set_stop_tokens(stops, n);
 }
 
 // Zero-alloc between-turn throttle for Q4AVEMA2 persistent adaptive draft-vocab saves.
@@ -989,6 +1001,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                         const int made_before = made;
                         // Exclude spec->start() setup (vocab refresh + prompt-tail MTP catch-up) from decode_ms,
                         // matching CLI spec_generate_dynamic semantics.
+                        set_spec_stop_tokens(spec.get(), cfg.eos, cmd.stop_ids);
                         const double ts0 = now_s();
                         const bool start_ok = spec->start(seed_ptr, seed_n, seed_off, next, err);
                         const double ts1 = now_s();
@@ -1254,6 +1267,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 sp.post_temp = gen_fsm.post_temp; sp.think_start_id = gen_fsm.think_start_id; sp.think_end_id = gen_fsm.think_end_id; sp.in_think = gen_fsm.in_think ? 1 : 0;
                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
                 have_stats = true;
+                set_spec_stop_tokens(spec.get(), cfg.eos, {});
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
                     !spec->decode(tok, made, limit, sp, rng,
                                   [&](int t) {
@@ -1268,8 +1282,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                     proto("ERR mtp: %s", err.c_str());
                     return 1;
                 }
-                for (int j = 0; j < 16; ++j) { spec_offered += sstats.tried[j]; spec_accepted += sstats.accepted[j]; }   // MTP windows (the default path: unchanged) ...
-                spec_offered += sstats.ext_drafted; spec_accepted += sstats.ext_accepted;                                // ... plus the drafts of host windows (--lookup / --num-draft)
+                for (int j = 0; j < 16; ++j) { spec_offered += sstats.tried[j]; spec_accepted += sstats.accepted[j]; }   // covers all rounds (MTP + lookup)
                 fed = E.pos();
                 if (end != SpecDecoder::DecodeEnd::NeedPlain) break;
                 // no room for another window: feed the pending token and finish one token at a time

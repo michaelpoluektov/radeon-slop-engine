@@ -2887,6 +2887,10 @@ void SpecDecoder::set_lookup(const LookupCfg& cfg, size_t capacity) {
     hd_.reset(lk_.enabled() ? new HostDrafter(lk_, capacity) : nullptr);
 }
 
+void SpecDecoder::set_stop_tokens(const int* ids, int n) {
+    policy_.set_stop_tokens(ids, n);
+}
+
 bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng,
                          EmitRef emit, CancelRef cancelled,
                          SpecStats* st, DecodeEnd& end, std::string& err) {
@@ -3311,9 +3315,21 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             if (src != kSrcMtp) { st->ext_rounds++; st->ext_drafted += std::max(0, N - 1); st->ext_accepted += keep - 1; }
         }
 
-        for (int i = 0; i < np; ++i) seq.push_back(produced[i]);
-        if (mtp_.using_adaptive_vocab()) {
-            // Track OOV tokens from committed_toks[0..keep-1] + newly generated next_tok and promote promptly (threshold 4).
+        const float temp_before = phase_fsm.active_temp();
+        bool stop = false;
+        int emitted_now = 0;
+        for (int i = 0; i < np; ++i) {
+            if (!stop && made < limit) {
+                ++made;
+                ++emitted_now;
+                if (st) ++st->emitted;
+                seq.push_back(produced[i]);
+                phase_fsm.observe(produced[i]);
+                if (!emit(produced[i])) stop = true;
+            }
+        }
+        if (mtp_.using_adaptive_vocab() && emitted_now > 0) {
+            // Track OOV tokens from committed_toks[0..keep-1] + emitted bonus token and promote promptly (threshold 4).
             for (int i = 0; i < keep; ++i) {
                 const int ct = committed_toks[i];
                 if (!mtp_.is_vocab_token_active(ct)) {
@@ -3321,26 +3337,27 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     if (oov_n < 64) oov_buf[oov_n++] = ct;
                 }
             }
-            if (next_tok >= 0 && !mtp_.is_vocab_token_active(next_tok)) {
+            if (emitted_now == np && next_tok >= 0 && !mtp_.is_vocab_token_active(next_tok)) {
                 turn_had_oov = true;
                 if (oov_n < 64) oov_buf[oov_n++] = next_tok;
             }
-            mtp_.observe_vocab_tokens(produced, np);
+            mtp_.observe_vocab_tokens(produced, emitted_now);
             if (oov_n >= 4) {
                 if (!mtp_.warm_seed_vocab(oov_buf, oov_n, -1, 32, err)) return false;
                 oov_n = 0;
             }
         }
-        const float temp_before = phase_fsm.active_temp();
-        bool stop = false;
-        for (int i = 0; i < np; ++i) {
-            if (!stop && made < limit) {
-                ++made;
-                phase_fsm.observe(produced[i]);
-                if (!emit(produced[i])) stop = true;
+        if (stop) {
+            // If emit() stopped on a drafted EOS leaf (discarding post-EOS bonus next_tok), invalidate MTP KV sync
+            // so the next multi-turn PREFILL cleanly catches up without the discarded post-EOS token in MTP KV.
+            if (emitted_now < np) {
+                mtp_pos_ = -1;
+                have_root_draft_ = false;
             }
+            finish_vocab_turn();
+            end = DecodeEnd::Stopped;
+            return true;
         }
-        if (stop) { finish_vocab_turn(); end = DecodeEnd::Stopped; return true; }
         if (phase_fsm.active_temp() != temp_before) {
             policy_.on_temperature_change(phase_fsm.active_temp());
         }

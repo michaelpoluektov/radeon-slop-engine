@@ -213,6 +213,29 @@ int main() {
         CHK(std::fabs(tpol.cost_model().latency_scale - 1.18f) < 1e-5f, "hardware latency_scale was clobbered on temp switch");
         CHK(n_after_switch >= n_t10, "depth failed to recover after T=1.0 -> T=0.3 switch");
 
+        // 3h. Stop/EOS leaf invariant: stop tokens may be drafted as leaves, never expanded as parents
+        // (neither by MTP frontier expansion nor by mid-tree/root suffix grafting), zero heap allocs.
+        const int stop_ids[2] = {802, 899};
+        tpol.reset_sequence();
+        tpol.set_stop_tokens(stop_ids, 2);
+        SuffixProposal eos_sfx{};
+        eos_sfx.count = 4; eos_sfx.match_len = 8;
+        eos_sfx.toks[0] = 801; eos_sfx.toks[1] = 802; eos_sfx.toks[2] = 803; eos_sfx.toks[3] = 804;
+        tpol.begin_round(800, mod_root, em, 256, 16, 0.0f, &eos_sfx);
+        const Tree16Host& tsfx = tpol.finalize_and_prune(em, 256);
+        CHK(tsfx.n == 3 && tsfx.token_id[1] == 801 && tsfx.token_id[2] == 802,
+            "suffix graft must stop at stop-token leaf 802 and never draft 803/804");
+        tpol.reset_sequence();
+        tpol.set_stop_tokens(stop_ids, 2);
+        const Tree16Host& tmtp = tpol.build_tree(799, mod_root, em, 256, 16, 0.0f, mod_cont);
+        for (int u = 1; u < tmtp.n; ++u) {
+            CHK(tmtp.token_id[tmtp.parent[u]] != 802 && tmtp.token_id[tmtp.parent[u]] != 899,
+                "MTP frontier must never expand past a stop-token leaf");
+        }
+        CHK(tmtp.n == 4 && tmtp.token_id[tmtp.n - 1] == 802,
+            "MTP tree should keep stop-token 802 as leaf (799->800->801->802) and halt");
+        tpol.set_stop_tokens(nullptr, 0);
+
         g_count_allocs.store(false, std::memory_order_relaxed);
         CHK(g_hot_allocs.load(std::memory_order_relaxed) == 0, "hot dynamic policy path allocated heap memory!");
     }

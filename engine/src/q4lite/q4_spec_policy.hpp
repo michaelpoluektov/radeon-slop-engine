@@ -842,6 +842,26 @@ public:
         custom_priors_ = false;
     }
 
+    void set_stop_tokens(const int* ids, int n) noexcept {
+        n_stop_ = 0;
+        if (!ids || n <= 0) return;
+        for (int i = 0; i < n && n_stop_ < kMaxStopTokens; ++i) {
+            if (ids[i] < 0) continue;
+            bool dup = false;
+            for (int j = 0; j < n_stop_; ++j) {
+                if (stop_ids_[j] == ids[i]) { dup = true; break; }
+            }
+            if (!dup) stop_ids_[n_stop_++] = ids[i];
+        }
+    }
+
+    bool is_stop_token(int32_t tok) const noexcept {
+        for (int i = 0; i < n_stop_; ++i) {
+            if (stop_ids_[i] == tok) return true;
+        }
+        return false;
+    }
+
     void reset_sequence() noexcept {
         lambda_ = std::clamp(cfg_.lambda_init, cfg_.lambda_min, cfg_.lambda_max);
         alpha_prior_ = std::clamp(cfg_.alpha_prior_init, 0.25f, 0.96f);
@@ -942,6 +962,7 @@ public:
                            int ctx_pos) noexcept {
         if (!cfg_.allow_suffix_graft || prop.count <= 0) return 0;
         if (anchor_slot < 0 || anchor_slot >= tree_.n) return 0;
+        if (anchor_slot > 0 && is_stop_token(tree_.token_id[anchor_slot])) return 0;
 
         int added = 0;
         int cur_parent = anchor_slot;
@@ -965,6 +986,7 @@ public:
                     }
                 }
                 cur_parent = existing;
+                if (is_stop_token(tok)) break;
                 continue;
             }
 
@@ -1014,6 +1036,7 @@ public:
             ++summary_.suffix_nodes_admitted;
             ++added;
             cur_parent = nid;
+            if (is_stop_token(tok)) break;
         }
         return added;
     }
@@ -1038,6 +1061,7 @@ public:
         int fn = 0;
         for (int u = 1; u < tree_.n; ++u) {
             if (mtp_done_[u]) continue;
+            if (is_stop_token(tree_.token_id[u])) continue;
             const int p = tree_.parent[u];
             if (p < 0 || !mtp_done_[p]) continue;
             if (child_count_[u] > 0) continue;
@@ -1523,6 +1547,7 @@ private:
 
     void push_mtp_candidates(int parent_slot, const DraftTopK& dk) noexcept {
         if (parent_slot < 0 || parent_slot >= tree_.n || dk.count <= 0) return;
+        if (parent_slot > 0 && is_stop_token(tree_.token_id[parent_slot])) return;
         const int next_dep = tree_.depth[parent_slot] + 1;
         if (next_dep >= round_budget_) return;
 
@@ -1709,6 +1734,9 @@ private:
     bool have_observed_temp_ = false;
     float last_observed_temp_ = 0.0f;
     bool custom_priors_ = false;
+    static constexpr int kMaxStopTokens = 16;
+    int32_t stop_ids_[kMaxStopTokens] = {};
+    int n_stop_ = 0;
 };
 
 // =============================================================================
