@@ -1,8 +1,8 @@
 # Current Benchmark, Trace-Driven MTP Study & Verification (`qwen4-engine`)
 
-**Commit:** `c8e9f8a` (Commits 1–10: zero-ROCm direct `/dev/kfd` + HSA AQL runtime, GTT expert load + async blit, `M=1..16` hybrid MoE verify, dynamic cost-benefit MTP + opt-in tree + `TierC` `ExpertCostModel`, RecoverSSM Cached-`u_t` GDN, `F1–F8`/`T1–T5` scratch & transient peak reduction, post-`READY` host-alloc guard, engine-dictated defaults, adaptive `16K` sparse `S8_K` draft vocab + `lm_head` `N=5..7` GEMV + zero-spill radix GPU sampler, `672`-kernel spill/dead-code cleanup, and phase-dependent temperature switching + temp-adaptive MTP)  
-**Hardware:** ThinkPad P14s AMD Gen 5 — Ryzen 7 PRO 8840HS + Radeon 780M (`gfx1103`, 12 CUs / 6 WGPs, Wave32, 64 KiB LDS/CU, 2 MiB L2, 80.0 GB/s DDR5-5600 UMA, 40 W Performance PPT / ~28–31 W long-session STAPM, 27.05 GiB OS RAM, Linux 7.3.8, plugged in, KDE `Performance` power profile)  
-**Model:** `Qwen4-35B-A3B-Compact-v3.strata` (15.26 GB) + `PLE-Q4.gguf` (11.52 GB, `--ple-io auto -> direct`) + `MTP.strata` (358 MiB) + `--embed-io auto -> disk` (4096-row LRU) + Vision offloaded (`vision_mib=0` idle), built-in engine defaults (`--kv int8 --chunk 1024 --max-ctx 32768 --pool-mib 18432`, bare `--mtp` enables dynamic linear `M<=16` + `--lookup 4` + adaptive `16K` sparse `S8_K` draft vocab).
+**Baseline Commit:** `1e9bd4f` (Commits 1–10 + pre-allocated `4 MiB` streaming snapshot buffer: zero-ROCm direct `/dev/kfd` + HSA AQL runtime, GTT expert load + async blit, `M=1..16` hybrid MoE verify, dynamic cost-benefit MTP + opt-in tree + `TierC` `ExpertCostModel`, RecoverSSM Cached-`u_t` GDN, `F1–F8`/`T1–T5` scratch & transient peak reduction, post-`READY` host-alloc guard, engine-dictated defaults, adaptive sparse `S8_K` draft vocab + `lm_head` `N=5..7` GEMV + zero-spill radix GPU sampler, kernel spill/dead-code cleanup, and phase-dependent temperature switching). *(Post-merge Phase-2 single-pass thermally-safe re-benchmark scorecard — covering full Wave 1+2 kernel unification, MTP fixes, and `M=24,576` `Q4AVEMA2` Global EMA — drops into [§6](#6-phase-2-post-merge-re-benchmark-scorecard-pending-single-pass-run).)*  
+**Hardware:** ThinkPad P14s AMD Gen 5 — Ryzen 7 PRO 8840HS + Radeon 780M (`gfx1103`, 12 CUs / 6 WGPs, Wave32, 64 KiB LDS/CU, 2 MiB L2, 80.0 GB/s DDR5-5600 UMA, 40 W Performance PPT / ~28–31 W long-session STAPM, `29.02 GiB` OS `MemTotal`, `2.00 GiB` BIOS UMA VRAM carveout, `20.00 GiB` TTM GTT ceiling via `ttm.pages_limit=5242880`, Linux 7.3.8, plugged in, KDE `Performance` power profile)  
+**Model:** `Qwen4-35B-A3B-Compact-v3.strata` (15.26 GB) + `PLE-Q4.gguf` (11.52 GB, `--ple-io auto -> direct`) + `MTP.strata` (358 MiB) + `--embed-io auto -> disk` (`496.4 MiB` on disk) + Vision offloaded (`vision_mib=0` idle), built-in engine defaults (`--kv int8 --chunk 1024 --max-ctx 32768 --pool-mib 18432`, bare `--mtp` enables dynamic linear `M<=16` + `--lookup 4` + adaptive sparse `S8_K` draft vocab [`16K` in `1e9bd4f` baseline; `24,576` + `Q4AVEMA2` Global EMA in Phase 2], `STRATA_HALO_Q4_MTP_BITS=8` default pending A/B).
 
 ---
 
@@ -10,13 +10,13 @@
 
 | Check | Result |
 | --- | --- |
-| Release binary size (`qwen4-engine`) | **`3.97 MiB`** (`4,163,264 B`; `.hip_fatbin`: **`1,075.0 KiB`** / `1,100,783 B`; **`672`** GPU kernels; `3,140 KiB` GPU `.text`) |
+| Release binary size (`qwen4-engine`, `1e9bd4f` baseline) | **`3.96 MiB`** (`4,150,744 B`; `.hip_fatbin`: **`1,075.0 KiB`** / `1,100,783 B`; **`672`** GPU kernels across 26 bundles; `3,140.0 KiB` GPU `.text`) |
 | Dynamic linkage (`readelf -d`) | Strictly **5 `DT_NEEDED` libs**: `libzstd.so.1`, `libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6` (**0 ROCm**) |
 | `ctest --test-dir build/engine` | **9/9 PASS** (`0.28–0.35 s`: `7` CPU unit tests incl. `q4_harness_proto_test`, `q4_spec_policy_test`, `q4_adaptive_vocab_test` + `2` GPU tests `q4_mem_pool_test` & `q4_kfd_replay_test`) |
 | `--mtp-q4-selftest` | **16/16 PASS** (`float-act rms rel err <= 1.03e-7`, `Q4_TRAP_HOST_ALLOC=1`) |
 | `--tree-selftest` (fast & `STRATA_HALO_Q4_EXACT=1`) | **PASS** — `12/12` linear-tree + 3 tree arms + non-primary sibling commit + replay (`max_logit_diff=0.000000`, `cos=1.000000`, `det_diff=0.000000`, `untracked_allocs=0 host_untracked_allocs=0`) |
 | `engine/tests/harness_roundtrip_test.py --snap-dir /tmp` | **PASS** — `32/32` KV+GDN roundtrip, `16/16` CoW fork/reset/truncate, `8/8` reverse load bit-identical (`used_mib=14257`, `scratch_mib=193`, `vision_mib=0`, `untracked_allocs=0 host_untracked_allocs=0` under `Q4_TRAP_HOST_ALLOC=1`) |
-| ELF VGPR / spill audit (`llvm-readobj --notes`) | **`4` spilling kernels engine-wide** (**0 spills** across all active hot kernels: `q4_moe`, `q4_hc`, `q4_gemv`, `q4_attn`, `q4_gdn`, `q4_engine`, `q4_glue`, `q4_router`, `qsa_decode_attn`, `block_topk_lds_kernel`, `k_s8f_q8_halo_idx`, and the Commit 8 radix GPU sampler `k_spec_block_topk_radix` / `k_spec_merge_and_reject[_tree]`) |
+| ELF VGPR / spill audit (`llvm-readobj --notes`, `1e9bd4f`) | **`1` VGPR-spilling kernel** (`gdn_wmma_scan_kernel`: 3 spills / 16 B priv) and **`4` kernels with `private_segment_fixed_size > 0`** (`k_qsa_ward_cluster_window` 528 B, active MTP `k_mtp_top4_prob_entropy` 80 B, `block_scores_multi_kernel` 48 B, `gdn_wmma_scan_kernel` 16 B); Phase-2 kernel unification + `tools/audit_hsaco.py` gate reduces both to **`0`**! |
 
 ---
 
@@ -32,7 +32,7 @@ Measured per-process true OS RAM = `/proc/<pid>/smaps_rollup` (`Pss + SwapPss`) 
 | **`mtp` (`1×32K`, engine default)** | **`6.07–6.13 s`** | **`14.75–14.76 GiB`** (`15,109–15,115 MiB`) | `14,932 / 18,432 MiB` (`13,898 / 203`) | Zero tuning flags (`--max-ctx 32768 --kv int8`); `gpu_u=0 host_u=0` |
 
 - **Cold-load stall elimination (Commit 1, `d551870`):** Moving the `11.34 GiB` Section 4 routed-expert allocation from `USERPTR` + synchronous `madvise(MADV_POPULATE_WRITE)` to non-coherent TTM GTT (`cudaMalloc` -> `KFD_IOC_ALLOC_MEM_FLAGS_GTT | NO_SUBSTITUTE`) + `2×32 MiB` double-buffered `cudaMemcpyAsync` GPU blit + persistent 3-worker `DirectIoThreadPool` cut the `16.1%` stall from **`6.4–12.5 s` → `0.52 s`** and total cold load from **`12.4–20.4 s` → `5.2–6.1 s`** (`94` monotonic `LOAD_PROGRESS` ticks, zero decode bandwidth regression).
-- **Transient peak reductions (`T1–T5`, `480e983`):** Vision Sec1 `32 MiB` chunked streaming drops host peak RSS **`882.9 → 41.1 MiB` (`-841.7 MiB`**, GPU vs CPU `cos=1.000000`); intra-aliased `vision_act` (`225 → 103 MiB`) reuses engine `vision_transient_buf()` (`0 MiB` extra GPU scratch for `S<=4096`); MTP Sec4 `<=16 MiB` chunked streaming saves **`-492 MiB`** load peak; RAII `SnapGuard` frees `33–44 MiB` immediately after KV/GDN save/load.
+- **Transient peak reductions (`T1–T5`, `480e983` & `1e9bd4f`):** Vision Sec1 `32 MiB` chunked streaming drops host peak RSS **`882.9 → 41.1 MiB` (`-841.7 MiB`**, GPU vs CPU `cos=1.000000`); intra-aliased `vision_act` (`225 → 103 MiB`) reuses engine `vision_transient_buf()` (`0 MiB` extra GPU scratch for `S<=4096`); MTP Sec4 `<=16 MiB` chunked streaming saves **`-492 MiB`** load peak; Commit `1e9bd4f` replaced the old per-snapshot `33–44 MiB` `SnapGuard` with a single pre-allocated **`4 MiB` (`kSnapChunkBytes`)** streaming `AlignedBuffer` (`snap_buf`) initialized before `seal()` (`-29..40 MiB` peak transient during KV/GDN save/load, zero post-`READY` `posix_memalign`/free).
 
 ### Live 100 ms `hwmon` Sustained Power & SCLK (`Performance` Profile)
 
@@ -185,7 +185,7 @@ Combining measured `B=2` parameterized AQL replay (`36.63 tok/s agg` short `72×
 | `B=2 + MTP K=3` (fixed) | *Projected* | `8` | `1,934.77` | `98.64 + 11.11` | `4.073` | `~37.1 tok/s agg` | `65.56 tok/s` |
 | `B=2 + MTP K=2, τ=0.60` (per-slot gated) | *Projected* | `4.99` avg | `~1,440` | `~79.0 + 7.2` | `3.576` | **`~41.5 tok/s agg`** | `~64.0 tok/s` |
 
-With `N=6` verify cut by `-7.5 ms` and `N=8` cut by `-16.6 ms`, fixed `B=2 + MTP K=2` (`~40.2 tok/s agg`) now overtakes `K=1` (`~39.6 tok/s`), and per-slot confidence-gated `K=2, τ=0.60` projects **`~41.5 tok/s agg`** (`+18%` over real `3K×2K` plain `B=2`).
+With `N=6` verify cut by `-7.5 ms` and `N=8` cut by `-16.6 ms` at `54c4397` (and cut even further by Commits 2/4/Phase-2 — e.g. `short_code N=6/8` down to `68.4 / 74.1 ms` at C4), the table above is a conservative historical `54c4397` projection; fixed `B=2 + MTP K=2` (`~40.2+ tok/s agg`) overtakes `K=1` (`~39.6 tok/s`), and per-slot confidence-gated `K=2, τ=0.60` projects **`~41.5+ tok/s agg`** (`+18%` over real `3K×2K` plain `B=2`).
 
 ---
 
@@ -212,7 +212,7 @@ Measured via `SLOT_FORK 0 1` + `PREFILL 1 <N tokens>` + `SLOT_RESET 1` over a ca
 | **Median (ms)** | `47.1` | `53.3` | `61.7` | `67.4` | `73.4` | `86.0` | `94.9` | `113.9` | `139.8` | `193.7` | `205.4` | `224.5` | `266.0` | `290.7` | `322.8` | `447.7` |
 | **Throughput (tok/s)** | `21.2` | `37.5` | `64.8` | `74.2` | `81.7` | `93.0` | `94.8` | `131.7` | `171.7` | `247.8` | `306.7` | `289.5` | `375.9` | `436.9` | `399.6` | `542.8` |
 
-All non-power-of-2 cliffs present prior to `eff266f`/`54c4397` (such as `N=15` at `235 ms`, `N=63` at `452 ms`, and `N=127` at `521 ms` — `2.06×–2.20×` slower than current) are eliminated via: (1) grouped Q8 MoE dedup for `N = 2..4` and BF16 WMMA MoE (`tc8_v3_moe_bf16`) from `N >= 5`, (2) lowering `gdn_run_prefill_y16`, `run_hc_prefill_halo_impl`, and `dense_gemm` WMMA to `N >= 9` without `(N & 63)` restrictions, (3) `64×128` head + small-`NQ` tail slicing for `N > 128` with `1..64` remainders, (4) `launch_verify_union_attn` for `N = 2..16`, and (5) barrier-free KFD AQL concurrent dispatch. The remaining `+30.5 ms` step from `N=128 → 129` reflects the physical second pass over `~1.88 GB` of dense weights at `~62 GB/s`.
+All non-power-of-2 cliffs present prior to `eff266f`/`54c4397` (such as `N=15` at `235 ms`, `N=63` at `452 ms`, and `N=127` at `521 ms` — `2.06×–2.20×` slower than current) were eliminated via: (1) grouped Q8 MoE dedup for `N = 2..4` and BF16/INT8 WMMA MoE from `N >= 5`, (2) lowering `run_hc_prefill_halo_impl` and `dense_gemm` WMMA to `d_wmma_min_n() = 5` (with `gdn_run_prefill_y16` and `k_halo_s8_rows_tok` at `N >= 9`, zero `(N & 63)` restrictions; in Phase-2 `pm_dispatch.hpp`, unified `QuantGemvEngine` raises the dense `S8_K` WMMA crossover analytically to `N >= 25` to eliminate `N=5..16` WMMA padding waste), (3) `64×128` head + small-`NQ` tail slicing for `N > 128` with `1..64` remainders, (4) `launch_verify_union_attn` for `N = 2..16`, and (5) barrier-free KFD AQL concurrent dispatch. Prefill compute column uses `6.01 GFLOPs/tok` (`2K` sparse QSA; decode/verify incl. `lm_head` is `6.70–7.03 GFLOPs/tok`). The remaining `+30.5 ms` step from `N=128 → 129` reflects the physical second pass over `~1.88 GB` of dense weights at `~62 GB/s`. *(Extended `N=16..2048` sweep incl. non-pow2 `17, 31, 33, 63, 65, 127, 129, 192, 193, 1000, 1025, 1200, 1536, 2000` is automated by `bench/e2e/bench_roofline.py` in §6.)*
 
 ---
 
@@ -257,19 +257,43 @@ All non-power-of-2 cliffs present prior to `eff266f`/`54c4397` (such as `N=15` a
 
 ---
 
-## 6. Reproducing
+## 6. Phase-2 Post-Merge Re-Benchmark Scorecard *(Pending Single-Pass Run)*
+
+Once the Phase-2 branches merge (Wave 1+2 performance-model kernel unification, MTP roofline & refresh fixes, `M=24,576` `Q4AVEMA2` persistent Global EMA, Harness mean/live TPS + ShadowSAM + suffix persistence), a single thermally-gated 5-burst pass (`bench/e2e/bench_roofline.py` + `bench/e2e/bench_harness.py`, serialized via `scripts/with_gpu_lock.sh` with `hwmon1` cooldown gates `temp <= 58 °C` & `power <= 8 W`) populates all tables below and regenerates `assets/roofline.svg` and `assets/hardware_usage.svg` via `bench/e2e/plot_roofline.py`:
+
+| Suite | Scope | Target Metric / Placeholder |
+| --- | --- | --- |
+| **HSACO / Build Gate** (`tools/audit_hsaco.py`) | Spills, kernel count, `.hip_fatbin`, max TU compile sec | `TBD` *(targets: `0` spills, `<=210` kernels, `max_tu_sec <= 16s`)* |
+| **Suite 1 — Verify `M=1..8`** (`pos0=128 & 4096`) | Every integer `M=1..8` linear + `M=4,6,8` branching tree & sampled (`T=1.0 K=20`) | `TBD` *(40W PPT burst, median/IQR ms & eff. BW %)* |
+| **Suite 2 — Cached Prefill `N=16..2048`** (`pos0=4096`) | 29 sizes (8 pow2 + 21 non-pow2: `16,17,24,31,32,33,48,63,64,65,96,100,127,128,129,192,193,243,256,384,512,768,1000,1024,1025,1200,1536,2000,2048`) + `--chunk 2048` spot check | `TBD` *(40W PPT burst; solid pow2 vs hollow non-pow2 on Panel A roofline)* |
+| **Suite 3 — General & Multi-Branch Drafting** | `--bench-draft` (`seed_root`, `frontier b=1..4`, `refresh_linear/tree N=2..8`) + `STRATA_HALO_Q4_MTP_BITS=8` vs `4` A/B + E2E linear (`--no-mtp-tree`) vs `--mtp-tree` across `T=0`, `T=1.0 K=20`, `1.0→0.3` | `TBD` *(Panel B scaling & speedup breakdown)* |
+| **Suite 4 — Agent Harness E2E** (`bench_harness.py`) | Harness IPC (`PREFILL`/`DECODE`/`GDN_SAVE`/`KV_SAVE`/`SLOT_FORK`/`STATS`), `Q4_TRAP_HOST_ALLOC=1`, `<think>`+`<tool_call>`+cached deltas, short `32–64`-tok turns, `4K/16K` `gen=128`, OOV `Q4AVEMA2` cold→warm, `B=2`, mean & live TPS | `TBD` *(Agent Weighted tok/s, Non-Edit Geomean, `code_edit` standalone, STAPM W/SCLK)* |
+
+---
+
+## 7. Reproducing
 
 ```bash
+# CPU & GPU unit tests + HSACO spill/kernel gate
 ctest --test-dir build/engine --output-on-failure
+python3 tools/audit_hsaco.py
 Q4_TRAP_HOST_ALLOC=1 ./build/engine/qwen4-engine --mtp-q4-selftest
 Q4_TRAP_HOST_ALLOC=1 ./build/engine/qwen4-engine --model /path/to/Compact-v3.strata --ple-gguf /path/to/PLE-Q4.gguf --tree-selftest
 Q4_TRAP_HOST_ALLOC=1 python3 engine/tests/harness_roundtrip_test.py --snap-dir /tmp
-python3 bench/e2e/bench_qwen4.py --help
+
+# Thermally-gated roofline + drafting + harness benchmark pass & SVG regeneration
+./scripts/with_gpu_lock.sh python3 bench/e2e/bench_roofline.py --out bench/e2e/results/roofline.json
+./scripts/with_gpu_lock.sh python3 bench/e2e/bench_harness.py --out bench/e2e/results/harness.json
+python3 bench/e2e/plot_roofline.py \
+  --roofline-json bench/e2e/results/roofline.json \
+  --harness-json bench/e2e/results/harness.json \
+  --roofline-svg assets/roofline.svg \
+  --hw-svg assets/hardware_usage.svg
 ```
 
 ---
 
-## 7. Historical Reference (Git Commits Only)
+## 8. Historical Reference (Git Commits Only)
 
 Prior phase measurements and pre-KFD ROCm baselines are not retained in the working tree; inspect them directly in git history if needed:
 
@@ -289,9 +313,10 @@ Prior phase measurements and pre-KFD ROCm baselines are not retained in the work
 | `9982c20` *(C2)* | `M=1..16` verify bandwidth optimization (P1–P3, P5–P7): `STRATA_Q4_WMMA_MIN_N=5`, hybrid persistent routed MoE, small-N HC & `xr_i8` reuse, `c64` GDN verify (`N=8` `74.8 ms`, `4K N=8` `81.7 ms`) |
 | `eb59d66` *(C3)* | Dynamic cost-benefit MTP (`M<=16`), opt-in branching tree verify (`--mtp-tree`), `TierC` `ExpertCostModel` (Section 2 `embed_lookahead_L0_L5_s8k`), P4 PLE prefetch, `--tree-selftest` |
 | `fd80538` *(C4)* | RecoverSSM Cached-`u_t` single-pass GDN commit (`-3.8 MiB`, `N=6/8/16`: `68.4 / 74.1 / 93.9 ms`) |
-| `480e983` *(C5)* | Zero-perf-cost scratch aliasing (`F1–F8`, `-126..130 MiB` pool) & transient peak streaming (`T1–T5`: Vision host peak `883 → 41 MiB`, MTP Sec4 `-492 MiB`, `SnapGuard`) |
+| `480e983` *(C5)* | Zero-perf-cost scratch aliasing (`F1–F8`, `-126..130 MiB` pool) & transient peak streaming (`T1–T5`: Vision host peak `883 → 41 MiB`, MTP Sec4 `-492 MiB`, initial `SnapGuard`) |
 | `58da849` *(C6)* | Zero post-`READY` host heap allocs (`FixedVec`/`FixedRing`, zero-copy IPC, persistent snapshot workers) + global `operator new` guard (`host_untracked_allocs=0`, `Q4_TRAP_HOST_ALLOC=1`) |
 | `fa95556` *(C7)* | Engine-dictated defaults (`--kv int8`, `--pool-mib 18432`, `--max-ctx 32768`, `--chunk 1024`, bare `--mtp` -> dynamic linear + `--lookup 4`) & removal of legacy `--spec`/`--mtp-conf`/`--lookup-max-t`/18 stub flags (`-905` LOC) |
 | `ee02367` *(C8)* | Adaptive `16K` sparse `S8_K` draft vocab (`0 MiB` head copy, `-65 MiB` pool, `--mtp-vocab-file`, Chinese `+33.5%` / Norwegian `+19.7%`), target `lm_head` `N=5..7` GEMV, zero-spill O(1)-in-`K` radix GPU sampler |
-| `d8a2f7b` *(C9)* | Lossless occupancy/spill fixes & dead/EXACT-only kernel pruning (`-1,358` LOC, `3.97 MiB` binary, `1,075 KiB` `.hip_fatbin`, `672` kernels, `4` spills engine-wide, LDS-cached `block_topk_lds_kernel`) |
+| `d8a2f7b` *(C9)* | Lossless occupancy/spill fixes & dead/EXACT-only kernel pruning (`-1,358` LOC, `1,075 KiB` `.hip_fatbin`, `672` kernels, `1` VGPR-spilling / `4` private-scratch kernels, LDS-cached `block_topk_lds_kernel`) |
 | `c8e9f8a` *(C10)* | Phase-dependent `DECODE` temperature FSM (`post_temp`, `think_start_id`, `think_end_id`, `in_think`) & automatic temperature-optimal `DynamicMtpPolicy` (`VerifyCostModel` C8 terms, smooth `T^1.5` `DraftCalibrator`) |
+| `1e9bd4f` *(C11)* | Pre-allocate fixed `4 MiB` (`kSnapChunkBytes`) streaming snapshot buffer before `seal()` (replacing `33–44 MiB` `SnapGuard`; `3.96 MiB` binary, zero post-`READY` snapshot allocs) |

@@ -115,13 +115,13 @@ Verified directly from Section 0 manifests and Section 3 (`StrataExpertEntry[102
 
 ---
 
-## 4. Relevance to Our 24 GiB `qwen4-engine` Roadmap (Especially `Balanced-v3`)
+## 4. Relevance to Our 20 GiB GTT `qwen4-engine` Roadmap (`Balanced-v3` & Custom Packs)
 
 The embedded `sq.expert_profile_strp` hit-mass curve in `Compact-v3` (ranked by `STRP_marginal_hit_per_byte`, `p_hit` ranging from `0.0` to `0.37824`, median `0.0202`):
 - **50% of expert bytes** capture **80.16%** of all routed expert activations
 - **70% of expert bytes** capture **93.07%** of activations
 - **90% of expert bytes** capture **99.23%** of activations
 
-For our future **Track 6 (`Balanced-v3` inside 24 GiB RAM)**:
-- Resident `Balanced-v3` trunk without `embed_tokens` (offloaded to NVMe by Track 2) = `2.721 - 0.485` = **2.236 GiB**.
-- All 10,240 `Balanced-v3` experts = **20.283 GiB**; holding **~90% (~18.25 GiB)** resident in `StaticPool` leaves **~3.5 GiB** for KV pages + GDN slots + scratch + transient Vision, while **99.23%** of routed expert hits stay in RAM and only the **0.77%** coldest tail reads from our **3.47 GB/s NVMe** (~0.6 ms per rare cold expert slab)!
+For our future **20.00 GiB GTT ceiling** (`29.02 GiB` OS RAM, `2.00 GiB` BIOS UMA VRAM, `ttm.pages_limit=5242880` / `memoryMax="20G"`):
+- Resident `Balanced-v3` trunk without `embed_tokens` (offloaded to NVMe) = `2.721 - 0.485` = **2.236 GiB**.
+- All 10,240 `Balanced-v3` experts = **20.283 GiB**; holding **~80–85% (~16.2–17.2 GiB)** resident inside a `20.00 GiB` GTT / `StaticPool` cap leaves **~0.8–1.5 GiB** for KV pages + GDN slots + scratch + MTP, while **~96–98%** of routed expert hits stay in RAM and the coldest tail reads from our **3.47 GB/s NVMe** (~0.6 ms per rare cold expert slab). Alternatively, a custom `gfx1103`-native `4.35–4.45 bpw` pack (~18.5–19.4 GiB weights, 100% resident with zero spill) fits natively inside `20.00 GiB` — see [CUSTOM_QUANT_DESIGN.md](CUSTOM_QUANT_DESIGN.md).

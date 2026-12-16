@@ -7,7 +7,7 @@ This repository provides a standalone Nix flake targeting `x86_64-linux` on `nix
 - [`flake.nix`](../flake.nix): Exposes `packages.x86_64-linux.{qwen4-engine, default}`, `devShells.x86_64-linux.default`, `overlays.default`, `nixosModules.{qwen4-engine, default}`, and `formatter.x86_64-linux` (`nixfmt`).
 - [`nix/package.nix`](../nix/package.nix): `callPackage`-compatible derivation for `qwen4-engine`.
   - Uses `lib.fileset.toSource` scoped strictly to `engine/{CMakeLists.txt,include,src,tests,third_party}` so multi-GB `models/`, `refs/`, `build/`, and benchmark outputs are never copied into `/nix/store`.
-  - **Zero-ROCm runtime closure (`useKfd = true`, default):** Assembles a build-time-only AOT HIP toolchain (`hipHeaders` copying only `include/hip` + `share/hip/version`, `rocmPackages.rocm-device-libs` bitcode, `rocmPackages.llvm.{clang,lld,llvm}`). The resulting `3.97 MiB` binary (`672` GPU kernels, `1,075 KiB` `.hip_fatbin`) contains **only** `zstd`, `glibc`, `libstdc++`, and `libgcc_s` in its runtime closure (strictly 5 `DT_NEEDED` libraries: `libzstd.so.1`, `libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6`; zero `libamdhip64`, `libhsa-runtime64`, `libamd_comgr`, `libLLVM`, `libX11`, or `libGL`).
+  - **Zero-ROCm runtime closure (`useKfd = true`, default):** Assembles a build-time-only AOT HIP toolchain (`hipHeaders` copying only `include/hip` + `share/hip/version`, `rocmPackages.rocm-device-libs` bitcode, `rocmPackages.llvm.{clang,lld,llvm}`). The resulting binary (`1e9bd4f` baseline: `3.96 MiB`, `672` GPU kernels, `1,075 KiB` `.hip_fatbin`; Phase-2 kernel unification reduces kernel count and `.hip_fatbin` further with `0` spills) contains **only** `zstd`, `glibc`, `libstdc++`, and `libgcc_s` in its runtime closure (strictly 5 `DT_NEEDED` libraries: `libzstd.so.1`, `libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6`; zero `libamdhip64`, `libhsa-runtime64`, `libamd_comgr`, `libLLVM`, `libX11`, or `libGL`).
   - Runs the 7 CPU unit tests via `ctestCheckHook` (out of 9 total `ctest` tests, excluding the 2 `gpu`-labeled tests `q4_mem_pool_test` and `q4_kfd_replay_test`, which require `/dev/kfd` unavailable inside the pure Nix sandbox), plus an `installCheckPhase` verifying `--version`, `--features`, and `readelf -d` absence of ROCm/X11/GL runtime libraries.
   - Optional legacy ROCm fallback remains available via `.override { useKfd = false; }`.
 - [`nix/module.nix`](../nix/module.nix): Optional NixOS module (`services.qwen4-engine`, disabled by default) with systemd slice/memory-policy hooks (`memoryMax`, `memoryHigh`, `memoryLow`, `limitMemlock`, `oomScoreAdjust`) and `render`/`video` supplementary groups.
@@ -87,9 +87,9 @@ If you also want `pkgs.qwen4-engine` available everywhere via the overlay, add `
 
 ### 2. Wire into `nixos-config/hosts/thinkpad/configuration.nix`
 
-Host prerequisites for ThinkPad P14s AMD Gen 5:
-- Kernel TTM/IOMMU parameters: `ttm.pages_limit=6291456`, `ttm.page_pool_size=6291456`, `iommu=pt` (24 GiB GTT ceiling).
-- Memory locking ceiling: `security.pam.loginLimits` (`memlock` = `25165824` KiB) and `systemd.services."user@".serviceConfig.LimitMEMLOCK = "24G"`.
+Host prerequisites for ThinkPad P14s AMD Gen 5 (`29.02 GiB` OS RAM, `2.00 GiB` BIOS UMA VRAM carveout):
+- Kernel TTM/IOMMU parameters: `ttm.pages_limit=5242880`, `ttm.page_pool_size=5242880`, `iommu=pt` (`20.00 GiB` GTT ceiling).
+- Memory locking ceiling: `security.pam.loginLimits` (`memlock` = `20971520` KiB) and `systemd.services."user@".serviceConfig.LimitMEMLOCK = "20G"`.
 - User groups: `users.users.<user>.extraGroups = [ "render" "video" ];` (for `/dev/kfd` and `/dev/dri/renderD128`).
 
 #### Option A: Install the binary only (or consume via `chardx` / `services.qwen4-harness`)
@@ -124,13 +124,18 @@ Host prerequisites for ThinkPad P14s AMD Gen 5:
     visionPath = "/var/lib/qwen4-engine/Qwen4-35B-A3B-Vision.strata";
 
     # Runtime flags (poolMib, kvFormat, maxContext, chunkSize, pleIo, embedIo,
-    # parallelSlots, mtpTree, mtpMaxN, mtpExpertModel, mtpScreen, lookup) all default
-    # to `null`, letting `qwen4-engine` dictate its own defaults (18432 MiB pool,
-    # int8 KV, 32768 ctx, 1024 chunk, direct PLE, disk embed_tokens, dynamic linear
-    # MTP M<=16 + adaptive 16K sparse S8_K draft vocab + TierC ExpertCostModel +
-    # lookup=4 when mtpPath is set). Legacy static flags (--spec, --mtp-conf,
-    # --lookup-max-t) have been removed. Only set overrides when needed, e.g.
-    # `poolMib = 22528;` or `extraArgs = [ "--mtp-vocab-file" "/var/cache/qwen4-engine/mtp_vocab.bin" ];`.
+    # parallelSlots, mtpTree, mtpMaxN, mtpExpertModel, mtpScreen, mtpVocab, lookup)
+    # default to `null`, letting `qwen4-engine` dictate its own defaults (18432 MiB
+    # pool, int8 KV, 32768 ctx, 1024 chunk, direct PLE, disk embed_tokens, dynamic
+    # linear MTP M<=16 + adaptive 24K sparse S8_K draft vocab + TierC ExpertCostModel
+    # + lookup=4 when mtpPath is set). When `mtpPath` is set, `nix/module.nix`
+    # configures `StateDirectory = "qwen4-engine"` and defaults `mtpVocabFile` to
+    # `/var/lib/qwen4-engine/mtp_vocab_ema.bin`, and `q4_main.cpp` also auto-defaults
+    # to `$STATE_DIRECTORY/mtp_vocab_ema.bin` when systemd sets `STATE_DIRECTORY`
+    # (covering external `services.qwen4-harness` too unless `--mtp-vocab-file off`),
+    # persisting the zero-alloc `Q4AVEMA2` Global EMA across restarts. Legacy static
+    # flags (--spec, --mtp-conf, --lookup-max-t) have been removed. Only set overrides
+    # when needed (keep `poolMib` within the host's 20 GiB GTT / `memoryMax` cap).
 
     # Run as dedicated system user (automatically added to render & video),
     # or reuse an existing account with `user = "michael"; group = "users"; createUser = false;`.

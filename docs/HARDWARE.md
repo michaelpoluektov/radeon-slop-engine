@@ -62,10 +62,10 @@ Exact active bytes read per token at short context (measured directly from `Qwen
   * Layer-2 PLE projections: **21.7 MB**
 * **Active routed experts** (`40 × 8` slabs; uniform avg 1.189 MB = 380.4 MB, hot-weighted ~**420 MB** in `Compact-v3`).
 * **State traffic:** 30× GDN recurrent state R+W (**126 MB** FP32 / **63 MB** BF16) + QSA KV/indexer (~20 MB @ short ctx).
-* **Total per single decode token (`B=1`, no MTP):** **~2.95 GB/token** (vs ~6.0 GFLOPs/tok -> AI ≈ 2 FLOPs/byte, **~40×–100× memory-bandwidth bound**).
+* **Total per single decode token (`B=1`, no MTP):** **~2.97 GB/token** empirically (`426.8 MB` hot-weighted experts; vs `6.70 GFLOPs/tok` short ctx / `7.03 GFLOPs/tok` @ 4K incl. `1.02 GFLOPs` `lm_head` -> `AI ≈ 2.25–2.36 FLOPs/byte`, **~36×–85× memory-bandwidth bound**).
 * **MTP overhead (`K` drafts, `N = K + 1` verify):**
-  * Draft step: **106.7 MB** MTP trunk + **~8.4 MB** experts + **137.4 MB** 64K-vocab draft `lm_head` ≈ **~252 MB/draft** (reducible to ~150–180 MB with Q4 / 16K–32K draft head).
-  * Verify step: dense trunk (2.40 GB) + GDN state (0.13 GB) read **once**, while unique routed experts grow sub-linearly (~2.4× at `N=3` → 1.00 GB, ~3.0× at `N=4` → 1.26 GB, ~3.6× at `N=5` → 1.51 GB).
+  * Draft step (current engine with Q8 trunk + adaptive sparse `S8_K` draft head): **`54.1 MiB`** Q8 MTP trunk (`28.5 MiB` with `STRATA_HALO_Q4_MTP_BITS=4`) + **`~8.4 MiB`** active routed experts + **`32.75 MiB`** (`M=16,384`) or **`49.12 MiB`** (`M=24,576` default) sparse `S8_K` draft head ≈ **`~97 MB/draft`** (`16K`) / **`~114 MB/draft`** (`24K`) — down from `~252 MB/draft` on the old BF16 trunk + 64K head.
+  * Verify step: dense trunk (2.40 GB) + GDN state (0.06–0.13 GB) read **once**, while unique routed experts grow sub-linearly (~2.5× at `N=4` → 1.07 GB, ~3.2× at `N=6` → 1.38 GB, ~3.8× at `N=8` → 1.64 GB; see [BENCHMARK.md](BENCHMARK.md#31-empirical-routed-expert-activations--exact-compact-v3-byte-scaling)).
 
 | Regime | Traffic / Accepted Tok | 80.0 GB/s Ceiling | Realistic Target (~75% BW eff.) |
 | --- | ---: | ---: | ---: |
@@ -74,11 +74,11 @@ Exact active bytes read per token at short context (measured directly from `Qwen
 | `Compact-v3` Decode `B=1` + Suffix Lookup `K=5` (code edit, 0 draft bytes, $\alpha=0.90$) | **~0.91 GB** | **~87.6 tok/s** | **~60–65 tok/s** |
 | `Compact-v3` Decode `B=2` (no MTP; 2.40 GB dense+head shared) | **~1.70 GB** | **~47.1 tok/s agg** | **~35–38 tok/s agg** |
 
-### Prefill (Compute-Bound on 16.09 TFLOPS WMMA at Large Chunks)
-* Active compute per prompt token (excl. `lm_head`, which runs once): `2 × ~2.5B` ≈ **5.0 GFLOPs/token**.
-* **Theoretical WMMA ceiling:** `16,090 / 5.0` ≈ **~3,200 tok/s**.
-* **Chunk-size effect on MoE:** With 256 routed experts (top-8), average hits/expert is `N / 32`. At `N = 256` (8 hits/expert, ~42 FLOPs/byte) MoE is **memory-bound**; at `N = 1024..2048` (32–64 hits/expert, ~170–340 FLOPs/byte) MoE crosses the **201 FLOPs/byte WMMA knee** into compute-bound territory.
-* **Realistic prefill target:** **~500–1,000+ tok/s** at `chunk = 1024..2048` with `gfx11` WMMA kernels.
+### Prefill (Compute-Bound on 13.86–16.09 TFLOPS WMMA at Large Chunks)
+* Active compute per prompt token (excl. `lm_head`, which runs once): `5.584 GFLOPs` active matmuls (`2 × 2.792B` active params) + `0.094 GFLOPs` GDN state update + `0.336 GFLOPs` QSA sparse attention (`2K` top-k budget) = **`6.01 GFLOPs/token`** (`5.68 GFLOPs/tok` at short ctx; with `1.017 GFLOPs` `lm_head`, decode/verify is **`6.70–7.03 GFLOPs/tok`**).
+* **Theoretical WMMA ceiling:** `16,090 / 6.01` = **`2,677 tok/s`** at 2.70 GHz boost (`13,860 / 6.01` = **`2,306 tok/s`** at sustained `40 W` PPT `2.33 GHz` SCLK).
+* **Chunk-size effect on MoE:** With 256 routed experts (top-8), average hits/expert is `N / 32`. At `N = 256` (8 hits/expert, ~42 FLOPs/byte) MoE is **memory-bound**; at `N = 1024..2048` (32–64 hits/expert, ~131–260+ FLOPs/byte) MoE approaches and crosses the **`173 FLOPs/byte` (40W PPT) / `201 FLOPs/byte` (boost) WMMA knee** into compute-bound territory.
+* **Realistic prefill target:** **~700–1,000+ tok/s** at `chunk = 1024..2048` with `gfx11` WMMA kernels (current Strata `S_K`: `821–867 tok/s`; custom `Q4_T16`/`Q8_T16` pre-swizzled checkpoint projects `1,050–1,200+ tok/s` — see [CUSTOM_QUANT_DESIGN.md](CUSTOM_QUANT_DESIGN.md)).
 
 ---
 
@@ -86,5 +86,5 @@ Exact active bytes read per token at short context (measured directly from `Qwen
 
 1. **Do NOT use hybrid CPU+iGPU MoE for decode on UMA:** Solo iGPU hits 80.0 GB/s vs CPU+iGPU combined 78.3 GB/s. Keeping all decode compute on the iGPU avoids bus contention and sync overhead (save the CPU cores for async `O_DIRECT` PLE/embed/KV/GDN I/O and harness logic!).
 2. **Always use multi-threaded (4T) `O_DIRECT` for KV/GDN/Vision disk I/O:** LUKS2 encryption scales from 1.4–1.8 GB/s (1T) to **3.47–3.49 GB/s (4T)**, making turn-boundary GDN snapshots (~10–18 ms) and lazy Vision loads (~257 ms) nearly instant.
-3. **Zero-copy `HOST_VISIBLE | DEVICE_LOCAL` (GTT) runs at 99.6% of `DEVICE_LOCAL` bandwidth (79.7 vs 80.0 GB/s):** Avoids duplicate host/device copies in our 24 GiB unified memory pool.
-4. **Re-verify under HIP once ROCm container is active:** Re-run bandwidth + WMMA checks via HIP (`hipMalloc` / `hipHostMalloc`) to confirm KFD/ROCm matches RADV's 80.0 GB/s and 16.1 TFLOPS.
+3. **Zero-copy `HOST_VISIBLE | DEVICE_LOCAL` (GTT) runs at 99.6% of `DEVICE_LOCAL` bandwidth (79.7 vs 80.0 GB/s):** Avoids duplicate host/device copies across our unified memory pool (`29.02 GiB` OS RAM + `2.00 GiB` BIOS UMA VRAM carveout, `20.00 GiB` TTM GTT ceiling via `ttm.pages_limit=5242880`).
+4. **Verified under direct `/dev/kfd` + HSA AQL (`libq4_kfd`):** KFD non-coherent GTT (`0x90000002`, 2 MiB TTM pages) matches VRAM and ROCm 7.2.4 at `76.4 GB/s` (`100%` parity; see [KFD_AQL_DESIGN.md](KFD_AQL_DESIGN.md#empirically-verified-results-on-this-radeon-780m-gfx1103)). *(Note: legacy `bench/hw/hip_bw_check.cpp` calls `hipMallocManaged`, which is intentionally outside `libq4_kfd`'s 45-symbol surface.)*

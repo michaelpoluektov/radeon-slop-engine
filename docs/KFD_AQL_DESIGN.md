@@ -1,8 +1,8 @@
 # Zero-ROCm Direct `/dev/kfd` + HSA AQL + AOT `.hsaco` Runtime Design
 
-> **Status: Implemented & Default (`-DQ4_USE_KFD=ON`).** Shipped in `engine/src/kfd/` across commits `f94bd3a` (Phase 1 core KFD/AQL runtime), `68607fa` (default `Q4_USE_KFD=ON`, `AMDKFD_IOC_WAIT_EVENTS` IRQ wait, parameterized AQL replay, zero-ROCm Nix closure), `3e39aff` (lazy AQL queues + `B=2..16` parameterized AQL replay), `54c4397` (barrier-free concurrent AQL dispatch), `d551870` (non-coherent GTT expert allocation + `2×32 MiB` async GPU blit eliminating the 16.1% `USERPTR` compaction stall), and `898c6b8`/`d8a2f7b` (`3.97 MiB` binary, `1,075 KiB` `.hip_fatbin`, `672` kernels, `4` spills engine-wide, strictly 5 `DT_NEEDED` libs: `libzstd`, `libstdc++`, `libm`, `libgcc_s`, `libc`). See [BENCHMARK.md](BENCHMARK.md) for current measurements and pre-KFD commit pointers (`59f1f00`). The inventory figures in §1 below reflect the original pre-cleanup audit baseline.
+> **Status: Implemented & Default (`-DQ4_USE_KFD=ON`).** Shipped in `engine/src/kfd/` across commits `f94bd3a` (Phase 1 core KFD/AQL runtime), `68607fa` (default `Q4_USE_KFD=ON`, `AMDKFD_IOC_WAIT_EVENTS` IRQ wait, parameterized AQL replay, zero-ROCm Nix closure), `3e39aff` (lazy AQL queues + `B=2..16` parameterized AQL replay), `54c4397` (barrier-free concurrent AQL dispatch), `d551870` (non-coherent GTT expert allocation + `2×32 MiB` async GPU blit eliminating the 16.1% `USERPTR` compaction stall), and `898c6b8`/`d8a2f7b`/`1e9bd4f` (`3.96 MiB` binary, `1,075 KiB` `.hip_fatbin`, `672` kernels, `1` VGPR-spilling / `4` private-scratch kernels, strictly 5 `DT_NEEDED` libs: `libzstd`, `libstdc++`, `libm`, `libgcc_s`, `libc`; Phase-2 kernel unification targets `0` spills and `<=210` kernels). See [BENCHMARK.md](BENCHMARK.md) for current measurements and pre-KFD commit pointers (`59f1f00`). The inventory figures in §1 below reflect the original pre-cleanup audit baseline.
 
-**Target:** `qwen4-engine` on AMD Radeon 780M (`gfx1103`, RDNA 3 APU, 12 CUs / 6 WGPs, 27.05 GiB UMA DDR5-5600, Linux 7.3.8, KFD 1.23)
+**Target:** `qwen4-engine` on AMD Radeon 780M (`gfx1103`, RDNA 3 APU, 12 CUs / 6 WGPs, `29.02 GiB` OS RAM + `2.00 GiB` BIOS UMA VRAM / `20.00 GiB` TTM GTT DDR5-5600, Linux 7.3.8, KFD 1.23)
 
 ---
 
@@ -88,17 +88,16 @@ Scanned all 27 `.hip_fatbin` offload bundles inside `qwen4-engine`:
 
 ### 2.1 Sysfs Topology & DRM Properties (Measured on Host)
 
-- **Node 0 (CPU):** 16 threads (Zen 4), 1 mem bank (`29,042,946,048 B` = 27.05 GiB DDR5-5600).
+- **Node 0 (CPU):** 16 threads (Zen 4), 1 mem bank (`30,426,632 kB` = **`29.02 GiB`** OS `MemTotal` DDR5-5600 after reducing BIOS VRAM carveout `4 GiB → 2 GiB`; was `27.05 GiB` at initial bring-up).
 - **Node 1 (iGPU — Radeon 780M):**
   - `gpu_id = 10249`, `vendor_id = 0x1002`, `device_id = 0x1900`, `gfx_target_version = 110003` (`gfx1103`), `drm_render_minor = 128` (`/dev/dri/renderD128`).
   - Compute geometry: `simd_count = 24`, `array_count = 2`, `cu_per_simd_array = 6`, `simd_per_cu = 2` → **12 CUs = 6 WGPs**, `wave_front_size = 32`, `max_waves_per_simd = 16`, `max_slots_scratch_cu = 32` (**384** scratch wave slots), `lds_size_in_kb = 64`.
   - Queues & CWSR: `num_cp_queues = 8`, `num_sdma_engines = 1`, `num_sdma_queues_per_engine = 6`, `cwsr_size = 4,186,112` (`0x3fe000`), `ctl_stack_size = 8,192`.
   - Clocks: `max_engine_clk_fcompute = 2700` MHz, GPU timestamp counter (`GET_CLOCK_COUNTERS` & `amd_signal_t.{start,end}_ts`) = **100.0 MHz** (10 ns/tick).
   - `capability = 0x2b03a280`: `DoorbellType = 2` (8-byte 64-bit SOC15 doorbells in 8 KiB aperture), **`AQLQueueDoubleMap = 0`** (no ring double-mapping required!), `SVMAPISupported = 1`, `DebugSupportedFirmware = 1`, `ASICRevision = 12`.
-  - Memory banks & DRM sysfs:
-    - KFD `mem_banks/0`: `heap_type = 1`, `size_in_bytes = 25,769,803,776` (24,576 MiB), `width = 128`, `mem_clk_max = 2800` MHz.
-    - DRM `/sys/class/drm/renderD128/device/mem_info_*`: `vram_total = vis_vram_total = 4 GiB` (full-BAR CPU-visible carveout), `gtt_total = 24 GiB`.
-    - `AMDKFD_IOC_AVAILABLE_MEMORY(gpu_id=10249)` returns `~24,571 MiB` (exact source of `hipMemGetInfo` free bytes!).
+  - Memory banks & DRM sysfs (current live host config):
+    - DRM `/sys/class/drm/renderD128/device/mem_info_*`: `vram_total = vis_vram_total = 2,147,483,648 B` (**`2.00 GiB`** full-BAR CPU-visible BIOS UMA carveout, reduced from `4 GiB`), `gtt_total = 21,474,836,480 B` (**`20.00 GiB`** via `ttm.pages_limit=5242880` / `ttm.page_pool_size=5242880`).
+    - KFD `mem_banks/0`: `heap_type = 1`, `width = 128`, `mem_clk_max = 2800` MHz (`AMDKFD_IOC_AVAILABLE_MEMORY` is the exact source of `hipMemGetInfo` free bytes; previously reported `~24,571 MiB` when `ttm.pages_limit` was 24 GiB).
 
 ### 2.2 Exact KFD Initialization Sequence (Verified Against ROCR 7.2.4 Trace & Live PoC)
 
@@ -124,7 +123,7 @@ Every allocation goes through `mmap` VA reservation → `AMDKFD_IOC_ALLOC_MEMORY
 |---|---|---|---:|---|
 | **`WeightsNonCoherent`** (`hipHostMalloc` w/ `NonCoherent`, 14.5 GiB) | `GTT \| WRITABLE \| NO_SUBSTITUTE` *(preferred)* or `USERPTR \| WRITABLE \| NO_SUBSTITUTE` | `0x90000002` / `0x90000004` | `drm_fd mmap` (GTT) or 2 MiB-aligned `MADV_HUGEPAGE` (USERPTR) | **76.4 GB/s** (100% of ROCm). **GTT preferred**: uses kernel `ttm.page_pool_size=20G` huge pages directly without `RLIMIT_MEMLOCK` pinning or anon RSS inflation! |
 | **`HostControl`** (`hipHostMalloc` default/Coherent) | `USERPTR \| WRITABLE \| NO_SUBSTITUTE \| COHERENT` | `0x94000004` | Anonymous `mmap` (CPU == GPU VA) | Coherent CPU/GPU control structs (`h_report`, `h_embstage`). Avoid CPU-touching large read-only buffers marked `COHERENT` (triggers Zen 4 L3 snoop cap ~59 GB/s). |
-| **`hipMalloc`** (KV, GDN, Scratch, DeviceMutable) | Try `VRAM \| WRITABLE \| PUBLIC \| NO_SUBSTITUTE` → fallback `GTT \| WRITABLE \| NO_SUBSTITUTE` | `0xb0000001` → `0x90000002` | `drm_fd mmap` (both CPU-visible!) | **76.4 GB/s**. 4 GiB carveout is full-BAR `PUBLIC`; overflows cleanly into 24 GiB non-coherent GTT at identical bandwidth! |
+| **`hipMalloc`** (KV, GDN, Scratch, DeviceMutable) | Try `VRAM \| WRITABLE \| PUBLIC \| NO_SUBSTITUTE` → fallback `GTT \| WRITABLE \| NO_SUBSTITUTE` | `0xb0000001` → `0x90000002` | `drm_fd mmap` (both CPU-visible!) | **76.4 GB/s**. `2.00 GiB` BIOS carveout is full-BAR `PUBLIC`; overflows cleanly into `20.00 GiB` non-coherent GTT at identical bandwidth! |
 | **Code Objects (`.hsaco` `PT_LOAD`)** | `VRAM \| WRITABLE \| EXECUTABLE \| PUBLIC \| NO_SUBSTITUTE` | `0xf0000001` | `drm_fd mmap` | 17.05 MiB max across all 27 TUs (lazy-loaded per module on first launch/var access). |
 | **`amd_queue_t`, `amd_signal_t`, Event Page** | `GTT \| WRITABLE \| NO_SUBSTITUTE \| COHERENT \| UNCACHED` | `0x96000002` | `drm_fd mmap` | Uncached coherent control memory visible immediately to CP and CPU. |
 | **AQL Ring Buffer** | `USERPTR \| WRITABLE \| EXECUTABLE \| NO_SUBSTITUTE \| COHERENT \| UNCACHED` | `0xd6000004` | Anonymous `mmap` | `4096 × 64 B = 256 KiB` per queue (holds an entire 40-layer decode graph in 1 doorbell ring). |

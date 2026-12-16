@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Reproducible E2E throughput, memory, and accuracy/parity benchmark for Qwen4-35B-A3B.
 
-Pure Python 3 stdlib (zero external runtime deps). Drives `strata-q4-lite --serve`
-(and later our stripped engine) over its stdin/stdout line protocol.
+Pure Python 3 stdlib (zero external runtime deps). Drives `qwen4-engine --serve`
+over its stdin/stdout line protocol. For full roofline/drafting sweeps see
+`bench_roofline.py`; for realistic multi-turn Harness IPC benchmarking see
+`bench_harness.py`.
 """
 from __future__ import annotations
 
@@ -78,6 +80,28 @@ def read_sysfs_u64(path: str) -> int:
         return int(Path(path).read_text().strip())
     except OSError:
         return 0
+
+
+def read_hwmon_telemetry() -> dict[str, Any]:
+    """Read live Radeon 780M amdgpu hwmon temperature, power, SCLK, and GPU busy %."""
+    base = Path("/sys/class/drm/card1/device")
+    hwmon_dir = base / "hwmon" / "hwmon1"
+    if not hwmon_dir.exists():
+        cands = sorted((base / "hwmon").glob("hwmon*")) if (base / "hwmon").exists() else []
+        if cands:
+            hwmon_dir = cands[0]
+    temp_mc = read_sysfs_u64(str(hwmon_dir / "temp1_input"))
+    pwr_uw = read_sysfs_u64(str(hwmon_dir / "power1_average"))
+    if pwr_uw == 0:
+        pwr_uw = read_sysfs_u64(str(hwmon_dir / "power1_input"))
+    freq_hz = read_sysfs_u64(str(hwmon_dir / "freq1_input"))
+    busy = read_sysfs_u64(str(base / "gpu_busy_percent"))
+    return {
+        "temp_c": round(temp_mc / 1000.0, 1) if temp_mc else 0.0,
+        "power_w": round(pwr_uw / 1_000_000.0, 2) if pwr_uw else 0.0,
+        "sclk_mhz": round(freq_hz / 1_000_000.0, 1) if freq_hz else 0.0,
+        "gpu_busy_pct": int(busy),
+    }
 
 
 def read_proc_mem_kb(pid: int) -> dict[str, int]:
@@ -225,12 +249,21 @@ def sample_mem(pid: int, engine_mem_stats: dict[str, int] | None = None) -> dict
     if "drm-memory-cpu" in drm_b:
         proc_drm["drm_memory_cpu_mib"] = drm_b["drm-memory-cpu"] / 1048576.0
 
+    true_os_ram_mib = (
+        smaps.get("Pss", 0) / 1024.0
+        + smaps.get("SwapPss", 0) / 1024.0
+        + proc_drm["drm_resident_vram_mib"]
+        + proc_drm["drm_resident_gtt_mib"]
+    )
     out: dict[str, Any] = {
         "rss_gib": pm.get("VmRSS", 0) / 1048576.0,
         "hwm_gib": pm.get("VmHWM", 0) / 1048576.0,
+        "true_os_ram_mib": round(true_os_ram_mib, 1),
+        "true_os_ram_gib": round(true_os_ram_mib / 1024.0, 3),
         "vram_gib": vram / 1073741824.0,
         "gtt_gib": gtt / 1073741824.0,
         "gpu_total_gib": (vram + gtt) / 1073741824.0,
+        "hwmon": read_hwmon_telemetry(),
         "smaps_rollup": {
             "rss_mib": smaps.get("Rss", 0) / 1024.0,
             "pss_mib": smaps.get("Pss", 0) / 1024.0,
@@ -263,6 +296,7 @@ class EngineClient:
             env=env,
         )
         self.info_lines: list[str] = []
+        self.load_progress_lines: list[str] = []
         self.ready_line = ""
         assert self.proc.stdout is not None
         while True:
@@ -273,6 +307,8 @@ class EngineClient:
             line = line.strip()
             if line.startswith("INFO"):
                 self.info_lines.append(line)
+            elif line.startswith("LOAD_PROGRESS"):
+                self.load_progress_lines.append(line)
             elif line.startswith("READY"):
                 self.ready_line = line
                 break
@@ -302,17 +338,45 @@ class EngineClient:
     def sample_mem(self) -> dict[str, Any]:
         return sample_mem(self.proc.pid, self.query_mem_stats())
 
-    def gen_solo(self, ids: list[int], max_new: int) -> dict[str, Any]:
+    def gen_solo(
+        self,
+        ids: list[int],
+        max_new: int,
+        temp: float = 0.0,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        seed: int | None = None,
+        post_temp: float | None = None,
+        think_start_id: int | None = None,
+        think_end_id: int | None = None,
+        in_think: int | None = None,
+    ) -> dict[str, Any]:
         assert self.proc.stdout is not None
         ids_csv = ",".join(str(x) for x in ids)
+        opts = [f"temperature={temp}"]
+        if top_p is not None:
+            opts.append(f"top_p={top_p}")
+        if top_k is not None:
+            opts.append(f"top_k={top_k}")
+        if seed is not None:
+            opts.append(f"seed={seed}")
+        if post_temp is not None:
+            opts.append(f"post_temp={post_temp}")
+        if think_start_id is not None:
+            opts.append(f"think_start_id={think_start_id}")
+        if think_end_id is not None:
+            opts.append(f"think_end_id={think_end_id}")
+        if in_think is not None:
+            opts.append(f"in_think={in_think}")
         t0 = time.monotonic()
-        self.send(f"GEN {max_new} temperature=0 {ids_csv}")
+        self.send(f"GEN {max_new} {' '.join(opts)} {ids_csv}")
         toks: list[int] = []
         reused = 0
         pp_chunks: list[tuple[int, int, float, float]] = []
         t_first: float | None = None
         done_meta: dict[str, Any] = {}
         stat_line = ""
+        spec_lines: list[str] = []
         while True:
             line = self.proc.stdout.readline()
             if not line:
@@ -329,6 +393,8 @@ class EngineClient:
                 toks.append(int(line.split()[1]))
             elif line.startswith("STAT "):
                 stat_line = line
+            elif line.startswith(("SPEC ", "SPEC2 ", "SPEC_STATS ")):
+                spec_lines.append(line)
             elif line.startswith("DONE "):
                 parts = line.split()
                 done_meta = {
@@ -360,6 +426,7 @@ class EngineClient:
             "wall_s": wall_s,
             "reason": done_meta.get("reason", ""),
             "stat": stat_line,
+            "spec_lines": spec_lines,
             "ids": toks,
             "mem": self.sample_mem(),
         }
@@ -482,9 +549,19 @@ def main() -> int:
     ap.add_argument("--lookup", type=int, default=None)
     ap.add_argument("--kv", default="int8")
     ap.add_argument("--chunk", type=int, default=1024)
-    ap.add_argument("--max-ctx", type=int, default=20480)
+    ap.add_argument("--max-ctx", type=int, default=32768)
     ap.add_argument("--parallel", type=int, default=1)
     ap.add_argument("--gen", type=int, default=128)
+    ap.add_argument("--temp", type=float, default=0.0)
+    ap.add_argument("--top-p", type=float, default=None)
+    ap.add_argument("--top-k", type=int, default=None)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--post-temp", type=float, default=None)
+    ap.add_argument("--mtp-tree", action="store_true")
+    ap.add_argument("--mtp-screen", action="store_true")
+    ap.add_argument("--mtp-vocab", type=int, default=None)
+    ap.add_argument("--mtp-vocab-file", default="")
+    ap.add_argument("--trap-host-alloc", action="store_true")
     ap.add_argument("--fixtures", default="/workspace/bench/e2e/fixtures.json")
     ap.add_argument("--tokenizer", default="")
     ap.add_argument("--out", required=True)
@@ -519,11 +596,21 @@ def main() -> int:
         cmd += ["--parallel", str(args.parallel)]
     if args.mtp:
         cmd += ["--mtp", args.mtp]
+    if args.mtp_tree:
+        cmd += ["--mtp-tree"]
+    if args.mtp_screen:
+        cmd += ["--mtp-screen"]
+    if args.mtp_vocab is not None:
+        cmd += ["--mtp-vocab", str(args.mtp_vocab)]
+    if args.mtp_vocab_file:
+        cmd += ["--mtp-vocab-file", args.mtp_vocab_file]
     if args.lookup is not None:
         cmd += ["--lookup", str(args.lookup)]
     cmd += args.extra_arg
 
     env = os.environ.copy()
+    if args.trap_host_alloc:
+        env["Q4_TRAP_HOST_ALLOC"] = "1"
     for kv in args.env:
         k, v = kv.split("=", 1)
         env[k] = v
@@ -538,12 +625,13 @@ def main() -> int:
     sm = mem_loaded.get("smaps_rollup", {})
     fd = mem_loaded.get("fdinfo_drm", {})
     em = mem_loaded.get("engine_mem_stats") or {}
+    hw = mem_loaded.get("hwmon") or {}
     print(
-        f"Ready in {eng.load_s:.2f}s | {eng.ready_line} | "
-        f"RSS={mem_loaded['rss_gib']:.2f} GiB PSS={sm.get('pss_mib', 0.0)/1024.0:.2f} GiB "
-        f"procDRM(vram={fd.get('drm_resident_vram_mib', 0.0):.0f}M gtt={fd.get('drm_resident_gtt_mib', 0.0):.0f}M) "
-        f"sysDRM(VRAM={mem_loaded['vram_gib']:.2f} GTT={mem_loaded['gtt_gib']:.2f}) "
-        f"pool={em.get('used_mib', 0)}M",
+        f"Ready in {eng.load_s:.2f}s ({len(eng.load_progress_lines)} LOAD_PROGRESS ticks) | {eng.ready_line} | "
+        f"trueOS={mem_loaded['true_os_ram_gib']:.2f} GiB (PSS={sm.get('pss_mib', 0.0)/1024.0:.2f}G "
+        f"procDRM={fd.get('drm_resident_vram_mib', 0.0):.0f}M+{fd.get('drm_resident_gtt_mib', 0.0):.0f}M) "
+        f"pool={em.get('used_mib', 0)}M u=({em.get('untracked_allocs', 0)},{em.get('host_untracked_allocs', 0)}) "
+        f"hwmon={hw.get('temp_c', 0):.1f}C/{hw.get('power_w', 0):.1f}W",
         flush=True,
     )
 
@@ -551,6 +639,7 @@ def main() -> int:
         "cmd": cmd,
         "env_overrides": args.env,
         "load_s": eng.load_s,
+        "load_progress_count": len(eng.load_progress_lines),
         "info": eng.info_lines,
         "ready": eng.ready_line,
         "mem_after_load": mem_loaded,
@@ -565,10 +654,10 @@ def main() -> int:
             r["slot0_text"] = dec.decode(r["slot0_ids"])[:240]
             r["slot1_text"] = dec.decode(r["slot1_ids"])[:240]
             results["cases"]["parallel_2"] = r
-            print(f"  parallel_2 : agg={r['agg_decode_tps']:.2f} tok/s (s0={r['slot0_made']} s1={r['slot1_made']}) GPU={r['mem']['gpu_total_gib']:.2f} GiB", flush=True)
+            print(f"  parallel_2 : agg={r['agg_decode_tps']:.2f} tok/s (s0={r['slot0_made']} s1={r['slot1_made']}) trueOS={r['mem']['true_os_ram_gib']:.2f} GiB", flush=True)
         else:
             # Warmup (short)
-            _ = eng.gen_solo(fix["prompts"]["short_math"]["ids"], 8)
+            _ = eng.gen_solo(fix["prompts"]["short_math"]["ids"], 8, temp=args.temp, top_p=args.top_p, top_k=args.top_k, seed=args.seed)
 
             plan = [
                 ("short_code", args.gen),
@@ -583,15 +672,25 @@ def main() -> int:
 
             for name, max_new in plan:
                 p = fix["prompts"][name]
-                r = eng.gen_solo(p["ids"], max_new)
+                r = eng.gen_solo(
+                    p["ids"],
+                    max_new,
+                    temp=args.temp,
+                    top_p=args.top_p,
+                    top_k=args.top_k,
+                    seed=args.seed,
+                    post_temp=args.post_temp,
+                )
                 txt = dec.decode(r["ids"])
                 r["text_preview"] = txt[:300]
                 exp = p.get("expect_substr", "")
                 r["expect_ok"] = (exp in txt) if exp else True
                 results["cases"][name] = r
+                rhw = r["mem"].get("hwmon", {})
                 print(
                     f"  {name:14s}: pp={r['prefill_tps']:7.1f} tok/s (new={r['new_prompt_tokens']:5d}, reused={r['reused_tokens']:4d}, ttft={r['ttft_ms']:7.1f}ms) | "
-                    f"dec={r['decode_tps']:5.2f} tok/s ({r['generated_tokens']:3d} tok) | ok={r['expect_ok']} | GPU={r['mem']['gpu_total_gib']:.2f} GiB",
+                    f"dec={r['decode_tps']:5.2f} tok/s ({r['generated_tokens']:3d} tok) | ok={r['expect_ok']} | "
+                    f"trueOS={r['mem']['true_os_ram_gib']:.2f} GiB | {rhw.get('power_w', 0):.1f}W {rhw.get('sclk_mhz', 0):.0f}MHz",
                     flush=True,
                 )
     finally:
