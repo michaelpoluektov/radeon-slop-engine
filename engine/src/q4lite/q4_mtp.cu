@@ -1911,41 +1911,6 @@ bool Q4Mtp::init_adaptive_vocab(int active_slots, const std::string& vocab_file,
         !cu_ok(cudaMemcpy(I.d_head_ids, I.av.slot_to_tok(), static_cast<size_t>(eff_m) * sizeof(int32_t), cudaMemcpyHostToDevice), "MTP head_ids H2D", err))
         return false;
 
-    // Top Win #1: In-place GPU-maintained Q4_G64 shadow draft head inside StaticPool::WeightsNonCoherent (1,088 B/row:
-    // 25.50 MiB at 24K vs 49.12 MiB S8_K read/step -> -48% draft-head BW, contiguous coalesced reads; STRATA_HALO_Q4_MTP_HEAD_Q4=0 disables).
-    const bool want_q4_head = (I.q8tmp != nullptr) && halo_q4_env_sub("STRATA_HALO_Q4_MTP_HEAD_Q4", true);
-    if (want_q4_head) {
-        const size_t q4_tot = mtp_q4head::q4_total_bytes(eff_m, I.tgt->head.cols);
-        const bool pool_room_ok = !use_pool || (global_pool().remaining_bytes() >= q4_tot);
-        if (pool_room_ok) {
-            std::string qerr;
-            void* qslab = nullptr;
-            bool qok = false;
-            if (use_pool) {
-                qslab = global_pool().alloc(ArenaKind::WeightsNonCoherent, q4_tot, 256, "MTP adaptive Q4 head", qerr);
-                qok = (qslab != nullptr);
-            } else {
-                qok = cu_ok(cudaMalloc(&qslab, q4_tot), "MTP adaptive Q4 head", qerr);
-            }
-            if (qok && qslab) {
-                I.av_q4_slab = qslab;
-                I.av_q4_from_pool = use_pool;
-                I.av_q4_bytes = q4_tot;
-                I.av_head_q4 = reinterpret_cast<uint32_t*>(qslab);
-                I.av_head_sc = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(qslab) + mtp_q4head::q4_data_bytes(eff_m, I.tgt->head.cols));
-                I.use_adaptive_q4 = true;
-                mtp_q4head::launch_sync_q4head_from_s8k(I.tgt->head.p, I.tgt->head.code, I.tgt->head.rows, I.tgt->head.cols,
-                                                        nullptr, I.d_head_ids, eff_m, eff_m, I.av_head_q4, I.av_head_sc, I.s);
-                if (!cu_ok(cudaStreamSynchronize(I.s), "MTP adaptive Q4 head init sync", err)) return false;
-            } else {
-                std::fprintf(stderr, "MTP adaptive Q4 head alloc skipped (%s); falling back to indexed S8_K\n", qerr.c_str());
-            }
-        } else {
-            std::fprintf(stderr, "MTP adaptive Q4 head skipped (pool remaining < %.2f MiB); falling back to indexed S8_K\n",
-                         q4_tot / 1048576.0);
-        }
-    }
-
     I.av_stage_from_pool = use_pool;
     if (!salloc(reinterpret_cast<void**>(&I.h_av_plan), static_cast<size_t>(Impl::kAvMaxPlan) * sizeof(SlotUpdate), ArenaKind::HostControl, "MTP av plan") ||
         !salloc(reinterpret_cast<void**>(&I.d_av_upd), static_cast<size_t>(Impl::kAvMaxBatch) * sizeof(SlotUpdate), ArenaKind::DeviceMutable, "MTP av upd"))
@@ -2039,6 +2004,42 @@ bool Q4Mtp::init_adaptive_vocab(int active_slots, const std::string& vocab_file,
         I.emb_rows = eff_m;
     }
 
+    // Top Win #1: Optional in-place GPU-maintained Q4_G64 shadow draft head inside StaticPool::WeightsNonCoherent (1,088 B/row:
+    // 25.50 MiB at 24K vs 49.12 MiB S8_K_T16 read/step -> -48% draft-head BW; allocated AFTER mandatory emb_dev/d_emb_lut so tight
+    // --pool-mib cleanly falls back to indexed S8_K_T16 instead of OOMing mandatory allocations).
+    const bool want_q4_head = (I.q8tmp != nullptr) && halo_q4_env_sub("STRATA_HALO_Q4_MTP_HEAD_Q4", true);
+    if (want_q4_head) {
+        const size_t q4_tot = mtp_q4head::q4_total_bytes(eff_m, I.tgt->head.cols);
+        const bool pool_room_ok = !use_pool || (global_pool().remaining_bytes() >= q4_tot);
+        if (pool_room_ok) {
+            std::string qerr;
+            void* qslab = nullptr;
+            bool qok = false;
+            if (use_pool) {
+                qslab = global_pool().alloc(ArenaKind::WeightsNonCoherent, q4_tot, 256, "MTP adaptive Q4 head", qerr);
+                qok = (qslab != nullptr);
+            } else {
+                qok = cu_ok(cudaMalloc(&qslab, q4_tot), "MTP adaptive Q4 head", qerr);
+            }
+            if (qok && qslab) {
+                I.av_q4_slab = qslab;
+                I.av_q4_from_pool = use_pool;
+                I.av_q4_bytes = q4_tot;
+                I.av_head_q4 = reinterpret_cast<uint32_t*>(qslab);
+                I.av_head_sc = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(qslab) + mtp_q4head::q4_data_bytes(eff_m, I.tgt->head.cols));
+                I.use_adaptive_q4 = true;
+                mtp_q4head::launch_sync_q4head_from_s8k(I.tgt->head.p, I.tgt->head.code, I.tgt->head.rows, I.tgt->head.cols,
+                                                        nullptr, I.d_head_ids, eff_m, eff_m, I.av_head_q4, I.av_head_sc, I.s);
+                if (!cu_ok(cudaStreamSynchronize(I.s), "MTP adaptive Q4 head init sync", err)) return false;
+            } else {
+                std::fprintf(stderr, "MTP adaptive Q4 head alloc skipped (%s); falling back to indexed S8_K_T16\n", qerr.c_str());
+            }
+        } else {
+            std::fprintf(stderr, "MTP adaptive Q4 head skipped (pool remaining < %.2f MiB); falling back to indexed S8_K_T16\n",
+                         q4_tot / 1048576.0);
+        }
+    }
+
     I.adaptive_rows = eff_m;
     I.use_adaptive = true;
     I.head_rows = eff_m;
@@ -2050,7 +2051,7 @@ bool Q4Mtp::init_adaptive_vocab(int active_slots, const std::string& vocab_file,
                         rebuild_emb ? ", adaptive emb matched" : "",
                         loaded_file ? ", restored snapshot" : "");
         } else {
-            std::printf("MTP adaptive vocab: %d active S8_K rows (0 MiB head copy, %.2f MiB head BW/step%s%s)\n",
+            std::printf("MTP adaptive vocab: %d active S8_K_T16 rows (0 MiB head copy, %.2f MiB head BW/step%s%s)\n",
                         eff_m, (static_cast<double>(eff_m) * (I.c.D / 256) * sk_bytes(8)) / 1048576.0,
                         rebuild_emb ? ", adaptive emb matched" : "",
                         loaded_file ? ", restored snapshot" : "");
@@ -3133,6 +3134,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     if (!mtp_.step_single_and_seed_dev(eng_.streams_dev(), eng_.argmax_dev(), pos0, next_tok, root_draft_, err)) return false;
                     round_was_cold = mtp_.last_graph_was_cold();
                 } else {
+                    if (eng_.last_lm_head_fused()) {
+                        err = "spec_sample_window_gpu (N=1) failed after fused lm_head Stage-1 (no full logits buffer)";
+                        return false;
+                    }
                     if (lg_single.size() < static_cast<size_t>(V)) lg_single.resize(static_cast<size_t>(V));
                     if (!eng_.spec_logits(lg_single.data(), 1, err)) return false;
                     make_dist(lg_single.data(), V, round_sp, seq, copy, scratch, dist);
@@ -3194,6 +3199,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     }
                 }
                 if (!gpu_done) {
+                    if (eng_.last_lm_head_fused()) {
+                        err = "spec_sample_window_gpu failed after fused lm_head Stage-1 (no full logits buffer)";
+                        return false;
+                    }
                     if (win_lg.size() < static_cast<size_t>(N) * V) win_lg.resize(static_cast<size_t>(N) * V);
                     if (!eng_.spec_logits(win_lg.data(), N, err)) return false;
                     spec_accept_sampled_host(win_lg.data(), N, V, tr.token_id, round_sp, seq, rng, copy, scratch, hist, keep, next_tok);
@@ -3250,6 +3259,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     }
                 }
                 if (!gpu_done) {
+                    if (eng_.last_lm_head_fused()) {
+                        err = "spec_sample_tree_gpu failed after fused lm_head Stage-1 (no full logits buffer)";
+                        return false;
+                    }
                     if (win_lg.size() < static_cast<size_t>(N) * V) win_lg.resize(static_cast<size_t>(N) * V);
                     if (!eng_.spec_logits(win_lg.data(), N, err)) return false;
                     hist = seq;

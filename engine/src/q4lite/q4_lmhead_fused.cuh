@@ -509,6 +509,7 @@ k_lmhead_s8t16_q8_topk(const uint8_t* __restrict__ W, int rows, int total_rows, 
         __syncthreads();
 
         const bool is_last = (chunk + 1 == n_chunks);
+        bool last_flushed = false;
         for (int t = 0; t < nt; ++t) {
             const uint32_t cnt = s_cand_cnt[t];
             if (cnt >= 64u || (is_last && cnt > 0u)) {
@@ -517,8 +518,12 @@ k_lmhead_s8t16_q8_topk(const uint8_t* __restrict__ W, int rows, int total_rows, 
                                       s_merge_v, s_merge_i,
                                       &s_thresh_v[t], &s_thresh_i[t], &s_cand_cnt[t],
                                       K, tid);
+                last_flushed = true;
+            } else {
+                last_flushed = false;
             }
         }
+        if (!last_flushed && !is_last) __syncthreads();
     }
 
     if (d_fin && __ballot_sync(pm::kFullMask, any_nonfin) != 0u && lane == 0) {
@@ -1071,6 +1076,7 @@ k_lmhead_s8t16_f32_fused(const uint8_t* __restrict__ W, int rows, int total_rows
             }
             __syncthreads();
             const bool is_last = (chunk + 1 == n_chunks);
+            bool last_flushed = false;
             for (int t = 0; t < nt; ++t) {
                 const uint32_t cnt = sm.cnt[t];
                 if (cnt >= 64u || (is_last && cnt > 0u)) {
@@ -1079,8 +1085,12 @@ k_lmhead_s8t16_f32_fused(const uint8_t* __restrict__ W, int rows, int total_rows
                                           sm.m_v, sm.m_i,
                                           &sm.thr_v[t], &sm.thr_i[t], &sm.cnt[t],
                                           K, tid);
+                    last_flushed = true;
+                } else {
+                    last_flushed = false;
                 }
             }
+            if (!last_flushed && !is_last) __syncthreads();
         }
     }
 
@@ -1311,6 +1321,8 @@ k_cs_score_survivors_fused(const uint8_t* __restrict__ W, int V, int total_rows,
                                           sm.m_v, sm.m_i,
                                           &sm.thr_v, &sm.thr_i, &sm.cnt,
                                           K, tid);
+                } else if (c + 1 < n_chunks) {
+                    __syncthreads();
                 }
             }
         }

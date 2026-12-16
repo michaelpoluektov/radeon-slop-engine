@@ -1675,10 +1675,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (fused_lm_ok && lg_fits_s1) {
                     f_hc_read(m_->mixer, false, st);
                     L::fwht128(I.x, I.xlast, N, D, st);
-                    gpu::lm_head_s8t16_fused_stage1(m_->head.p, m_->head.rows, c.V, D,
-                                                    I.xlast, N, 1,
-                                                    I.lg, reinterpret_cast<int32_t*>(I.lg + 65536),
-                                                    I.d_argmax, nullptr, lm_use_q8, st, m_->head.rows);
+                    if (!gpu::lm_head_s8t16_fused_stage1(m_->head.p, m_->head.rows, c.V, D,
+                                                         I.xlast, N, 1,
+                                                         I.lg, reinterpret_cast<int32_t*>(I.lg + 65536),
+                                                         I.d_argmax, nullptr, lm_use_q8, st, m_->head.rows)) {
+                        gemv_dense(m_->head, I.xlast, N, I.lg, c.V, st);
+                        gpu::argmax_rows_q4(I.lg, N, c.V, I.d_argmax, 0, st);
+                    }
                 } else {
                     f_final(st);
                     gpu::argmax_rows_q4(I.lg, N, c.V, I.d_argmax, 0, st);
@@ -2147,11 +2150,15 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                         f_hc_read(m_->mixer, false, st);
                         L::fwht128(I.x, I.xlast, N, D, st);
                         if (want_fin) cudaMemsetAsync(I.d_fin, 0, sizeof(int), st);
-                        gpu::lm_head_s8t16_fused_stage1(m_->head.p, m_->head.rows, c.V, D,
-                                                        I.xlast, N, 1,
-                                                        I.lg, reinterpret_cast<int32_t*>(I.lg + 65536),
-                                                        I.d_argmax, want_fin ? I.d_fin : nullptr,
-                                                        lm_use_q8, st, m_->head.rows);
+                        if (!gpu::lm_head_s8t16_fused_stage1(m_->head.p, m_->head.rows, c.V, D,
+                                                             I.xlast, N, 1,
+                                                             I.lg, reinterpret_cast<int32_t*>(I.lg + 65536),
+                                                             I.d_argmax, want_fin ? I.d_fin : nullptr,
+                                                             lm_use_q8, st, m_->head.rows)) {
+                            gemv_dense(m_->head, I.xlast, N, I.lg, c.V, st);
+                            gpu::argmax_rows_q4(I.lg, N, c.V, I.d_argmax, 0, st);
+                            if (want_fin) k_halo_finite97<<<N, 256, 0, st>>>(I.lg, c.V, I.d_fin);
+                        }
                     } else {
                         f_final(st);
                         if (want_argmax) {
