@@ -916,8 +916,8 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     I.fast_mtp = (I.halo != 0) || mtp_gfx11_opt(device);
     I.mtp_bits = 32;
     if (I.halo) {
-        const int req = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_BITS", 8);
-        I.mtp_bits = (req == 4) ? 4 : (req == 32 ? 32 : 8);
+        const int req = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_BITS", 4);
+        I.mtp_bits = (req == 8) ? 8 : (req == 32 ? 32 : 4);
     } else if (I.fast_mtp) {
         const int req = mtp_env_int("STRATA_Q4_MTP_BITS", 8);
         I.mtp_bits = (req == 4) ? 4 : (req == 16 ? 16 : (req == 32 ? 32 : 8));
@@ -2014,6 +2014,7 @@ bool Q4Mtp::init_adaptive_vocab(int active_slots, const std::string& vocab_file,
 
 bool Q4Mtp::using_adaptive_vocab() const { return p_ && p_->use_adaptive && p_->d_head_ids != nullptr; }
 int Q4Mtp::adaptive_vocab_rows() const { return p_ ? p_->adaptive_rows : 0; }
+int Q4Mtp::trunk_bits() const { return p_ ? p_->mtp_bits : 32; }
 const int32_t* Q4Mtp::adaptive_vocab_ids_dev() const { return (p_ && p_->use_adaptive) ? p_->d_head_ids : nullptr; }
 
 void Q4Mtp::observe_vocab_tokens(const int* ids, int n) {
@@ -2892,9 +2893,9 @@ void SpecDecoder::set_dynamic(const DynamicMtpCfg& cfg) {
     VerifyCostModel cost = VerifyCostModel::post_opt_v2();
     cost.direct_ple_per_tok_ms = 0.0f;   // P4 incremental prefetch hides PleIo::Direct latency during drafting
     if (mtp_.using_adaptive_vocab()) {
-        cost.set_adaptive_vocab(mtp_.adaptive_vocab_rows());
+        cost.set_adaptive_vocab(mtp_.adaptive_vocab_rows(), mtp_.trunk_bits());
     } else {
-        cost.set_screen_head(mtp_.using_screen());
+        cost.set_screen_head(mtp_.using_screen(), mtp_.trunk_bits());
     }
     cost.set_n1_gpu_fused(true);
     policy_ = DynamicMtpPolicy(pcfg, cost);

@@ -441,12 +441,13 @@ struct VerifyCostModel {
     float n1_fallback_extra_ms = 2.25f;
     float n1_sampled_d2h_ms = 2.50f;
 
-    // MTP draft & refresh & host scheduling costs (BENCHMARK.md §3.3)
-    // Default = 32K Q4 head (2.25 ms); call set_screen_head(true) for 16K S4_K screen head (1.80 ms).
-    float draft_base_ms = 2.25f;          // 1 batched MTP draft call with b = 1
+    // MTP draft & refresh & host scheduling costs (BENCHMARK.md §3.3 & §6.4)
+    // Default = Q4_G64 trunk (STRATA_HALO_Q4_MTP_BITS=4) + 24K adaptive S8_K vocab (1.70 ms);
+    // call set_adaptive_vocab(M, mtp_bits) or set_screen_head(use_screen, mtp_bits) to specialize.
+    float draft_base_ms = 1.70f;          // 1 batched MTP draft call with b = 1 (#61 Q4_G64 + 24K S8_K: 1.702 ms)
     float draft_extra_branch_ms = 0.38f;  // marginal cost per extra parallel branch in batched MTP(b=2..4)
-    float refresh_base_ms = 2.25f;        // T_refresh(k) = refresh_base + refresh_per_tok * max(1, k)
-    float refresh_per_tok_ms = 0.35f;     // matches 2.60 / 3.00 / 3.30 / 3.60 ms for keep = 1..4
+    float refresh_base_ms = 1.70f;        // T_refresh(k) = refresh_base + refresh_per_tok * max(1, k)
+    float refresh_per_tok_ms = 0.28f;     // matches #61 Q4 refresh_linear 2.14 / 2.68 / 3.22 / 3.56 ms (N=2..8)
     float round_overhead_ms = 0.65f;      // host scheduling + graph launch + sync
 
     // Online verify latency scale factor (auto-adapts to thermal/PPT or kernel optimizations)
@@ -504,18 +505,29 @@ struct VerifyCostModel {
         return post_opt_v2(direct_ple_io);
     }
 
-    void set_screen_head(bool use_screen) noexcept {
-        draft_base_ms = use_screen ? 1.80f : 2.25f;
+    // Empirical MTP trunk latency delta relative to Q8_G64 (54.1 MiB) on gfx1103:
+    // Q4_G64 (28.5 MiB) saves ~0.31 ms/draft step (#61 frontier b=1: 2.011 -> 1.702 ms).
+    static constexpr float trunk_delta_ms(int mtp_bits) noexcept {
+        if (mtp_bits == 4) return -0.31f;
+        if (mtp_bits == 16) return 0.60f;
+        if (mtp_bits == 32) return 1.85f;
+        return 0.0f;  // Q8_G64 reference
+    }
+
+    void set_screen_head(bool use_screen, int mtp_bits = 4) noexcept {
+        const float d_trunk = trunk_delta_ms(mtp_bits);
+        draft_base_ms = std::clamp((use_screen ? 1.80f : 2.25f) + d_trunk, 1.10f, 6.00f);
         draft_extra_branch_ms = use_screen ? 0.35f : 0.38f;
-        refresh_base_ms = use_screen ? 1.80f : 2.25f;
+        refresh_base_ms = draft_base_ms;
         refresh_per_tok_ms = use_screen ? 0.28f : 0.35f;
     }
 
-    // Dynamically scales draft & refresh costs from active adaptive S8_K vocab size M (arbitrary M).
-    void set_adaptive_vocab(int active_rows) noexcept {
+    // Dynamically scales draft & refresh costs from active adaptive S8_K vocab size M and MTP trunk precision (4/8/16/32-bit).
+    void set_adaptive_vocab(int active_rows, int mtp_bits = 4) noexcept {
         if (active_rows <= 0) return;
         const float m_ratio = static_cast<float>(active_rows) / 16384.0f;
-        draft_base_ms = std::clamp(1.36f + 0.491f * m_ratio, 1.40f, 6.00f);
+        // #61 24K S8_K (m_ratio=1.5): Q8_G64 = 2.011 ms (1.28 + 0.491*1.5 = 2.017), Q4_G64 = 1.702 ms (0.97 + 0.491*1.5 = 1.707).
+        draft_base_ms = std::clamp(1.28f + trunk_delta_ms(mtp_bits) + 0.491f * m_ratio, 1.10f, 6.00f);
         draft_extra_branch_ms = std::clamp(0.24f + 0.09f * m_ratio, 0.25f, 0.70f);
         // With n>=2 grouped MTP MoE + dead-row masking, refresh(k) runs 1 active-path body + 1 head_top4(1).
         refresh_base_ms = draft_base_ms;

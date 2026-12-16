@@ -154,6 +154,11 @@ int main() {
         const float v_n8 = cm.predict_verify_ms_unscaled(8, 500.0f, 256, false, false);
         CHK(std::fabs((v_n8 - v_n7) - (cm.r2_slope_ms + cm.bump_n8_ms)) < 1e-4f && cm.bump_n8_ms > 0.5f,
             "Commit 8 lm_head N=5..7 GEMV -> N=8 WMMA step mismatch");
+        VerifyCostModel cm_q4 = cm, cm_q8 = cm;
+        cm_q4.set_adaptive_vocab(24576, 4);
+        cm_q8.set_adaptive_vocab(24576, 8);
+        CHK(std::fabs(cm_q4.draft_base_ms - 1.7065f) < 0.02f && std::fabs((cm_q8.draft_base_ms - cm_q4.draft_base_ms) - 0.31f) < 1e-3f,
+            "Q4 vs Q8 trunk draft_base_ms delta mismatch");
 
         // 3f. DraftCalibrator smooth monotonicity across T in [0.0, 1.3] (no T->0+ jump discontinuity)
         DraftCalibrator cal;

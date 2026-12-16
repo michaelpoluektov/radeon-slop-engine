@@ -667,7 +667,7 @@ def build_roofline_svg(roof_data: dict[str, Any], harness_data: dict[str, Any] |
 
     mtp_bits_note = roof_data.get("meta", {}).get(
         "draft_footer",
-        "Default: adaptive 24K S8_K vocab (0 MiB head copy), STRATA_HALO_Q4_MTP_BITS=8",
+        "Default: adaptive 24K S8_K vocab (0 MiB head copy), STRATA_HALO_Q4_MTP_BITS=4 (Q4_G64)",
     )
     svg.text(20, b1_y0 + b1_h + 32, mtp_bits_note, size=8.5, family=FONT_MONO, fill="#57606a")
 

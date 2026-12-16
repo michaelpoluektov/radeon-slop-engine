@@ -11,9 +11,9 @@ Covers:
     (8 pow2 + 21 non-pow2) using a single engine load + SLOT_FORK from one 4K slot,
     with a mid-sweep breather after N=512 and an optional --chunk 2048 spot-check.
   - Burst 3 (Suite 3a): Standalone MTP drafting microbench (--bench-draft) for
-    STRATA_HALO_Q4_MTP_BITS=8 (default) vs =4 (Q4 trunk A/B) and optional --mtp-screen.
+    STRATA_HALO_Q4_MTP_BITS=4 (default Q4_G64 trunk) vs =8 (Q8 trunk A/B) and optional --mtp-screen.
   - Burst 4 (Suite 3b): E2E speculative decode A/B (Plain B=1, Linear --no-mtp-tree,
-    Tree --mtp-tree, and Q4 trunk A/B) across T=0, T=1.0 K=20, and Phase-Temp 1.0->0.3.
+    Tree --mtp-tree, and Q4 vs Q8 trunk A/B) across T=0, T=1.0 K=20, and Phase-Temp 1.0->0.3.
 
 Strictly gates bursts on live amdgpu hwmon1 temperature (<= 58 C) and idle power (<= 8 W),
 tags every result with 40W_PPT vs STAPM telemetry, and writes JSON consumable directly
@@ -541,18 +541,18 @@ def run_burst2_prefill(args: argparse.Namespace, fix: dict[str, Any], base_env: 
 
 
 # ---------------------------------------------------------------------------
-# Burst 3: Suite 3a — General & Multi-Branch Drafting Microbench + Q8 vs Q4 A/B
+# Burst 3: Suite 3a — General & Multi-Branch Drafting Microbench + Q4 vs Q8 A/B
 # ---------------------------------------------------------------------------
 def run_burst3_draft(args: argparse.Namespace, base_env: dict[str, str]) -> dict[str, Any]:
-    print("\n=== Burst 3: MTP Drafting Microbench (--bench-draft, Q8 vs Q4 trunk A/B) ===", flush=True)
+    print("\n=== Burst 3: MTP Drafting Microbench (--bench-draft, Q4 default vs Q8 trunk A/B) ===", flush=True)
     out: dict[str, Any] = {"draft_bench": {}, "telemetry": {}}
 
     configs = [
-        ("q8_adaptive", {"STRATA_HALO_Q4_MTP_BITS": "8"}, []),
         ("q4_adaptive", {"STRATA_HALO_Q4_MTP_BITS": "4"}, []),
+        ("q8_adaptive", {"STRATA_HALO_Q4_MTP_BITS": "8"}, []),
     ]
     if args.include_screen:
-        configs.append(("q8_screen", {"STRATA_HALO_Q4_MTP_BITS": "8"}, ["--mtp-screen"]))
+        configs.append(("q4_screen", {"STRATA_HALO_Q4_MTP_BITS": "4"}, ["--mtp-screen"]))
 
     for key, env_ov, extra in configs:
         cd = wait_cooldown(f"burst3-{key}", args.cool_temp, args.cool_power, enabled=not args.no_cooldown)
@@ -572,10 +572,10 @@ def run_burst3_draft(args: argparse.Namespace, base_env: dict[str, str]) -> dict
 
 
 # ---------------------------------------------------------------------------
-# Burst 4: Suite 3b — E2E Speculative A/B (Plain, Linear MTP, Tree MTP, Q4 A/B)
+# Burst 4: Suite 3b — E2E Speculative A/B (Plain, Linear MTP, Tree MTP, Q4 vs Q8 A/B)
 # ---------------------------------------------------------------------------
 def run_burst4_e2e_ab(args: argparse.Namespace, fix: dict[str, Any], base_env: dict[str, str], log_dir: Path) -> dict[str, Any]:
-    print("\n=== Burst 4: E2E Speculative A/B (Plain vs Linear vs --mtp-tree & Q8 vs Q4) ===", flush=True)
+    print("\n=== Burst 4: E2E Speculative A/B (Plain vs Linear vs --mtp-tree & Q4 default vs Q8) ===", flush=True)
     eos_csv = ",".join(str(x) for x in fix["eos_ids"])
     sp = fix["special_ids"]
     prompts_std = [
@@ -588,35 +588,35 @@ def run_burst4_e2e_ab(args: argparse.Namespace, fix: dict[str, Any], base_env: d
     arms: list[tuple[str, list[str], dict[str, str], list[tuple[str, dict[str, Any]]]]] = [
         ("plain_b1", [], {}, [("greedy", {"temp": 0.0, "spec": 0})]),
         (
-            "linear_q8",
-            ["--mtp", args.mtp, "--no-mtp-tree"],
-            {"STRATA_HALO_Q4_MTP_BITS": "8", "STRATA_HARNESS_TELEMETRY": "1"},
-            [
-                ("t0", {"temp": 0.0, "spec": 1}),
-                ("t1_k20", {"temp": 1.0, "top_p": 0.95, "top_k": 20, "spec": 1}),
-                ("phase_1_03", {
-                    "temp": 1.0, "post_temp": 0.3, "top_p": 0.95, "top_k": 20, "spec": 1,
-                    "think_start_id": sp["think_start"], "think_end_id": sp["think_end"], "in_think": 1,
-                }),
-            ],
-        ),
-        (
-            "tree_q8",
-            ["--mtp", args.mtp, "--mtp-tree"],
-            {"STRATA_HALO_Q4_MTP_BITS": "8", "STRATA_HARNESS_TELEMETRY": "1"},
-            [
-                ("t0", {"temp": 0.0, "spec": 1}),
-                ("t1_k20", {"temp": 1.0, "top_p": 0.95, "top_k": 20, "spec": 1}),
-                ("phase_1_03", {
-                    "temp": 1.0, "post_temp": 0.3, "top_p": 0.95, "top_k": 20, "spec": 1,
-                    "think_start_id": sp["think_start"], "think_end_id": sp["think_end"], "in_think": 1,
-                }),
-            ],
-        ),
-        (
-            "linear_q4_ab",
+            "linear_q4",
             ["--mtp", args.mtp, "--no-mtp-tree"],
             {"STRATA_HALO_Q4_MTP_BITS": "4", "STRATA_HARNESS_TELEMETRY": "1"},
+            [
+                ("t0", {"temp": 0.0, "spec": 1}),
+                ("t1_k20", {"temp": 1.0, "top_p": 0.95, "top_k": 20, "spec": 1}),
+                ("phase_1_03", {
+                    "temp": 1.0, "post_temp": 0.3, "top_p": 0.95, "top_k": 20, "spec": 1,
+                    "think_start_id": sp["think_start"], "think_end_id": sp["think_end"], "in_think": 1,
+                }),
+            ],
+        ),
+        (
+            "tree_q4",
+            ["--mtp", args.mtp, "--mtp-tree"],
+            {"STRATA_HALO_Q4_MTP_BITS": "4", "STRATA_HARNESS_TELEMETRY": "1"},
+            [
+                ("t0", {"temp": 0.0, "spec": 1}),
+                ("t1_k20", {"temp": 1.0, "top_p": 0.95, "top_k": 20, "spec": 1}),
+                ("phase_1_03", {
+                    "temp": 1.0, "post_temp": 0.3, "top_p": 0.95, "top_k": 20, "spec": 1,
+                    "think_start_id": sp["think_start"], "think_end_id": sp["think_end"], "in_think": 1,
+                }),
+            ],
+        ),
+        (
+            "linear_q8_ab",
+            ["--mtp", args.mtp, "--no-mtp-tree"],
+            {"STRATA_HALO_Q4_MTP_BITS": "8", "STRATA_HARNESS_TELEMETRY": "1"},
             [
                 ("t0", {"temp": 0.0, "spec": 1}),
                 ("t1_k20", {"temp": 1.0, "top_p": 0.95, "top_k": 20, "spec": 1}),
@@ -673,17 +673,17 @@ def run_burst4_e2e_ab(args: argparse.Namespace, fix: dict[str, Any], base_env: d
     if plain_tps > 0:
         e2e_bars.append({"label": "Plain B=1", "tok_s": plain_tps, "color": "#0969da", "note": f"{plain_tps:.1f} tok/s (1.00x)"})
     for arm, mode, lbl, col in [
-        ("linear_q8", "t1_k20", "Linear MTP T=1.0", "#8250df"),
-        ("tree_q8", "t1_k20", "Tree MTP T=1.0", "#a371f7"),
-        ("linear_q8", "phase_1_03", "Phase 1.0->0.3", "#0e7490"),
-        ("linear_q8", "t0", "Linear MTP T=0", "#6f42c1"),
-        ("linear_q4_ab", "t1_k20", "Q4 Trunk T=1.0", "#1a7f37"),
+        ("linear_q4", "t1_k20", "Linear MTP T=1.0", "#8250df"),
+        ("tree_q4", "t1_k20", "Tree MTP T=1.0", "#a371f7"),
+        ("linear_q4", "phase_1_03", "Phase 1.0->0.3", "#0e7490"),
+        ("linear_q4", "t0", "Linear MTP T=0", "#6f42c1"),
+        ("linear_q8_ab", "t1_k20", "Q8 Trunk T=1.0", "#1a7f37"),
     ]:
         v = ab_results.get(arm, {}).get("modes", {}).get(mode, {}).get("geomean_non_edit", 0.0)
         if v > 0:
             x = (v / plain_tps) if plain_tps > 0 else 1.0
             e2e_bars.append({"label": lbl, "tok_s": v, "color": col, "note": f"{v:.1f} tok/s ({x:.2f}x)"})
-    ce_tps = ab_results.get("linear_q8", {}).get("modes", {}).get("t0", {}).get("cases", {}).get("code_edit", {}).get("decode_tps", 0.0)
+    ce_tps = ab_results.get("linear_q4", {}).get("modes", {}).get("t0", {}).get("cases", {}).get("code_edit", {}).get("decode_tps", 0.0)
     if ce_tps > 0:
         e2e_bars.append({"label": "code_edit lookup", "tok_s": ce_tps, "color": "#d97706", "note": f"{ce_tps:.1f} tok/s (SAM)"})
 
@@ -741,6 +741,7 @@ def main(argv: list[str] | None = None) -> int:
             "chunk_size": 1024,
             "bursts": sorted(bursts),
             "exe": args.exe,
+            "draft_footer": "Default: adaptive 24K S8_K vocab (0 MiB head copy), STRATA_HALO_Q4_MTP_BITS=4 (Q4_G64)",
         },
         "hardware": {
             "physical_gib": 32.0,

@@ -9,7 +9,7 @@
 - [x] Dynamic cost-benefit speculative decoding (`M<=16`, opt-in `--mtp-tree`, `TierC` `ExpertCostModel`, adaptive sparse `S8_K` draft vocab — Phase-2 default `M=24,576` + zero-alloc `Q4AVEMA2` persistent Global EMA + `StateDirectory` — zero-spill O(1)-in-`K` radix GPU sampler, `lm_head` `N=5..7` GEMV, phase-dependent `DECODE` temperature FSM + temperature-optimal MTP policy, ShadowSAM + suffix preservation across snapshots)
 - [x] Performance-model-driven kernel unification (`QuantGemvEngine`, `QuantWmmaEngine`, `QsaAttnEngine`, `GdnEngine`, `QsaSelectEngine`, `0` spills, balanced parallel TU builds) + Harness mean & live TPS telemetry
 - [ ] `B=2` + speculative decoding (joint `B=2` verify over `4–6` tokens — see [PERF_RESEARCH.md](PERF_RESEARCH.md))
-- [x] A/B test `STRATA_HALO_Q4_MTP_BITS=4` vs default `8` in the post-merge thermally-safe benchmark pass (`=4` wins drafting `-4.2%..-15.4%` & E2E `+0.3% T=0 / +2.0% T=1.0`, ~26–33 MiB lower RAM, zero acceptance drop — see [BENCHMARK.md §6.4](BENCHMARK.md#64-bursts-3--4--drafting-scaling---bench-draft-mtp_bits8-vs-4-ab--linear-vs-tree-e2e-gen128); default kept at `8` pending user sign-off)
+- [x] A/B test `STRATA_HALO_Q4_MTP_BITS=4` vs `8` in the post-merge thermally-safe benchmark pass and promote `4` (`Q4_G64`) to default (`=4` wins drafting `-4.2%..-15.4%` & E2E `+0.3% T=0 / +2.0% T=1.0`, ~26–33 MiB lower RAM, zero acceptance drop — see [BENCHMARK.md §6.4](BENCHMARK.md#64-bursts-3--4--drafting-scaling---bench-draft-mtp_bits8-vs-4-ab--linear-vs-tree-e2e-gen128))
 - [ ] Steering vectors?
 
 # Harness (`chardx`)

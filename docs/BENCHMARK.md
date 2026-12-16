@@ -2,7 +2,7 @@
 
 **Measured Release:** Phase-2 unified engine on `main` (`b892bb0` 5-burst benchmark pass + post-sweep performance-model calibration): zero-ROCm direct `/dev/kfd` + HSA AQL runtime (`3.64 MiB` binary, `506` GPU kernels, `755.0 KiB` `.hip_fatbin`, `0` spills, max VGPR `128`, max TU `7.28 s`), performance-model-driven unified GPU kernels (`QuantGemvEngine`, `QuantWmmaEngine`, `QsaAttnEngine`, `GdnEngine`, `QsaSelectEngine`), `M=24,576` `Q4AVEMA2` persistent Global EMA adaptive draft vocab, lossless checkpoint repacker & engine consumers (`S8_K_T16`, `inv_sxd`, Cauchy-Schwarz `lm_head`), ShadowSAM + `.tok` suffix persistence, lock-free `STATS`/`TPS_LIVE` telemetry, and zero post-`READY` allocations (`Q4_TRAP_HOST_ALLOC=1` across `--chunk 1024/2048`, `B=2`, and `4K` snapshots). See [§6](#6-phase-2-post-merge-re-benchmark-scorecard) for the full 5-burst scorecard; §§2–5 retain the `1e9bd4f` historical study & trace baselines for comparison.  
 **Hardware:** ThinkPad P14s AMD Gen 5 — Ryzen 7 PRO 8840HS + Radeon 780M (`gfx1103`, 12 CUs / 6 WGPs, Wave32, 64 KiB LDS/CU, 2 MiB L2, 80.0 GB/s DDR5-5600 UMA, 40 W Performance PPT / ~28–31 W long-session STAPM, `29.02 GiB` OS `MemTotal`, `2.00 GiB` BIOS UMA VRAM carveout, `20.00 GiB` TTM GTT ceiling via `ttm.pages_limit=5242880`, Linux 7.3.8, plugged in, KDE `Performance` power profile)  
-**Model:** `Qwen4-35B-A3B-Compact-v3.strata` (15.26 GB) + `PLE-Q4.gguf` (11.52 GB, `--ple-io auto -> direct`) + `MTP.strata` (358 MiB) + `--embed-io auto -> disk` (`496.4 MiB` on disk) + Vision offloaded (`vision_mib=0` idle), built-in engine defaults (`--kv int8 --chunk 1024 --max-ctx 32768 --pool-mib 18432`, bare `--mtp` enables dynamic linear `M<=16` + `--lookup 4` + adaptive sparse `S8_K` draft vocab `M=24,576` + `Q4AVEMA2` Global EMA, `STRATA_HALO_Q4_MTP_BITS=8` default; `=4` opt-in wins the §6.3 A/B).
+**Model:** `Qwen4-35B-A3B-Compact-v3.strata` (15.26 GB) + `PLE-Q4.gguf` (11.52 GB, `--ple-io auto -> direct`) + `MTP.strata` (358 MiB) + `--embed-io auto -> disk` (`496.4 MiB` on disk) + Vision offloaded (`vision_mib=0` idle), built-in engine defaults (`--kv int8 --chunk 1024 --max-ctx 32768 --pool-mib 18432`, bare `--mtp` enables dynamic linear `M<=16` + `--lookup 4` + adaptive sparse `S8_K` draft vocab `M=24,576` + `Q4AVEMA2` Global EMA, `STRATA_HALO_Q4_MTP_BITS=4` `Q4_G64` trunk default — promoted after winning the §6.4 A/B over `=8`).
 
 ---
 
@@ -299,7 +299,7 @@ Measured in a single thermally-gated 5-burst pass on `main @ b892bb0` (`bench/e2
 
 ### 6.4 Bursts 3 & 4 — Drafting Scaling (`--bench-draft`), `MTP_BITS=8` vs `4` A/B & Linear vs Tree E2E (`gen=128`)
 
-| Drafting Op (`46.2 W ~2640 MHz`, `24K` adaptive S8_K) | `MTP_BITS=8` (default) | `MTP_BITS=4` (`Q4_G64`) | Delta |
+| Drafting Op (`46.2 W ~2640 MHz`, `24K` adaptive S8_K) | `MTP_BITS=8` (`Q8_G64`) | **`MTP_BITS=4` (`Q4_G64`, default)** | Delta |
 | --- | ---: | ---: | ---: |
 | `seed_root` | `0.930 ms` | `0.957 ms` | `+2.9%` |
 | `frontier b=1 / b=2 / b=3 / b=4` | `2.011 / 2.561 / 2.845 / 3.075 ms` | **`1.702 / 2.214 / 2.790 / 2.881 ms`** | **`-15.4% / -13.5% / -1.9% / -6.3%`** |
@@ -309,11 +309,11 @@ Measured in a single thermally-gated 5-burst pass on `main @ b892bb0` (`bench/e2
 | E2E Arm (`gen=128`, `8K` ctx) | `trueOS` | Greedy `T=0` (`non-edit gm` / `all` / `code_edit`) | Sampled `T=1.0 K=20` (`non-edit gm` / `all` / `code_edit`) | Phase `1.0 → 0.3` (`agent_think_tool`) |
 | --- | ---: | --- | --- | ---: |
 | `plain_b1` (`41.3 W, 2700 MHz`) | `14.06 GiB` | `22.40` / `22.42` / `22.46` | — | — |
-| **`linear_q8` (default)** | `14.47 GiB` | `40.14` (`1.79×`) / `49.73` / `76.33` | `37.78` (`1.69×`) / `51.09` / `93.39` | **`41.39`** (`1.85×`, `avg_n=7.67`, `acc=0.8348`) |
-| `tree_q8` (`--mtp-tree`) | `14.48 GiB` | `39.77` / `49.40` / — | `35.69` / `48.50` / — | `41.40` (`avg_n=7.67`, `acc=0.8348`) |
-| **`linear_q4_ab` (`MTP_BITS=4`)** | **`14.45 GiB`** | **`40.26` (`+0.3%`)** / `49.54` / — | **`38.55` (`+2.0%`)** / **`51.38`** *(math `37.70` vs `35.25`)* | — |
+| `linear_q8` (`MTP_BITS=8`) | `14.47 GiB` | `40.14` (`1.79×`) / `49.73` / `76.33` | `37.78` (`1.69×`) / `51.09` / `93.39` | **`41.39`** (`1.85×`, `avg_n=7.67`, `acc=0.8348`) |
+| `tree_q8` (`--mtp-tree`, `MTP_BITS=8`) | `14.48 GiB` | `39.77` / `49.40` / — | `35.69` / `48.50` / — | `41.40` (`avg_n=7.67`, `acc=0.8348`) |
+| **`linear_q4_ab` (`MTP_BITS=4`, default)** | **`14.45 GiB`** | **`40.26` (`+0.3%`)** / `49.54` / — | **`38.55` (`+2.0%`)** / **`51.38`** *(math `37.70` vs `35.25`)* | — |
 
-- **A/B Verdict:** `STRATA_HALO_Q4_MTP_BITS=4` wins drafting (`-4.2%..-15.4%`) and E2E (`+0.3%` T=0, `+2.0%` T=1.0 non-edit) with ~26–33 MiB lower footprint and zero acceptance drop (kept opt-in at default `8` pending user sign-off). Linear MTP (`--no-mtp-tree`) beats `--mtp-tree` on `T=1.0 K=20` (`37.78` vs `35.69`) due to `+4.1–6.6 ms` tree verify overhead and ties on `phase_1_03` (`41.39` vs `41.40`), confirming `--no-mtp-tree` as default.
+- **A/B Verdict:** `STRATA_HALO_Q4_MTP_BITS=4` (`Q4_G64`) wins drafting (`-4.2%..-15.4%`) and E2E (`+0.3%` T=0, `+2.0%` T=1.0 non-edit) with ~26–33 MiB lower footprint and zero acceptance drop — **promoted to default (`4`) on `main`** (with `VerifyCostModel` trunk latency updated for Q4 vs Q8: `1.702` vs `2.011 ms` `frontier b=1`; pass `STRATA_HALO_Q4_MTP_BITS=8` to opt into Q8). Linear MTP (`--no-mtp-tree`) beats `--mtp-tree` on `T=1.0 K=20` (`37.78` vs `35.69`) due to `+4.1–6.6 ms` tree verify overhead and ties on `phase_1_03` (`41.39` vs `41.40`), confirming `--no-mtp-tree` as default.
 
 ### 6.5 Burst 5 — Real Harness IPC (`bench_harness.py`, `--max-ctx 32768`, `Q4_TRAP_HOST_ALLOC=1`)
 

@@ -94,6 +94,7 @@ public:
     bool init_adaptive_vocab(int active_slots, const std::string& vocab_file, std::string& err);
     bool using_adaptive_vocab() const;
     int adaptive_vocab_rows() const;
+    int trunk_bits() const;             // active MTP trunk precision: 4 (Q4_G64 default), 8 (Q8_G64), 16 (BF16), 32 (FP32)
     const int32_t* adaptive_vocab_ids_dev() const;
     void observe_vocab_tokens(const int* ids, int n);
     bool is_vocab_token_active(int id) const;

@@ -76,7 +76,7 @@ These files/blocks are 100% dead on `gfx1103` HIP but still referenced by `#incl
 | Routed experts (Section 4, ~4.10 bpw avg) | ~16.60 | 100% in `WeightsNonCoherent` (76.4–79.7 GB/s non-coherent GTT) |
 | Engine activation & MoE scratch (`--chunk 1024`) | ~0.20 | Aliased `StaticPool` transient scratch (`193–203 MiB`) + `4 MiB` fixed streaming `snap_buf` |
 | Mixers (1 slot, 16K–32K INT8 KV + 30 BF16 GDN states) | ~0.25–0.40 | Paged KV sized via `compute_kv_budget_bytes()` + Cached-`u_t` GDN |
-| MTP drafter (Q8 trunk + 256M exp + adaptive `24K` S8_K vocab + `Q4AVEMA2` slab) | ~0.40 | `0 MiB` head copy (`k_s8f_q8_halo_idx`); sized via `q4_mtp_reserve_mib_uma()` |
+| MTP drafter (`Q4_G64` trunk default + 256M exp + adaptive `24K` S8_K vocab + `Q4AVEMA2` slab) | ~0.37 | `0 MiB` head copy (`k_s8f_q8_halo_idx`); sized via `q4_mtp_reserve_mib_uma()` |
 | **Total Resident Peak** | **~19.6–19.8** | Fits inside the host's **`20.00 GiB` TTM GTT / `memoryMax="20G"`** ceiling (raise `ttm.pages_limit` + `memoryMax` to `22G` if targeting `>20 GiB` packs; host has `29.02 GiB` OS RAM!) |
 
 ### 3.2 Critical Pool Fixes (Landed)
