@@ -16,7 +16,9 @@
 //            tile_base + s * 256 + (l & 15) * 16 directly into gfx1103 Wave32
 //            v_wmma_i32_16x16x16_iu8 A-fragment registers (and 100% coalesced for v_dot4).
 //        - Extensible OptCodecTag geometry for future Q8_T16 and Q4_T16 codecs.
-//        - embed_tokens and M%16!=0 tensors remain row-major S8_K (for O_DIRECT reads / small HC mats).
+//        - embed_tokens remains row-major S8_K (for O_DIRECT random disk row reads);
+//          non-embed_tokens S8_K matrices with M % 16 != 0 (e.g. block_inject_weight [4, 8192])
+//          are losslessly decoded to exact F32 (0.0 ULP) so zero legacy GPU dense S8_K paths remain.
 //   3. sxd_is_inv: offline fp16(1.0f / S_xd[I]) in-place in Section 4 expert slabs (with safe zero/subnormal clamp).
 //   4. lm_head exact lossless Cauchy-Schwarz pruning metadata (Section 2):
 //        - "lm_head_cs_q4_proxy": 64 B header + SoA fp16 per-256 scales + 16x64 tiled packed INT4 proxy
@@ -113,6 +115,7 @@ struct StrataOptMetadata {
     bool lm_head_cs = false;
     bool experts_q4 = false;
     uint32_t swizzled_tensors = 0;
+    uint32_t decoded_f32_tensors = 0;
     uint32_t kept_row_major_s8k = 0;
     std::string tile_layout_name;
     std::string lm_head_cs_proxy_tensor;
@@ -912,6 +915,29 @@ inline bool is_swizzle_eligible_s8k(const std::string& name,
     return true;
 }
 
+// Eligible for lossless S8_K -> exact F32 decode so zero non-embed_tokens S8_K tensors remain:
+//   - format == "S8_K"
+//   - NOT embed_tokens and NOT host_ddr5_pinned residency (embed_tokens stays row-major S8_K for O_DIRECT)
+//   - NOT swizzle-eligible (M % 16 == 0, K % 256 == 0 -> goes to S8_K_T16 instead)
+//   - Total element count > 0 and divisible by 256 (valid S8_K super-block count)
+inline bool is_f32_decode_eligible_s8k(const std::string& name,
+                                       const std::string& format,
+                                       const std::vector<int64_t>& shape,
+                                       const std::string& residency = std::string()) noexcept {
+    if (format != kOptFmtS8K) return false;
+    if (is_embed_tokens_name(name)) return false;
+    if (residency == "host_ddr5_pinned") return false;
+    if (is_swizzle_eligible_s8k(name, format, shape, residency)) return false;
+    if (shape.empty()) return false;
+    uint64_t numel = 1;
+    for (int64_t d : shape) {
+        if (d <= 0) return false;
+        if (numel > (UINT64_MAX / static_cast<uint64_t>(d))) return false;
+        numel *= static_cast<uint64_t>(d);
+    }
+    return (numel % kOptS8kSbWeights) == 0;
+}
+
 // High-ROI Section 2 entries retained under --slim-aux.
 // Drops dead lookahead tables (alpha_stream_bf16, hc_lookahead_k2/k4/k6_s8k),
 // redundant 67 MiB high-ID non-ASCII skewed screen head (dfly_screen_head_s4k), and optional PLE hot seed.
@@ -1087,6 +1113,8 @@ inline bool parse_opt_layout_json(const std::string& manifest_json, StrataOptMet
             read_bool(out.experts_q4);
         } else if (key == "swizzled_tensors") {
             if (read_uint(uval)) out.swizzled_tensors = static_cast<uint32_t>(uval);
+        } else if (key == "decoded_f32_tensors") {
+            if (read_uint(uval)) out.decoded_f32_tensors = static_cast<uint32_t>(uval);
         } else if (key == "kept_row_major_s8k") {
             if (read_uint(uval)) out.kept_row_major_s8k = static_cast<uint32_t>(uval);
         } else if (key == "tile_layout_name") {

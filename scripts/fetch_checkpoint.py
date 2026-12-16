@@ -460,12 +460,24 @@ def link_or_copy(src: Path, dst: Path, copy_files: bool, dry_run: bool) -> str:
     return action
 
 
+def apply_strata_suffix(filename: str, suffix: str) -> str:
+    if not suffix or not filename.endswith(".strata"):
+        return filename
+    norm = suffix if suffix[0] in ("-", "_", ".") else ("-" + suffix)
+    stem = filename[:-7]
+    if stem.endswith(norm):
+        return filename
+    return stem + norm + ".strata"
+
+
 def build_remote_specs(args: argparse.Namespace) -> List[FileSpec]:
     src_name, dst_name, _ = PACK_SPECS[args.pack]
+    main_dst = dst_name if args.no_transform else apply_strata_suffix(dst_name, args.out_suffix)
+    mtp_dst = MTP_LOCAL_NAME if args.no_transform else apply_strata_suffix(MTP_LOCAL_NAME, args.out_suffix)
     specs = [
         FileSpec(
             role="main",
-            local_name=dst_name,
+            local_name=main_dst,
             remote_candidates=[(args.hf_repo, src_name)],
             repack=True,
             optional=False,
@@ -475,7 +487,7 @@ def build_remote_specs(args: argparse.Namespace) -> List[FileSpec]:
         specs.append(
             FileSpec(
                 role="mtp",
-                local_name=MTP_LOCAL_NAME,
+                local_name=mtp_dst,
                 remote_candidates=[(args.hf_repo, c) for c in MTP_REMOTE_CANDIDATES],
                 repack=True,
                 optional=False,
@@ -530,9 +542,10 @@ def discover_local_files(local_dir: Path, args: argparse.Namespace) -> List[Tupl
 
     found: List[Tuple[str, Path, str, bool]] = []
     src_name, dst_name, _ = PACK_SPECS[args.pack]
+    sfx = "" if args.no_transform else args.out_suffix
     main_path = local_dir / src_name
     if main_path.exists():
-        found.append(("main", main_path, dst_name, True))
+        found.append(("main", main_path, apply_strata_suffix(dst_name, sfx), True))
     else:
         # Fallback for synthetic/custom local fixtures: pick non-MTP, non-Vision .strata files
         strata_files = sorted(
@@ -541,7 +554,7 @@ def discover_local_files(local_dir: Path, args: argparse.Namespace) -> List[Tupl
         )
         if strata_files:
             fallback_dst = dst_name if args.pack == "balanced-q4" else strata_files[0].name
-            found.append(("main", strata_files[0], fallback_dst, True))
+            found.append(("main", strata_files[0], apply_strata_suffix(fallback_dst, sfx), True))
         else:
             raise FileNotFoundError(
                 f"Expected {src_name} (or any model .strata file) in {local_dir}"
@@ -552,8 +565,8 @@ def discover_local_files(local_dir: Path, args: argparse.Namespace) -> List[Tupl
         mtp_candidates += sorted(p for p in local_dir.glob("*.strata") if "mtp" in p.name.lower())
         mtp_path = next((p for p in mtp_candidates if p.exists()), None)
         if mtp_path is not None:
-            dst_name = MTP_LOCAL_NAME if "qwen4-35b-a3b" in mtp_path.name.lower() else mtp_path.name
-            found.append(("mtp", mtp_path, dst_name, True))
+            mtp_dst = MTP_LOCAL_NAME if "qwen4-35b-a3b" in mtp_path.name.lower() else mtp_path.name
+            found.append(("mtp", mtp_path, apply_strata_suffix(mtp_dst, sfx), True))
 
     if not args.no_ple:
         ple_name = PLE_FILENAMES[args.ple]
@@ -576,13 +589,13 @@ def discover_local_files(local_dir: Path, args: argparse.Namespace) -> List[Tupl
 
 def print_summary_table(results: List[OpResult], out_dir: Path, dry_run: bool) -> None:
     print()
-    print("=" * 88)
+    print("=" * 94)
     title = "CHECKPOINT FETCH & OPTIMIZATION SUMMARY (DRY RUN)" if dry_run else "CHECKPOINT FETCH & OPTIMIZATION SUMMARY"
     print(f" {title}")
     print(f" Output directory: {out_dir}")
-    print("=" * 88)
-    print(f" {'Role':<10} {'File':<36} {'Action':<18} {'Before':>10} {'After':>10}")
-    print("-" * 88)
+    print("=" * 94)
+    print(f" {'Role':<10} {'File':<42} {'Action':<18} {'Before':>10} {'After':>10}")
+    print("-" * 94)
 
     tot_in = 0
     tot_out = 0
@@ -591,15 +604,15 @@ def print_summary_table(results: List[OpResult], out_dir: Path, dry_run: bool) -
         tot_out += r.out_bytes
         b_str = fmt_bytes(r.in_bytes) if r.in_bytes else "-"
         a_str = fmt_bytes(r.out_bytes) if r.out_bytes else "-"
-        print(f" {r.role:<10} {r.name:<36} {r.action:<18} {b_str:>10} {a_str:>10}")
+        print(f" {r.role:<10} {r.name:<42} {r.action:<18} {b_str:>10} {a_str:>10}")
 
     if tot_in or tot_out:
-        print("-" * 88)
+        print("-" * 94)
         if dry_run:
-            print(f" {'TOTAL':<10} {'':<36} {'(dry-run)':<18} {fmt_bytes(tot_in):>10} {'-':>10}")
+            print(f" {'TOTAL':<10} {'':<42} {'(dry-run)':<18} {fmt_bytes(tot_in):>10} {'-':>10}")
         else:
             print(
-                f" {'TOTAL':<10} {'':<36} {fmt_delta(tot_in, tot_out):<18} "
+                f" {'TOTAL':<10} {'':<42} {fmt_delta(tot_in, tot_out):<18} "
                 f"{fmt_bytes(tot_in):>10} {fmt_bytes(tot_out):>10}"
             )
 
@@ -623,7 +636,8 @@ def print_summary_table(results: List[OpResult], out_dir: Path, dry_run: bool) -
             )
             print(
                 f"       swizzle     : tile_layout_id {s['in_tile_layout_id']} -> {s['out_tile_layout_id']} "
-                f"({s['swizzled_tensors']} S8_K_T16 swizzled, {s['kept_row_major_s8k']} row-major S8_K kept)"
+                f"({s['swizzled_tensors']} S8_K_T16 swizzled, {s.get('decoded_f32_tensors', 0)} M%16!=0->F32, "
+                f"{s['kept_row_major_s8k']} row-major S8_K kept)"
             )
             print(
                 f"       experts     : {s['total_experts']} total, {s['inv_sxd_experts']} inv_sxd "
@@ -647,11 +661,12 @@ def print_summary_table(results: List[OpResult], out_dir: Path, dry_run: bool) -
             if s.get("verified"):
                 print(
                     f"       verify      : PASS ({s['verify_rows_checked']} rows, "
+                    f"{s.get('verify_f32_tensors_checked', 0)} F32 tensors, "
                     f"{s['verify_experts_checked']} experts, "
                     f"{s['verify_cs_queries_checked']} CS queries, "
                     f"{s['verify_cs_false_prunes']} false prunes)"
                 )
-    print("=" * 88)
+    print("=" * 94)
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -676,6 +691,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         type=Path,
         default=Path("./checkpoints/qwen4-35b-a3b"),
         help="Destination directory for downloaded & optimized checkpoints.",
+    )
+    p.add_argument(
+        "--out-suffix",
+        default="",
+        help="Optional suffix inserted before .strata for repacked outputs (e.g. g11opt or =-g11opt to keep originals untouched).",
     )
     p.add_argument(
         "--from-local",
