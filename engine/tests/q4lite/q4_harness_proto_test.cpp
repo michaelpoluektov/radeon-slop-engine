@@ -1,12 +1,15 @@
 // q4_harness_proto_test.cpp - Lean unit tests for Harness IPC parsing and GDN/KV snapshot headers & I/O.
 #include "q4/harness_proto.hpp"
+#include "q4/mem_pool.hpp"
 #include "harness/snapshot_io.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <sys/stat.h>
 #include <vector>
 #include <unistd.h>
 
@@ -139,6 +142,212 @@ int main() {
         [&](uint32_t p0, uint32_t cnt, const void* src, std::string&) { std::memcpy(loaded.data() + p0 * 4096, src, cnt * 4096); return true; },
         2, kh_in, pl, br, err));
     CHECK(pl == 4 && kh_in.pos == 256 && loaded[0] == 0x40 && loaded[3 * 4096] == 0x43);
+
+    // 5. Fixed 4 MiB streaming multi-chunk (>12 MiB, >=4 chunks, non-4K tail, checksum, incremental append + ftruncate)
+    //    under real Q4_TRAP_HOST_ALLOC=1 post-seal guard (0 operator new, 0 realloc/posix_memalign).
+    {
+        const std::string sdir = "q4_snap4m_test_" + std::to_string(::getpid());
+        std::filesystem::create_directories(sdir);
+        const std::string gdn_big = sdir + "/big.gdn";
+        const std::string kv_big = sdir + "/big.kv";
+
+        auto fill_seq = [](uint8_t* p, size_t n, uint64_t seed) {
+            uint64_t x = seed;
+            for (size_t i = 0; i < n; ++i) {
+                x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+                p[i] = static_cast<uint8_t>(x >> 56);
+            }
+        };
+
+        // GDN: 12.79 MiB raw (non-4K tail: +81 B past 4 KiB) -> 13,418,496 B aligned (4 chunks across 3 boundaries).
+        GdnSnapshotHeader gh2{};
+        gh2.flags = kGdnFlagHasXlast;
+        gh2.model_hash64 = 0x5566778899AABBCCULL; gh2.geom_hash64 = 0x1020304050607080ULL;
+        gh2.gdn_dtype = 1; gh2.n_gdn_layers = 12; gh2.n_attn_layers = 4; gh2.pos = 2048;
+        gh2.ple_ctx[0] = 77; gh2.ple_ctx[1] = 88;
+        gh2.gdn_state_bytes = 1048576; gh2.gdn_hist_bytes = 65536;
+        gh2.ple_hist_bytes = 32768; gh2.ix_tail_bytes = 2064;
+        constexpr uint64_t kXlastBytes = 4113;  // deliberately non-4K
+        const uint64_t gdn_raw_sz = 12ull * (1048576ull + 65536ull) + 32768ull + 4ull * 2064ull + kXlastBytes;
+        const uint64_t gdn_pay_sz2 = compute_gdn_payload_bytes(gh2, kXlastBytes);
+        CHECK(gdn_raw_sz > 3ull * kSnapChunkBytes && (gdn_raw_sz % kDirectIoAlign) != 0);
+        CHECK(gdn_pay_sz2 == align_up_4k(gdn_raw_sz) && gdn_pay_sz2 > gdn_raw_sz);
+        std::vector<uint8_t> gsrc(static_cast<size_t>(gdn_raw_sz));
+        std::vector<uint8_t> gdst(static_cast<size_t>(gdn_pay_sz2), 0xCC);
+        fill_seq(gsrc.data(), gsrc.size(), 0xA1B2C3D4E5F60718ULL);
+        uint64_t ref_gdn_ck = fnv1a_64_update(kFnv1aOffsetBasis, gsrc.data(), gsrc.size());
+        const size_t gdn_pad = static_cast<size_t>(gdn_pay_sz2 - gdn_raw_sz);
+        alignas(64) uint8_t zeros[kDirectIoAlign] = {};
+        ref_gdn_ck = fnv1a_64_update(ref_gdn_ck, zeros, gdn_pad);
+
+        // KV: 740 KiB stride (non-4K raw payload padded to 4K), 18 pages = 13.01 MiB (4 chunks of <=5 pages),
+        //     incremental append 14->21 (+7 pages = 5.06 MiB, 2 chunks), then shrink-truncate to 19 pages.
+        constexpr uint32_t kKvRaw = 674000, kIxRaw = 81920, kStride = 757760;
+        static_assert((kKvRaw + kIxRaw) % kDirectIoAlign != 0 && kStride % kDirectIoAlign == 0);
+        KvSnapshotHeader kh2{};
+        kh2.model_hash64 = gh2.model_hash64; kh2.geom_hash64 = gh2.geom_hash64;
+        kh2.kv_fmt = 1; kh2.n_attn_layers = 10; kh2.page_tokens = 64; kh2.pos = 18 * 64; kh2.n_pages = 18;
+        kh2.kv_page_bytes = kKvRaw; kh2.ix_page_bytes = kIxRaw; kh2.record_stride = kStride;
+        std::vector<uint8_t> ksrc(static_cast<size_t>(21) * kStride, 0);
+        std::vector<uint8_t> kdst(static_cast<size_t>(21) * kStride, 0);
+        for (uint32_t p = 0; p < 21; ++p) {
+            fill_seq(ksrc.data() + static_cast<size_t>(p) * kStride, kKvRaw + kIxRaw, 0x990000ULL + p);
+        }
+        const uint64_t ref_kv_ck = fnv1a_64_update(kFnv1aOffsetBasis, ksrc.data(), static_cast<size_t>(18) * kStride);
+
+        DirectIO::warm_pool(kDefaultIoThreads);
+        AlignedBuffer fixed_buf;
+        err.reserve(512);
+        CHECK(fixed_buf.init_fixed(kSnapChunkBytes, err));
+        const void* const orig_ptr = fixed_buf.data();
+        CHECK(orig_ptr != nullptr && fixed_buf.capacity() == kSnapChunkBytes && fixed_buf.is_fixed());
+        CHECK((reinterpret_cast<uintptr_t>(orig_ptr) % kDirectIoAlign) == 0);
+
+        ::setenv("Q4_TRAP_HOST_ALLOC", "1", 1);
+        reset_host_untracked_allocs();
+        host_alloc_guard_set_sealed(true);
+
+        // Fixed buffer must refuse >4 MiB loudly with zero reallocs or operator new.
+        CHECK(!fixed_buf.reserve(kSnapChunkBytes + kDirectIoAlign, err));
+        CHECK(fixed_buf.data() == orig_ptr && fixed_buf.capacity() == kSnapChunkBytes);
+
+        // Multi-chunk streaming GDN write & read roundtrip
+        int gdn_w_chunks = 0, gdn_r_chunks = 0;
+        size_t gdn_max_w = 0, gdn_max_r = 0;
+        CHECK(write_gdn_snapshot(
+            gdn_big, gh2, gdn_pay_sz2, fixed_buf,
+            [&](uint64_t off, size_t len, void* dst, std::string&) {
+                ++gdn_w_chunks;
+                if (len > gdn_max_w) gdn_max_w = len;
+                auto* out = static_cast<uint8_t*>(dst);
+                const uint64_t raw_rem = (off < gdn_raw_sz) ? (gdn_raw_sz - off) : 0ull;
+                const size_t cp = static_cast<size_t>(std::min<uint64_t>(len, raw_rem));
+                if (cp > 0) std::memcpy(out, gsrc.data() + off, cp);
+                if (cp < len) std::memset(out + cp, 0, len - cp);
+                return true;
+            },
+            true, kDefaultIoThreads, err));
+        struct stat st_gdn{};
+        CHECK(::stat(gdn_big.c_str(), &st_gdn) == 0 &&
+              static_cast<uint64_t>(st_gdn.st_size) == sizeof(GdnSnapshotHeader) + gdn_pay_sz2);
+        CHECK(gdn_w_chunks == 4 && gdn_max_w == kSnapChunkBytes && gh2.payload_checksum == ref_gdn_ck);
+
+        GdnSnapshotExpect gexp2{gh2.model_hash64, gh2.geom_hash64, 1, 12, 4, 1048576, 65536, 32768, 2064, kXlastBytes, 8192};
+        GdnSnapshotHeader gh2_in{};
+        CHECK(read_gdn_snapshot(
+            gdn_big, gexp2, gh2_in, fixed_buf,
+            [&](const GdnSnapshotHeader&, uint64_t off, size_t len, const void* src, std::string&) {
+                ++gdn_r_chunks;
+                if (len > gdn_max_r) gdn_max_r = len;
+                std::memcpy(gdst.data() + off, src, len);
+                return true;
+            },
+            kDefaultIoThreads, err));
+        CHECK(gdn_r_chunks == 4 && gdn_max_r == kSnapChunkBytes && gh2_in.pos == 2048);
+        CHECK(std::memcmp(gdst.data(), gsrc.data(), gsrc.size()) == 0);
+        bool pad_zero = true;
+        for (size_t i = gsrc.size(); i < gdst.size(); ++i) pad_zero = pad_zero && (gdst[i] == 0);
+        CHECK(pad_zero);
+
+        // Multi-chunk streaming KV full write (18 pages >12 MiB, batch_pages=64 clamped to 5 <=4 MiB), load,
+        // incremental append (14->21 across chunk boundary), load, and ftruncate shrink (19 pages).
+        int kv_w_chunks = 0, kv_r_chunks = 0, kv_app_chunks = 0;
+        size_t kv_max_chunk = 0;
+        uint32_t pw2 = 0, pl2 = 0;
+        uint64_t bw2 = 0, br2 = 0;
+        CHECK(write_kv_snapshot(
+            kv_big, kh2, 0, 64, fixed_buf,
+            [&](uint32_t p0, uint32_t cnt, void* dst, std::string&) {
+                ++kv_w_chunks;
+                const size_t cb = static_cast<size_t>(cnt) * kStride;
+                if (cb > kv_max_chunk) kv_max_chunk = cb;
+                std::memcpy(dst, ksrc.data() + static_cast<size_t>(p0) * kStride, cb);
+                return true;
+            },
+            true, kDefaultIoThreads, pw2, bw2, err));
+        struct stat st_kv{};
+        CHECK(pw2 == 18 && kv_w_chunks == 4 && kv_max_chunk <= kSnapChunkBytes);
+        CHECK(::stat(kv_big.c_str(), &st_kv) == 0 &&
+              static_cast<uint64_t>(st_kv.st_size) == sizeof(KvSnapshotHeader) + 18ull * kStride);
+
+        KvSnapshotExpect kexp2{kh2.model_hash64, kh2.geom_hash64, 1, 10, 64, kKvRaw, kIxRaw, kStride, 8192};
+        KvSnapshotHeader kh2_in{};
+        CHECK(read_kv_snapshot(
+            kv_big, kexp2, -1, 64, fixed_buf,
+            [](uint32_t np, const KvSnapshotHeader&, std::string&) { return np == 18; },
+            [&](uint32_t p0, uint32_t cnt, const void* src, std::string&) {
+                ++kv_r_chunks;
+                std::memcpy(kdst.data() + static_cast<size_t>(p0) * kStride, src, static_cast<size_t>(cnt) * kStride);
+                return true;
+            },
+            kDefaultIoThreads, kh2_in, pl2, br2, err));
+        CHECK(pl2 == 18 && kv_r_chunks == 4 && kh2_in.payload_checksum == ref_kv_ck);
+        CHECK(std::memcmp(kdst.data(), ksrc.data(), static_cast<size_t>(18) * kStride) == 0);
+
+        kh2.pos = 21 * 64; kh2.n_pages = 21;
+        CHECK(write_kv_snapshot(
+            kv_big, kh2, 14, 64, fixed_buf,
+            [&](uint32_t p0, uint32_t cnt, void* dst, std::string&) {
+                ++kv_app_chunks;
+                std::memcpy(dst, ksrc.data() + static_cast<size_t>(p0) * kStride, static_cast<size_t>(cnt) * kStride);
+                return true;
+            },
+            false, kDefaultIoThreads, pw2, bw2, err));
+        CHECK(pw2 == 7 && kv_app_chunks == 2);
+        CHECK(::stat(kv_big.c_str(), &st_kv) == 0 &&
+              static_cast<uint64_t>(st_kv.st_size) == sizeof(KvSnapshotHeader) + 21ull * kStride);
+
+        std::memset(kdst.data(), 0, kdst.size());
+        CHECK(read_kv_snapshot(
+            kv_big, kexp2, -1, 64, fixed_buf,
+            [](uint32_t np, const KvSnapshotHeader&, std::string&) { return np == 21; },
+            [&](uint32_t p0, uint32_t cnt, const void* src, std::string&) {
+                std::memcpy(kdst.data() + static_cast<size_t>(p0) * kStride, src, static_cast<size_t>(cnt) * kStride);
+                return true;
+            },
+            kDefaultIoThreads, kh2_in, pl2, br2, err));
+        CHECK(pl2 == 21 && std::memcmp(kdst.data(), ksrc.data(), static_cast<size_t>(21) * kStride) == 0);
+
+        // Shrink-truncate to 19 pages -> exact ftruncate file size
+        kh2.pos = 19 * 64; kh2.n_pages = 19;
+        CHECK(write_kv_snapshot(
+            kv_big, kh2, 19, 64, fixed_buf,
+            [](uint32_t, uint32_t, void*, std::string&) { return true; },
+            false, kDefaultIoThreads, pw2, bw2, err));
+        CHECK(pw2 == 0 && ::stat(kv_big.c_str(), &st_kv) == 0 &&
+              static_cast<uint64_t>(st_kv.st_size) == sizeof(KvSnapshotHeader) + 19ull * kStride);
+
+        // Record stride > 4 MiB fixed buffer must fail loudly with zero allocations.
+        KvSnapshotHeader kh_huge = kh2;
+        kh_huge.n_pages = 1;
+        kh_huge.record_stride = static_cast<uint32_t>(kSnapChunkBytes + kDirectIoAlign);
+        CHECK(!write_kv_snapshot(
+            kv_big, kh_huge, 0, 1, fixed_buf,
+            [](uint32_t, uint32_t, void*, std::string&) { return true; },
+            false, kDefaultIoThreads, pw2, bw2, err));
+
+        CHECK(fixed_buf.data() == orig_ptr);
+        CHECK(fixed_buf.capacity() == kSnapChunkBytes);
+        CHECK(fixed_buf.is_fixed());
+        CHECK(host_untracked_allocs() == 0);
+        host_alloc_guard_set_sealed(false);
+
+        // Corrupt 1 byte in chunk 3 (>12 MiB offset) and verify streaming GDN checksum rejects it.
+        {
+            std::fstream f(gdn_big, std::ios::in | std::ios::out | std::ios::binary);
+            const size_t cor_off = 3u * kSnapChunkBytes + 17u;
+            f.seekp(static_cast<std::streamoff>(sizeof(GdnSnapshotHeader) + cor_off));
+            char b = static_cast<char>(gsrc[cor_off] ^ 0xFF);
+            f.write(&b, 1);
+        }
+        CHECK(!read_gdn_snapshot(
+            gdn_big, gexp2, gh2_in, fixed_buf,
+            [](const GdnSnapshotHeader&, uint64_t, size_t, const void*, std::string&) { return true; },
+            kDefaultIoThreads, err));
+        CHECK(fixed_buf.data() == orig_ptr && fixed_buf.capacity() == kSnapChunkBytes);
+
+        std::filesystem::remove_all(sdir);
+    }
 
     std::filesystem::remove_all(dir);
     if (g_bad == 0) std::printf("q4_harness_proto_test: ok\n");

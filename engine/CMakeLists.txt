@@ -246,6 +246,11 @@ if(BUILD_TESTING)
     target_link_libraries(${_t} PRIVATE q4_core)
     add_test(NAME ${_t} COMMAND ${_t})
   endforeach()
+  # Link q4_pool into q4_harness_proto_test so CPU-only snapshot tests exercise the real Q4_TRAP_HOST_ALLOC guard.
+  target_link_libraries(q4_harness_proto_test PRIVATE q4_pool)
+  if(Q4_USE_KFD)
+    set_target_properties(q4_harness_proto_test PROPERTIES LINKER_LANGUAGE CXX)
+  endif()
 
   add_executable(q4_mem_pool_test tests/q4lite/q4_mem_pool_test.cpp)
   target_link_libraries(q4_mem_pool_test PRIVATE q4_pool)

@@ -21,7 +21,12 @@ inline constexpr uint32_t kGdnFlagHasXlast = 1u << 1;
 inline constexpr char kGdnSnapMagic[8] = {'Q', '4', 'G', 'D', 'N', '0', '0', '1'};
 inline constexpr char kKvSnapMagic[8]  = {'Q', '4', 'K', 'V', '0', '0', '0', '1'};
 
-// Reusable 4 KiB-aligned host staging buffer (grows at most once; zero steady-state reallocs).
+// Fixed 4 MiB streaming snapshot chunk size (4 KiB-aligned, zero post-READY reallocs).
+inline constexpr size_t kSnapChunkBytes = 4u * 1024u * 1024u;
+
+// Reusable 4 KiB-aligned host staging buffer.
+// Once pre-allocated via init_fixed() (or seal()), never calls posix_memalign/realloc/free
+// until release()/destructor and fails loudly if any caller requests > capacity().
 class AlignedBuffer {
 public:
     AlignedBuffer() = default;
@@ -30,6 +35,10 @@ public:
     AlignedBuffer& operator=(const AlignedBuffer&) = delete;
     AlignedBuffer(AlignedBuffer&& other) noexcept;
     AlignedBuffer& operator=(AlignedBuffer&& other) noexcept;
+
+    bool init_fixed(size_t bytes, std::string& err);
+    void seal() noexcept { fixed_ = true; }
+    bool is_fixed() const noexcept { return fixed_; }
 
     bool reserve(size_t bytes, std::string& err);
     void release();
@@ -43,6 +52,7 @@ public:
 private:
     void* ptr_ = nullptr;
     size_t cap_ = 0;
+    bool fixed_ = false;
 };
 
 struct GdnSnapshotExpect {
@@ -85,13 +95,52 @@ uint64_t compute_gdn_payload_bytes(const GdnSnapshotHeader& hdr, uint64_t xlast_
 bool validate_gdn_header(const GdnSnapshotHeader& hdr, const GdnSnapshotExpect& exp, std::string& err);
 bool validate_kv_header(const KvSnapshotHeader& hdr, const KvSnapshotExpect& exp, std::string& err);
 
+// Non-allocating callable views for streaming GDN snapshot chunks (<= stage.capacity(), 4 KiB aligned).
+struct GdnFillChunkRef {
+    bool (*fn)(void*, uint64_t, size_t, void*, std::string&) = nullptr;
+    void* ctx = nullptr;
+    template <class F, std::enable_if_t<!std::is_same_v<std::decay_t<F>, GdnFillChunkRef>, int> = 0>
+    GdnFillChunkRef(F&& f) noexcept
+        : fn([](void* p, uint64_t off, size_t len, void* dst, std::string& err) -> bool {
+              return (*static_cast<std::remove_reference_t<F>*>(p))(off, len, dst, err);
+          }),
+          ctx(const_cast<void*>(static_cast<const void*>(std::addressof(f)))) {}
+    bool operator()(uint64_t off, size_t len, void* dst, std::string& err) const {
+        return fn(ctx, off, len, dst, err);
+    }
+};
+
+struct GdnConsumeChunkRef {
+    bool (*fn)(void*, const GdnSnapshotHeader&, uint64_t, size_t, const void*, std::string&) = nullptr;
+    void* ctx = nullptr;
+    template <class F, std::enable_if_t<!std::is_same_v<std::decay_t<F>, GdnConsumeChunkRef>, int> = 0>
+    GdnConsumeChunkRef(F&& f) noexcept
+        : fn([](void* p, const GdnSnapshotHeader& hdr, uint64_t off, size_t len, const void* src, std::string& err) -> bool {
+              return (*static_cast<std::remove_reference_t<F>*>(p))(hdr, off, len, src, err);
+          }),
+          ctx(const_cast<void*>(static_cast<const void*>(std::addressof(f)))) {}
+    bool operator()(const GdnSnapshotHeader& hdr, uint64_t off, size_t len, const void* src, std::string& err) const {
+        return fn(ctx, hdr, off, len, src, err);
+    }
+};
+
 // Atomic write (<path>.tmp + fsync + rename) of 4 KiB-aligned GDN header + aligned payload via 4T O_DIRECT.
 bool write_gdn_snapshot(const std::string& path, GdnSnapshotHeader& hdr, const void* payload_aligned,
                         uint64_t payload_bytes, bool with_checksum, int n_threads, std::string& err);
 
+// Streaming atomic write of GDN snapshot in <= 4 MiB chunks through a reusable 4 KiB-aligned stage buffer.
+bool write_gdn_snapshot(const std::string& path, GdnSnapshotHeader& hdr, uint64_t payload_bytes,
+                        AlignedBuffer& stage, GdnFillChunkRef fill_chunk,
+                        bool with_checksum, int n_threads, std::string& err);
+
 // Validated 4T O_DIRECT read of a GDN snapshot file (verifies header + optional FNV-1a-64 checksum).
 bool read_gdn_snapshot(const std::string& path, const GdnSnapshotExpect& exp, GdnSnapshotHeader& hdr_out,
                        AlignedBuffer& payload_out, int n_threads, std::string& err);
+
+// Streaming validated 4T O_DIRECT read of a GDN snapshot file in <= 4 MiB chunks through a reusable stage buffer.
+bool read_gdn_snapshot(const std::string& path, const GdnSnapshotExpect& exp, GdnSnapshotHeader& hdr_out,
+                       AlignedBuffer& stage, GdnConsumeChunkRef consume_chunk,
+                       int n_threads, std::string& err);
 
 // Non-allocating callable views for KV snapshot callbacks (zero std::function heap allocs).
 struct KvFillBatchRef {

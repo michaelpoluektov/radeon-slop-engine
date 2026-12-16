@@ -4,22 +4,51 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
+
+extern "C" int q4_host_alloc_is_sealed() noexcept __attribute__((weak));
 
 namespace strata::q4lite {
 
 namespace {
 
+inline bool host_alloc_is_sealed() noexcept {
+    return q4_host_alloc_is_sealed != nullptr && q4_host_alloc_is_sealed() != 0;
+}
+
+inline size_t stage_chunk_budget(const AlignedBuffer& stage) noexcept {
+    if (stage.capacity() >= kDirectIoAlign) {
+        return std::min<size_t>(stage.capacity() & ~(kDirectIoAlign - 1), kSnapChunkBytes);
+    }
+    return kSnapChunkBytes;
+}
+
 // Private O_DIRECT file I/O helpers delegating parallel chunk I/O to DirectIO's persistent zero-alloc worker pool.
 namespace snap_io {
 
-std::string sys_err(const char* op, const char* path, int e) {
-    return std::string(op) + "(" + (path ? path : "") + "): " + std::strerror(e);
+void assign_fmt(std::string& dst, const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) {
+        dst.clear();
+        return;
+    }
+    const size_t len = static_cast<size_t>(n) < sizeof(buf) ? static_cast<size_t>(n) : (sizeof(buf) - 1);
+    dst.assign(buf, len);
+}
+
+void set_sys_err(std::string& dst, const char* op, const char* path, int e) {
+    assign_fmt(dst, "%s(%s): %s", op, path ? path : "", std::strerror(e));
 }
 
 bool open_with_direct_fallback(const char* path, int flags, mode_t mode, int& fd_out, bool& is_direct,
@@ -34,13 +63,13 @@ bool open_with_direct_fallback(const char* path, int flags, mode_t mode, int& fd
         return true;
     }
     if (errno != EINVAL && errno != EOPNOTSUPP && errno != EPERM) {
-        err = sys_err("open", path, errno);
+        set_sys_err(err, "open", path, errno);
         return false;
     }
 #endif
     int fd2 = ::open(path, flags, mode);
     if (fd2 < 0) {
-        err = sys_err("open", path, errno);
+        set_sys_err(err, "open", path, errno);
         return false;
     }
     fd_out = fd2;
@@ -74,11 +103,11 @@ bool pread_all(int fd, void* dst, size_t bytes, uint64_t off, std::string& err) 
         const ssize_t r = ::pread(fd, p + done, bytes - done, static_cast<off_t>(off + done));
         if (r < 0) {
             if (errno == EINTR) continue;
-            err = std::string("pread failed: ") + std::strerror(errno);
+            assign_fmt(err, "pread failed: %s", std::strerror(errno));
             return false;
         }
         if (r == 0) {
-            err = "pread: unexpected EOF";
+            err.assign("pread: unexpected EOF");
             return false;
         }
         done += static_cast<size_t>(r);
@@ -93,12 +122,21 @@ bool pwrite_all(int fd, const void* src, size_t bytes, uint64_t off, std::string
         const ssize_t w = ::pwrite(fd, p + done, bytes - done, static_cast<off_t>(off + done));
         if (w < 0) {
             if (errno == EINTR) continue;
-            err = std::string("pwrite failed: ") + std::strerror(errno);
+            assign_fmt(err, "pwrite failed: %s", std::strerror(errno));
             return false;
         }
         done += static_cast<size_t>(w);
     }
     return true;
+}
+
+bool ftruncate_exact(int fd, uint64_t exact_size, const char* path, std::string& err) {
+    for (;;) {
+        if (::ftruncate(fd, static_cast<off_t>(exact_size)) == 0) return true;
+        if (errno == EINTR) continue;
+        set_sys_err(err, "ftruncate", path, errno);
+        return false;
+    }
 }
 
 bool read_parallel(int fd, bool is_direct, uint64_t file_offset, void* dst, size_t bytes, int n_threads,
@@ -124,7 +162,7 @@ bool write_parallel(int fd, bool is_direct, uint64_t file_offset, const void* sr
 bool make_tmp_path(const std::string& path, char* buf, size_t cap, std::string& err) {
     const int n = std::snprintf(buf, cap, "%s.tmp", path.c_str());
     if (n <= 0 || static_cast<size_t>(n) >= cap) {
-        err = "snapshot path too long";
+        err.assign("snapshot path too long");
         return false;
     }
     return true;
@@ -132,14 +170,14 @@ bool make_tmp_path(const std::string& path, char* buf, size_t cap, std::string& 
 
 bool commit_atomic(int& fd, const char* tmp_path, const char* final_path, std::string& err) {
     if (::fsync(fd) != 0) {
-        err = sys_err("fsync", tmp_path, errno);
+        set_sys_err(err, "fsync", tmp_path, errno);
         close_fd(fd);
         ::unlink(tmp_path);
         return false;
     }
     close_fd(fd);
     if (::rename(tmp_path, final_path) != 0) {
-        err = sys_err("rename", final_path, errno);
+        set_sys_err(err, "rename", final_path, errno);
         ::unlink(tmp_path);
         return false;
     }
@@ -152,9 +190,11 @@ bool commit_atomic(int& fd, const char* tmp_path, const char* final_path, std::s
 
 AlignedBuffer::~AlignedBuffer() { release(); }
 
-AlignedBuffer::AlignedBuffer(AlignedBuffer&& other) noexcept : ptr_(other.ptr_), cap_(other.cap_) {
+AlignedBuffer::AlignedBuffer(AlignedBuffer&& other) noexcept
+    : ptr_(other.ptr_), cap_(other.cap_), fixed_(other.fixed_) {
     other.ptr_ = nullptr;
     other.cap_ = 0;
+    other.fixed_ = false;
 }
 
 AlignedBuffer& AlignedBuffer::operator=(AlignedBuffer&& other) noexcept {
@@ -162,19 +202,40 @@ AlignedBuffer& AlignedBuffer::operator=(AlignedBuffer&& other) noexcept {
         release();
         ptr_ = other.ptr_;
         cap_ = other.cap_;
+        fixed_ = other.fixed_;
         other.ptr_ = nullptr;
         other.cap_ = 0;
+        other.fixed_ = false;
     }
     return *this;
 }
 
+bool AlignedBuffer::init_fixed(size_t bytes, std::string& err) {
+    if (bytes == 0) {
+        err.assign("AlignedBuffer::init_fixed: size must be > 0");
+        return false;
+    }
+    if (!reserve(bytes, err)) return false;
+    fixed_ = true;
+    return true;
+}
+
 bool AlignedBuffer::reserve(size_t bytes, std::string& err) {
+    if (bytes > (std::numeric_limits<size_t>::max() - kDirectIoAlign)) {
+        err.assign("AlignedBuffer: size overflow");
+        return false;
+    }
     const size_t aligned = static_cast<size_t>(align_up_4k(std::max<size_t>(bytes, kDirectIoAlign)));
     if (ptr_ && cap_ >= aligned) return true;
+    if (fixed_ || host_alloc_is_sealed()) {
+        snap_io::assign_fmt(err, "AlignedBuffer: fixed/sealed capacity (%zu B) exceeded by request (%zu B)",
+                            cap_, aligned);
+        return false;
+    }
     void* p = nullptr;
     const int rc = ::posix_memalign(&p, kDirectIoAlign, aligned);
     if (rc != 0 || !p) {
-        err = std::string("AlignedBuffer: posix_memalign failed: ") + std::strerror(rc);
+        snap_io::assign_fmt(err, "AlignedBuffer: posix_memalign failed: %s", std::strerror(rc));
         return false;
     }
     if (ptr_) std::free(ptr_);
@@ -189,6 +250,7 @@ void AlignedBuffer::release() {
         ptr_ = nullptr;
     }
     cap_ = 0;
+    fixed_ = false;
 }
 
 bool snapshot_checksum_env() {
@@ -206,41 +268,41 @@ uint64_t compute_gdn_payload_bytes(const GdnSnapshotHeader& hdr, uint64_t xlast_
 
 bool validate_gdn_header(const GdnSnapshotHeader& hdr, const GdnSnapshotExpect& exp, std::string& err) {
     if (std::memcmp(hdr.magic, kGdnSnapMagic, 8) != 0) {
-        err = "GDN snapshot: bad magic";
+        err.assign("GDN snapshot: bad magic");
         return false;
     }
     if (hdr.version != kSnapVersion) {
-        err = "GDN snapshot: unsupported version " + std::to_string(hdr.version);
+        snap_io::assign_fmt(err, "GDN snapshot: unsupported version %u", hdr.version);
         return false;
     }
     if (exp.model_hash64 != 0 && hdr.model_hash64 != exp.model_hash64) {
-        err = "GDN snapshot: model_hash64 mismatch";
+        err.assign("GDN snapshot: model_hash64 mismatch");
         return false;
     }
     if (exp.geom_hash64 != 0 && hdr.geom_hash64 != exp.geom_hash64) {
-        err = "GDN snapshot: geom_hash64 mismatch";
+        err.assign("GDN snapshot: geom_hash64 mismatch");
         return false;
     }
     if (hdr.gdn_dtype != exp.gdn_dtype) {
-        err = "GDN snapshot: gdn_dtype mismatch";
+        err.assign("GDN snapshot: gdn_dtype mismatch");
         return false;
     }
     if (hdr.n_gdn_layers != exp.n_gdn_layers || hdr.n_attn_layers != exp.n_attn_layers) {
-        err = "GDN snapshot: layer count mismatch";
+        err.assign("GDN snapshot: layer count mismatch");
         return false;
     }
     if (hdr.gdn_state_bytes != exp.gdn_state_bytes || hdr.gdn_hist_bytes != exp.gdn_hist_bytes ||
         hdr.ple_hist_bytes != exp.ple_hist_bytes || hdr.ix_tail_bytes != exp.ix_tail_bytes) {
-        err = "GDN snapshot: state buffer size mismatch";
+        err.assign("GDN snapshot: state buffer size mismatch");
         return false;
     }
     if (hdr.pos < 0 || (exp.max_ctx > 0 && hdr.pos > exp.max_ctx)) {
-        err = "GDN snapshot: pos out of range (" + std::to_string(hdr.pos) + ")";
+        snap_io::assign_fmt(err, "GDN snapshot: pos out of range (%d)", hdr.pos);
         return false;
     }
     const uint64_t expected_payload = compute_gdn_payload_bytes(hdr, exp.xlast_bytes);
     if (hdr.payload_bytes != expected_payload || (hdr.payload_bytes % kDirectIoAlign) != 0) {
-        err = "GDN snapshot: payload_bytes mismatch";
+        err.assign("GDN snapshot: payload_bytes mismatch");
         return false;
     }
     return true;
@@ -248,40 +310,40 @@ bool validate_gdn_header(const GdnSnapshotHeader& hdr, const GdnSnapshotExpect& 
 
 bool validate_kv_header(const KvSnapshotHeader& hdr, const KvSnapshotExpect& exp, std::string& err) {
     if (std::memcmp(hdr.magic, kKvSnapMagic, 8) != 0) {
-        err = "KV snapshot: bad magic";
+        err.assign("KV snapshot: bad magic");
         return false;
     }
     if (hdr.version != kSnapVersion) {
-        err = "KV snapshot: unsupported version " + std::to_string(hdr.version);
+        snap_io::assign_fmt(err, "KV snapshot: unsupported version %u", hdr.version);
         return false;
     }
     if (exp.model_hash64 != 0 && hdr.model_hash64 != exp.model_hash64) {
-        err = "KV snapshot: model_hash64 mismatch";
+        err.assign("KV snapshot: model_hash64 mismatch");
         return false;
     }
     if (exp.geom_hash64 != 0 && hdr.geom_hash64 != exp.geom_hash64) {
-        err = "KV snapshot: geom_hash64 mismatch";
+        err.assign("KV snapshot: geom_hash64 mismatch");
         return false;
     }
     if (hdr.kv_fmt != exp.kv_fmt) {
-        err = "KV snapshot: kv_fmt mismatch";
+        err.assign("KV snapshot: kv_fmt mismatch");
         return false;
     }
     if (hdr.n_attn_layers != exp.n_attn_layers || hdr.page_tokens != exp.page_tokens) {
-        err = "KV snapshot: geometry/page_tokens mismatch";
+        err.assign("KV snapshot: geometry/page_tokens mismatch");
         return false;
     }
     if (hdr.kv_page_bytes != exp.kv_page_bytes || hdr.ix_page_bytes != exp.ix_page_bytes ||
         hdr.record_stride != exp.record_stride || hdr.record_stride == 0 || (hdr.record_stride % kDirectIoAlign) != 0) {
-        err = "KV snapshot: page layout/record_stride mismatch";
+        err.assign("KV snapshot: page layout/record_stride mismatch");
         return false;
     }
     if (hdr.pos < 0 || (exp.max_ctx > 0 && hdr.pos > exp.max_ctx)) {
-        err = "KV snapshot: pos out of range (" + std::to_string(hdr.pos) + ")";
+        snap_io::assign_fmt(err, "KV snapshot: pos out of range (%d)", hdr.pos);
         return false;
     }
     if (exp.max_ctx > 0 && static_cast<uint64_t>(hdr.n_pages) * hdr.page_tokens > static_cast<uint64_t>(exp.max_ctx)) {
-        err = "KV snapshot: n_pages exceeds max_ctx";
+        err.assign("KV snapshot: n_pages exceeds max_ctx");
         return false;
     }
     return true;
@@ -290,11 +352,11 @@ bool validate_kv_header(const KvSnapshotHeader& hdr, const KvSnapshotExpect& exp
 bool write_gdn_snapshot(const std::string& path, GdnSnapshotHeader& hdr, const void* payload_aligned,
                         uint64_t payload_bytes, bool with_checksum, int n_threads, std::string& err) {
     if ((payload_bytes % kDirectIoAlign) != 0) {
-        err = "GDN_SAVE: payload_bytes not 4 KiB aligned";
+        err.assign("GDN_SAVE: payload_bytes not 4 KiB aligned");
         return false;
     }
     if (payload_bytes > 0 && (!payload_aligned || (reinterpret_cast<uintptr_t>(payload_aligned) % kDirectIoAlign) != 0)) {
-        err = "GDN_SAVE: payload buffer not 4 KiB aligned";
+        err.assign("GDN_SAVE: payload buffer not 4 KiB aligned");
         return false;
     }
     std::memcpy(hdr.magic, kGdnSnapMagic, 8);
@@ -316,8 +378,100 @@ bool write_gdn_snapshot(const std::string& path, GdnSnapshotHeader& hdr, const v
     if (!snap_io::open_rw_create(tmp_path, fd, is_direct, err)) return false;
 
     alignas(4096) GdnSnapshotHeader hdr_aligned = hdr;
-    if (!snap_io::pwrite_all(fd, &hdr_aligned, sizeof(hdr_aligned), 0, err) ||
-        !snap_io::write_parallel(fd, is_direct, sizeof(hdr_aligned), payload_aligned, static_cast<size_t>(payload_bytes), n_threads, err)) {
+    if (!snap_io::pwrite_all(fd, &hdr_aligned, sizeof(hdr_aligned), 0, err)) {
+        snap_io::close_fd(fd);
+        ::unlink(tmp_path);
+        return false;
+    }
+    const auto* src = static_cast<const uint8_t*>(payload_aligned);
+    for (uint64_t off = 0; off < payload_bytes;) {
+        const size_t chunk_len = static_cast<size_t>(std::min<uint64_t>(kSnapChunkBytes, payload_bytes - off));
+        if (!snap_io::write_parallel(fd, is_direct, sizeof(hdr_aligned) + off, src + off, chunk_len, n_threads, err)) {
+            snap_io::close_fd(fd);
+            ::unlink(tmp_path);
+            return false;
+        }
+        off += chunk_len;
+    }
+    if (!snap_io::ftruncate_exact(fd, sizeof(hdr_aligned) + payload_bytes, tmp_path, err)) {
+        snap_io::close_fd(fd);
+        ::unlink(tmp_path);
+        return false;
+    }
+    return snap_io::commit_atomic(fd, tmp_path, path.c_str(), err);
+}
+
+bool write_gdn_snapshot(const std::string& path, GdnSnapshotHeader& hdr, uint64_t payload_bytes,
+                        AlignedBuffer& stage, GdnFillChunkRef fill_chunk,
+                        bool with_checksum, int n_threads, std::string& err) {
+    if ((payload_bytes % kDirectIoAlign) != 0) {
+        err.assign("GDN_SAVE: payload_bytes not 4 KiB aligned");
+        return false;
+    }
+    if (payload_bytes > 0 && !fill_chunk.fn) {
+        err.assign("GDN_SAVE: missing fill_chunk callback");
+        return false;
+    }
+    const size_t chunk_cap = stage_chunk_budget(stage);
+    if (payload_bytes > 0) {
+        const size_t need = static_cast<size_t>(std::min<uint64_t>(payload_bytes, chunk_cap));
+        if (!stage.reserve(need, err)) return false;
+        if (!stage.data() || (reinterpret_cast<uintptr_t>(stage.data()) % kDirectIoAlign) != 0) {
+            err.assign("GDN_SAVE: stage buffer not 4 KiB aligned");
+            return false;
+        }
+    }
+
+    std::memcpy(hdr.magic, kGdnSnapMagic, 8);
+    hdr.version = kSnapVersion;
+    hdr.payload_bytes = payload_bytes;
+    std::memset(hdr.reserved, 0, sizeof(hdr.reserved));
+    hdr.flags &= ~kSnapFlagChecksum;
+    hdr.payload_checksum = 0;
+
+    char tmp_path[4096];
+    if (!snap_io::make_tmp_path(path, tmp_path, sizeof(tmp_path), err)) return false;
+    int fd = -1;
+    bool is_direct = false;
+    if (!snap_io::open_rw_create(tmp_path, fd, is_direct, err)) return false;
+
+    alignas(4096) GdnSnapshotHeader hdr_aligned = hdr;
+    if (!snap_io::pwrite_all(fd, &hdr_aligned, sizeof(hdr_aligned), 0, err)) {
+        snap_io::close_fd(fd);
+        ::unlink(tmp_path);
+        return false;
+    }
+
+    uint64_t ck = kFnv1aOffsetBasis;
+    for (uint64_t off = 0; off < payload_bytes;) {
+        const size_t chunk_len = static_cast<size_t>(std::min<uint64_t>(chunk_cap, payload_bytes - off));
+        if (!fill_chunk(off, chunk_len, stage.data(), err)) {
+            snap_io::close_fd(fd);
+            ::unlink(tmp_path);
+            return false;
+        }
+        if (with_checksum) {
+            ck = fnv1a_64_update(ck, stage.data(), chunk_len);
+        }
+        if (!snap_io::write_parallel(fd, is_direct, sizeof(hdr_aligned) + off, stage.data(), chunk_len, n_threads, err)) {
+            snap_io::close_fd(fd);
+            ::unlink(tmp_path);
+            return false;
+        }
+        off += chunk_len;
+    }
+
+    if (with_checksum) {
+        hdr.flags |= kSnapFlagChecksum;
+        hdr.payload_checksum = ck;
+        hdr_aligned = hdr;
+        if (!snap_io::pwrite_all(fd, &hdr_aligned, sizeof(hdr_aligned), 0, err)) {
+            snap_io::close_fd(fd);
+            ::unlink(tmp_path);
+            return false;
+        }
+    }
+    if (!snap_io::ftruncate_exact(fd, sizeof(hdr_aligned) + payload_bytes, tmp_path, err)) {
         snap_io::close_fd(fd);
         ::unlink(tmp_path);
         return false;
@@ -333,7 +487,7 @@ bool read_gdn_snapshot(const std::string& path, const GdnSnapshotExpect& exp, Gd
 
     struct stat st{};
     if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(GdnSnapshotHeader))) {
-        err = "GDN_LOAD: file missing or truncated header";
+        err.assign("GDN_LOAD: file missing or truncated header");
         snap_io::close_fd(fd);
         return false;
     }
@@ -348,7 +502,8 @@ bool read_gdn_snapshot(const std::string& path, const GdnSnapshotExpect& exp, Gd
     }
     const uint64_t need_size = sizeof(GdnSnapshotHeader) + hdr_aligned.payload_bytes;
     if (static_cast<uint64_t>(st.st_size) < need_size) {
-        err = "GDN_LOAD: file truncated (got " + std::to_string(st.st_size) + ", need " + std::to_string(need_size) + ")";
+        snap_io::assign_fmt(err, "GDN_LOAD: file truncated (got %lld, need %llu)",
+                            static_cast<long long>(st.st_size), static_cast<unsigned long long>(need_size));
         snap_io::close_fd(fd);
         return false;
     }
@@ -365,9 +520,84 @@ bool read_gdn_snapshot(const std::string& path, const GdnSnapshotExpect& exp, Gd
     if ((hdr_aligned.flags & kSnapFlagChecksum) != 0) {
         const uint64_t got = fnv1a_64_update(kFnv1aOffsetBasis, payload_out.data(), static_cast<size_t>(hdr_aligned.payload_bytes));
         if (got != hdr_aligned.payload_checksum) {
-            err = "GDN_LOAD: payload checksum mismatch";
+            err.assign("GDN_LOAD: payload checksum mismatch");
             return false;
         }
+    }
+    hdr_out = hdr_aligned;
+    return true;
+}
+
+bool read_gdn_snapshot(const std::string& path, const GdnSnapshotExpect& exp, GdnSnapshotHeader& hdr_out,
+                       AlignedBuffer& stage, GdnConsumeChunkRef consume_chunk,
+                       int n_threads, std::string& err) {
+    int fd = -1;
+    bool is_direct = false;
+    if (!snap_io::open_ro(path.c_str(), fd, is_direct, err)) return false;
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(GdnSnapshotHeader))) {
+        err.assign("GDN_LOAD: file missing or truncated header");
+        snap_io::close_fd(fd);
+        return false;
+    }
+    alignas(4096) GdnSnapshotHeader hdr_aligned{};
+    if (!snap_io::pread_all(fd, &hdr_aligned, sizeof(hdr_aligned), 0, err)) {
+        snap_io::close_fd(fd);
+        return false;
+    }
+    if (!validate_gdn_header(hdr_aligned, exp, err)) {
+        snap_io::close_fd(fd);
+        return false;
+    }
+    const uint64_t need_size = sizeof(GdnSnapshotHeader) + hdr_aligned.payload_bytes;
+    if (static_cast<uint64_t>(st.st_size) < need_size) {
+        snap_io::assign_fmt(err, "GDN_LOAD: file truncated (got %lld, need %llu)",
+                            static_cast<long long>(st.st_size), static_cast<unsigned long long>(need_size));
+        snap_io::close_fd(fd);
+        return false;
+    }
+    if (hdr_aligned.payload_bytes > 0 && !consume_chunk.fn) {
+        err.assign("GDN_LOAD: missing consume_chunk callback");
+        snap_io::close_fd(fd);
+        return false;
+    }
+
+    const size_t chunk_cap = stage_chunk_budget(stage);
+    if (hdr_aligned.payload_bytes > 0) {
+        const size_t need = static_cast<size_t>(std::min<uint64_t>(hdr_aligned.payload_bytes, chunk_cap));
+        if (!stage.reserve(need, err)) {
+            snap_io::close_fd(fd);
+            return false;
+        }
+        if (!stage.data() || (reinterpret_cast<uintptr_t>(stage.data()) % kDirectIoAlign) != 0) {
+            err.assign("GDN_LOAD: stage buffer not 4 KiB aligned");
+            snap_io::close_fd(fd);
+            return false;
+        }
+    }
+
+    const bool verify_ck = (hdr_aligned.flags & kSnapFlagChecksum) != 0;
+    uint64_t ck = kFnv1aOffsetBasis;
+    for (uint64_t off = 0; off < hdr_aligned.payload_bytes;) {
+        const size_t chunk_len = static_cast<size_t>(std::min<uint64_t>(chunk_cap, hdr_aligned.payload_bytes - off));
+        if (!snap_io::read_parallel(fd, is_direct, sizeof(GdnSnapshotHeader) + off, stage.data(), chunk_len, n_threads, err)) {
+            snap_io::close_fd(fd);
+            return false;
+        }
+        if (verify_ck) {
+            ck = fnv1a_64_update(ck, stage.data(), chunk_len);
+        }
+        if (!consume_chunk(hdr_aligned, off, chunk_len, stage.data(), err)) {
+            snap_io::close_fd(fd);
+            return false;
+        }
+        off += chunk_len;
+    }
+    snap_io::close_fd(fd);
+    if (verify_ck && ck != hdr_aligned.payload_checksum) {
+        err.assign("GDN_LOAD: payload checksum mismatch");
+        return false;
     }
     hdr_out = hdr_aligned;
     return true;
@@ -381,16 +611,24 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
     pages_written_out = 0;
     bytes_written_out = 0;
     if (target_hdr.record_stride == 0 || (target_hdr.record_stride % kDirectIoAlign) != 0) {
-        err = "KV_SAVE: bad record_stride";
+        err.assign("KV_SAVE: bad record_stride");
         return false;
     }
     if (from_page > target_hdr.n_pages) {
-        err = "KV_SAVE: from_page (" + std::to_string(from_page) + ") exceeds slot pages (" + std::to_string(target_hdr.n_pages) + ")";
+        snap_io::assign_fmt(err, "KV_SAVE: from_page (%u) exceeds slot pages (%u)", from_page, target_hdr.n_pages);
         return false;
     }
-    const uint32_t step = std::max<uint32_t>(1, batch_pages);
     const uint32_t to_write = target_hdr.n_pages - from_page;
     const uint64_t stride = target_hdr.record_stride;
+    const size_t cap_budget = stage_chunk_budget(stage);
+    if (to_write > 0 && stride > cap_budget) {
+        snap_io::assign_fmt(err, "KV_SAVE: record_stride (%llu B) exceeds stage buffer (%zu B)",
+                            static_cast<unsigned long long>(stride), cap_budget);
+        return false;
+    }
+    const uint32_t max_step = (stride <= cap_budget) ? static_cast<uint32_t>(cap_budget / stride) : 1u;
+    const uint32_t req_step = (batch_pages == 0) ? max_step : batch_pages;
+    const uint32_t step = std::max<uint32_t>(1, std::min(req_step, max_step));
 
     alignas(4096) KvSnapshotHeader hdr = target_hdr;
     std::memcpy(hdr.magic, kKvSnapMagic, 8);
@@ -450,9 +688,15 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
             hdr.flags &= ~kSnapFlagChecksum;
             hdr.payload_checksum = 0;
         }
+        const uint64_t exact_sz = sizeof(hdr) + static_cast<uint64_t>(to_write) * stride;
+        if (!snap_io::ftruncate_exact(fd, exact_sz, tmp_path, err)) {
+            snap_io::close_fd(fd);
+            ::unlink(tmp_path);
+            return false;
+        }
         if (!snap_io::commit_atomic(fd, tmp_path, path.c_str(), err)) return false;
         pages_written_out = to_write;
-        bytes_written_out = sizeof(hdr) + static_cast<uint64_t>(to_write) * stride;
+        bytes_written_out = exact_sz;
         return true;
     }
 
@@ -463,7 +707,7 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
 
     struct stat st{};
     if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(KvSnapshotHeader))) {
-        err = "KV_SAVE: existing file missing or truncated header";
+        err.assign("KV_SAVE: existing file missing or truncated header");
         snap_io::close_fd(fd);
         return false;
     }
@@ -486,8 +730,14 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
         return false;
     }
     if (existing.n_pages < from_page) {
-        err = "KV_SAVE: existing file has " + std::to_string(existing.n_pages) +
-              " pages, cannot append from_page=" + std::to_string(from_page);
+        snap_io::assign_fmt(err, "KV_SAVE: existing file has %u pages, cannot append from_page=%u",
+                            existing.n_pages, from_page);
+        snap_io::close_fd(fd);
+        return false;
+    }
+    const uint64_t base_need = sizeof(hdr) + static_cast<uint64_t>(from_page) * stride;
+    if (static_cast<uint64_t>(st.st_size) < base_need) {
+        snap_io::assign_fmt(err, "KV_SAVE: existing file truncated before from_page=%u", from_page);
         snap_io::close_fd(fd);
         return false;
     }
@@ -509,10 +759,9 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
             p += cnt;
         }
     }
-    if (existing.n_pages > target_hdr.n_pages) {
-        const off_t new_sz = static_cast<off_t>(sizeof(hdr) + static_cast<uint64_t>(target_hdr.n_pages) * stride);
-        if (::ftruncate(fd, new_sz) != 0) {
-            err = snap_io::sys_err("ftruncate", path.c_str(), errno);
+    const uint64_t new_sz = sizeof(hdr) + static_cast<uint64_t>(target_hdr.n_pages) * stride;
+    if (existing.n_pages > target_hdr.n_pages || static_cast<uint64_t>(st.st_size) > new_sz) {
+        if (!snap_io::ftruncate_exact(fd, new_sz, path.c_str(), err)) {
             snap_io::close_fd(fd);
             return false;
         }
@@ -525,7 +774,7 @@ bool write_kv_snapshot(const std::string& path, const KvSnapshotHeader& target_h
         return false;
     }
     if (::fsync(fd) != 0) {
-        err = snap_io::sys_err("fsync", path.c_str(), errno);
+        snap_io::set_sys_err(err, "fsync", path.c_str(), errno);
         snap_io::close_fd(fd);
         return false;
     }
@@ -549,7 +798,7 @@ bool read_kv_snapshot(const std::string& path, const KvSnapshotExpect& exp, int 
 
     struct stat st{};
     if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(KvSnapshotHeader))) {
-        err = "KV_LOAD: file missing or truncated header";
+        err.assign("KV_LOAD: file missing or truncated header");
         snap_io::close_fd(fd);
         return false;
     }
@@ -565,25 +814,36 @@ bool read_kv_snapshot(const std::string& path, const KvSnapshotExpect& exp, int 
     const uint64_t stride = hdr.record_stride;
     const uint64_t need_size = sizeof(hdr) + static_cast<uint64_t>(hdr.n_pages) * stride;
     if (static_cast<uint64_t>(st.st_size) < need_size) {
-        err = "KV_LOAD: file truncated (got " + std::to_string(st.st_size) + ", need " + std::to_string(need_size) + ")";
+        snap_io::assign_fmt(err, "KV_LOAD: file truncated (got %lld, need %llu)",
+                            static_cast<long long>(st.st_size), static_cast<unsigned long long>(need_size));
         snap_io::close_fd(fd);
         return false;
     }
     uint32_t to_load = hdr.n_pages;
     if (req_pages >= 0) {
         if (static_cast<uint32_t>(req_pages) > hdr.n_pages) {
-            err = "KV_LOAD: requested pages (" + std::to_string(req_pages) + ") exceeds file pages (" + std::to_string(hdr.n_pages) + ")";
+            snap_io::assign_fmt(err, "KV_LOAD: requested pages (%d) exceeds file pages (%u)", req_pages, hdr.n_pages);
             snap_io::close_fd(fd);
             return false;
         }
         to_load = static_cast<uint32_t>(req_pages);
     }
+    const size_t cap_budget = stage_chunk_budget(stage);
+    if (to_load > 0 && stride > cap_budget) {
+        snap_io::assign_fmt(err, "KV_LOAD: record_stride (%llu B) exceeds stage buffer (%zu B)",
+                            static_cast<unsigned long long>(stride), cap_budget);
+        snap_io::close_fd(fd);
+        return false;
+    }
+    const uint32_t max_step = (stride <= cap_budget) ? static_cast<uint32_t>(cap_budget / stride) : 1u;
+    const uint32_t req_step = (batch_pages == 0) ? max_step : batch_pages;
+    const uint32_t step = std::max<uint32_t>(1, std::min(req_step, max_step));
+
     // Allocate physical pages upfront so OOM_KV_PAGES fails cleanly before reading disk payload.
     if (!alloc_pages(to_load, hdr, err)) {
         snap_io::close_fd(fd);
         return false;
     }
-    const uint32_t step = std::max<uint32_t>(1, batch_pages);
     const bool verify_ck = ((hdr.flags & kSnapFlagChecksum) != 0) && (to_load == hdr.n_pages);
     uint64_t ck = kFnv1aOffsetBasis;
     if (to_load > 0) {
@@ -610,7 +870,7 @@ bool read_kv_snapshot(const std::string& path, const KvSnapshotExpect& exp, int 
     }
     snap_io::close_fd(fd);
     if (verify_ck && ck != hdr.payload_checksum) {
-        err = "KV_LOAD: payload checksum mismatch";
+        err.assign("KV_LOAD: payload checksum mismatch");
         return false;
     }
     hdr_out = hdr;

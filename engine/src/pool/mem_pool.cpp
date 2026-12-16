@@ -103,6 +103,10 @@ void q4_host_alloc_allow_pop() noexcept {
     if (t_host_alloc_allow_depth > 0) --t_host_alloc_allow_depth;
 }
 
+int q4_host_alloc_is_sealed() noexcept {
+    return g_host_alloc_sealed.load(std::memory_order_acquire) ? 1 : 0;
+}
+
 }  // extern "C"
 
 void* operator new(std::size_t size) {

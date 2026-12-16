@@ -1182,6 +1182,36 @@ public:
         return l;
     }
 
+    bool gdn_slot_spans(int k, GdnSlotSpan* gdn_out, size_t gdn_cap, size_t& gdn_n,
+                        GdnSlotSpan* ix_out, size_t ix_cap, size_t& ix_n, std::string& err) const override {
+        gdn_n = 0;
+        ix_n = 0;
+        if (!m_ || k < 0 || k >= S_) { err.assign("gdn_slot_spans: invalid slot"); return false; }
+        const size_t need_g = gdn_layers_.size() * 2u;
+        const size_t need_i = attn_layers_.size() * 4u;
+        if (need_g > gdn_cap || need_i > ix_cap || (need_g > 0 && !gdn_out) || (need_i > 0 && !ix_out)) {
+            err.assign("gdn_slot_spans: output span buffer too small");
+            return false;
+        }
+        const size_t hb = gdn_hist_bytes(gs_);
+        for (int il : gdn_layers_) {
+            const GdnState& st = gdn_[il + k * nl_ * T_].st;
+            void* sptr = use_gdn_bf16_ ? static_cast<void*>(st.S_bf16) : static_cast<void*>(st.S);
+            gdn_out[gdn_n++] = GdnSlotSpan{sptr, static_cast<uint64_t>(gdn_st_bytes_per_layer_)};
+            gdn_out[gdn_n++] = GdnSlotSpan{st.hist, static_cast<uint64_t>(hb)};
+        }
+        const size_t tail_b = static_cast<size_t>(3 * as_.ixd) * sizeof(float);
+        const size_t dead_b = static_cast<size_t>(as_.ixd) * sizeof(float);
+        for (int il : attn_layers_) {
+            const AttnState& st = attn_[il + k * nl_ * T_].st;
+            ix_out[ix_n++] = GdnSlotSpan{st.ix_tail, static_cast<uint64_t>(tail_b)};
+            ix_out[ix_n++] = GdnSlotSpan{st.ix_dead, static_cast<uint64_t>(dead_b)};
+            ix_out[ix_n++] = GdnSlotSpan{st.ix_block_pos, static_cast<uint64_t>(sizeof(int32_t))};
+            ix_out[ix_n++] = GdnSlotSpan{nullptr, static_cast<uint64_t>(16u - sizeof(int32_t))};
+        }
+        return true;
+    }
+
     bool export_gdn_slot(int k, void* gdn_dst, void* ix_dst, cudaStream_t s, std::string& err) const override {
         if (!m_ || k < 0 || k >= S_) { err = "export_gdn_slot: invalid slot"; return false; }
         auto* gp = static_cast<uint8_t*>(gdn_dst);

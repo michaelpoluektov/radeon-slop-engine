@@ -732,6 +732,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         reset();
     }
     select_slot(0);
+    if (!I.snap_buf.init_fixed(kSnapChunkBytes, err)) return false;
     return true;
 }
 
@@ -2752,17 +2753,108 @@ uint64_t Q4Engine::slot_prefix_hash(int slot) const {
     return p_->slots[slot].prefix_hash;
 }
 
+namespace {
+
+constexpr uint8_t kSnapSliceDev = 0;
+constexpr uint8_t kSnapSliceHost = 1;
+constexpr uint8_t kSnapSliceZero = 2;
+
+struct SnapSlice {
+    void* ptr = nullptr;
+    uint64_t bytes = 0;
+    uint8_t kind = kSnapSliceZero;
+};
+
+struct SnapSliceCursor {
+    const SnapSlice* segs = nullptr;
+    size_t n_segs = 0;
+    size_t idx = 0;
+    uint64_t seg_off = 0;
+    uint64_t cur_off = 0;
+
+    bool seek(uint64_t target) noexcept {
+        if (target == cur_off) return true;
+        idx = 0;
+        seg_off = 0;
+        cur_off = 0;
+        while (idx < n_segs && cur_off + segs[idx].bytes <= target) {
+            cur_off += segs[idx].bytes;
+            ++idx;
+        }
+        if (target == cur_off) return true;
+        if (idx >= n_segs) return false;
+        seg_off = target - cur_off;
+        cur_off = target;
+        return true;
+    }
+};
+
+bool stream_snap_slices(SnapSliceCursor& cur, uint64_t off, size_t len, void* host_buf, bool d2h,
+                        cudaStream_t stream, const char* tag, std::string& err) {
+    if (!cur.seek(off)) {
+        err.assign("GDN snapshot: chunk offset out of range");
+        return false;
+    }
+    auto* hptr = static_cast<uint8_t*>(host_buf);
+    size_t pos = 0;
+    bool any_gpu = false;
+    bool ok = true;
+    while (pos < len) {
+        while (cur.idx < cur.n_segs && cur.seg_off >= cur.segs[cur.idx].bytes) {
+            ++cur.idx;
+            cur.seg_off = 0;
+        }
+        if (cur.idx >= cur.n_segs) {
+            err.assign("GDN snapshot: chunk length exceeds segment layout");
+            ok = false;
+            break;
+        }
+        const SnapSlice& s = cur.segs[cur.idx];
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(len - pos, s.bytes - cur.seg_off));
+        if (s.kind == kSnapSliceDev) {
+            auto* dptr = static_cast<uint8_t*>(s.ptr) + cur.seg_off;
+            const cudaError_t ce = d2h
+                ? cudaMemcpyAsync(hptr + pos, dptr, take, cudaMemcpyDeviceToHost, stream)
+                : cudaMemcpyAsync(dptr, hptr + pos, take, cudaMemcpyHostToDevice, stream);
+            if (!cu_ok(ce, tag, err)) {
+                ok = false;
+                break;
+            }
+            any_gpu = true;
+        } else if (s.kind == kSnapSliceHost) {
+            auto* bptr = static_cast<uint8_t*>(s.ptr) + cur.seg_off;
+            if (d2h) std::memcpy(hptr + pos, bptr, take);
+            else std::memcpy(bptr, hptr + pos, take);
+        } else if (d2h) {
+            std::memset(hptr + pos, 0, take);
+        }
+        pos += take;
+        cur.seg_off += take;
+        cur.cur_off += take;
+        if (cur.seg_off == s.bytes) {
+            ++cur.idx;
+            cur.seg_off = 0;
+        }
+    }
+    if (any_gpu) {
+        const cudaError_t se = cudaStreamSynchronize(stream);
+        if (ok && !cu_ok(se, tag, err)) ok = false;
+    }
+    return ok;
+}
+
+}  // namespace
+
 bool Q4Engine::gdn_save(int slot, const std::string& path, uint64_t& bytes_out, double& ms_out, std::string& err) {
     bytes_out = 0;
     ms_out = 0.0;
-    if (!p_ || !m_ || !p_->mix) { err = "GDN_SAVE: engine not initialised"; return false; }
+    if (!p_ || !m_ || !p_->mix) { err.assign("GDN_SAVE: engine not initialised"); return false; }
     Impl& I = *p_;
-    if (slot < 0 || slot >= I.nslots) { err = "GDN_SAVE: invalid slot"; return false; }
-    struct SnapGuard { AlignedBuffer& b; cudaStream_t s; ~SnapGuard() { if (b.bytes()) { cudaStreamSynchronize(s); b.release(); } } } snap_guard{I.snap_buf, I.s};
+    if (slot < 0 || slot >= I.nslots) { err.assign("GDN_SAVE: invalid slot"); return false; }
     const auto t0 = std::chrono::steady_clock::now();
     const Q4Cfg& c = m_->cfg;
     const Mixers::GdnSlotLayout lay = I.mix->gdn_slot_layout();
-    const float* ph = (slot == I.cur) ? I.ple_hist : I.slots[slot].hist;
+    float* ph = (slot == I.cur) ? I.ple_hist : I.slots[slot].hist;
     const uint64_t ple_hb = (I.has_ple && ph) ? (sizeof(float) * static_cast<uint64_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram) : 0ull;
     const uint64_t xlast_b = static_cast<uint64_t>(c.D) * sizeof(float);
 
@@ -2787,26 +2879,47 @@ bool Q4Engine::gdn_save(int slot, const std::string& path, uint64_t& bytes_out, 
     const uint64_t ix_total = static_cast<uint64_t>(lay.n_attn_layers) * lay.ix_tail_bytes;
     const uint64_t raw_payload = gdn_total + ple_hb + ix_total + ((hdr.flags & kGdnFlagHasXlast) ? xlast_b : 0ull);
     const uint64_t payload_bytes = align_up_4k(raw_payload);
-    if (!I.snap_buf.reserve(static_cast<size_t>(payload_bytes), err)) return false;
 
-    uint8_t* base = I.snap_buf.bytes();
-    uint8_t* gdn_ptr = base;
-    uint8_t* ple_ptr = gdn_ptr + gdn_total;
-    uint8_t* ix_ptr = ple_ptr + ple_hb;
-    uint8_t* xl_ptr = ix_ptr + ix_total;
-    if (ple_hb > 0) {
-        if (!cu_ok(cudaMemcpyAsync(ple_ptr, ph, static_cast<size_t>(ple_hb), cudaMemcpyDeviceToHost, I.s), "GDN_SAVE ple_hist D2H", err)) {
-            return false;
-        }
+    Mixers::GdnSlotSpan gdn_spans[256];
+    Mixers::GdnSlotSpan ix_spans[256];
+    size_t gdn_n = 0, ix_n = 0;
+    if (!I.mix->gdn_slot_spans(slot, gdn_spans, 256, gdn_n, ix_spans, 256, ix_n, err)) return false;
+
+    SnapSlice segs[512];
+    size_t n_segs = 0;
+    uint64_t seg_total = 0;
+    auto push_seg = [&](void* ptr, uint64_t bytes, uint8_t kind) -> bool {
+        if (bytes == 0) return true;
+        if (n_segs >= 512) { err.assign("GDN_SAVE: segment table overflow"); return false; }
+        segs[n_segs++] = SnapSlice{ptr, bytes, kind};
+        seg_total += bytes;
+        return true;
+    };
+    for (size_t i = 0; i < gdn_n; ++i) {
+        if (!push_seg(gdn_spans[i].ptr, gdn_spans[i].bytes, gdn_spans[i].ptr ? kSnapSliceDev : kSnapSliceZero)) return false;
     }
-    if (!I.mix->export_gdn_slot(slot, gdn_ptr, ix_ptr, I.s, err)) return false;
+    if (ple_hb > 0 && !push_seg(ph, ple_hb, kSnapSliceDev)) return false;
+    for (size_t i = 0; i < ix_n; ++i) {
+        if (!push_seg(ix_spans[i].ptr, ix_spans[i].bytes, ix_spans[i].ptr ? kSnapSliceDev : kSnapSliceZero)) return false;
+    }
     if ((hdr.flags & kGdnFlagHasXlast) != 0) {
-        std::memcpy(xl_ptr, I.slots[slot].xlast.data(), static_cast<size_t>(xlast_b));
+        if (!push_seg(I.slots[slot].xlast.data(), xlast_b, kSnapSliceHost)) return false;
     }
     if (payload_bytes > raw_payload) {
-        std::memset(base + raw_payload, 0, static_cast<size_t>(payload_bytes - raw_payload));
+        if (!push_seg(nullptr, payload_bytes - raw_payload, kSnapSliceZero)) return false;
     }
-    if (!write_gdn_snapshot(path, hdr, I.snap_buf.data(), payload_bytes, snapshot_checksum_env(), kDefaultIoThreads, err)) {
+    if (seg_total != payload_bytes) {
+        err.assign("GDN_SAVE: segment layout size mismatch");
+        return false;
+    }
+
+    SnapSliceCursor cur{segs, n_segs, 0, 0, 0};
+    if (!write_gdn_snapshot(
+            path, hdr, payload_bytes, I.snap_buf,
+            [&](uint64_t off, size_t len, void* dst, std::string& e) {
+                return stream_snap_slices(cur, off, len, dst, /*d2h=*/true, I.s, "GDN_SAVE D2H", e);
+            },
+            snapshot_checksum_env(), kDefaultIoThreads, err)) {
         return false;
     }
     bytes_out = sizeof(GdnSnapshotHeader) + payload_bytes;
@@ -2818,11 +2931,10 @@ bool Q4Engine::gdn_load(int slot, const std::string& path, int& pos_out, uint64_
     pos_out = 0;
     bytes_out = 0;
     ms_out = 0.0;
-    if (!p_ || !m_ || !p_->mix) { err = "GDN_LOAD: engine not initialised"; return false; }
+    if (!p_ || !m_ || !p_->mix) { err.assign("GDN_LOAD: engine not initialised"); return false; }
     Impl& I = *p_;
-    if (slot < 0 || slot >= I.nslots) { err = "GDN_LOAD: invalid slot"; return false; }
-    if (I.spec_open) { err = "GDN_LOAD: speculative window open"; return false; }
-    struct SnapGuard { AlignedBuffer& b; cudaStream_t s; ~SnapGuard() { if (b.bytes()) { cudaStreamSynchronize(s); b.release(); } } } snap_guard{I.snap_buf, I.s};
+    if (slot < 0 || slot >= I.nslots) { err.assign("GDN_LOAD: invalid slot"); return false; }
+    if (I.spec_open) { err.assign("GDN_LOAD: speculative window open"); return false; }
     const auto t0 = std::chrono::steady_clock::now();
     const Q4Cfg& c = m_->cfg;
     const Mixers::GdnSlotLayout lay = I.mix->gdn_slot_layout();
@@ -2843,23 +2955,65 @@ bool Q4Engine::gdn_load(int slot, const std::string& path, int& pos_out, uint64_
     exp.xlast_bytes = xlast_b;
     exp.max_ctx = opt.max_ctx;
 
-    GdnSnapshotHeader hdr{};
-    if (!read_gdn_snapshot(path, exp, hdr, I.snap_buf, kDefaultIoThreads, err)) return false;
+    Mixers::GdnSlotSpan gdn_spans[256];
+    Mixers::GdnSlotSpan ix_spans[256];
+    size_t gdn_n = 0, ix_n = 0;
+    if (!I.mix->gdn_slot_spans(slot, gdn_spans, 256, gdn_n, ix_spans, 256, ix_n, err)) return false;
 
-    const uint64_t gdn_total = static_cast<uint64_t>(lay.n_gdn_layers) * (lay.gdn_state_bytes + lay.gdn_hist_bytes);
-    const uint64_t ix_total = static_cast<uint64_t>(lay.n_attn_layers) * lay.ix_tail_bytes;
-    const uint8_t* base = I.snap_buf.bytes();
-    const uint8_t* gdn_ptr = base;
-    const uint8_t* ple_ptr = gdn_ptr + gdn_total;
-    const uint8_t* ix_ptr = ple_ptr + ple_hb;
-    const uint8_t* xl_ptr = ix_ptr + ix_total;
-
-    if (ple_hb > 0) {
-        if (!cu_ok(cudaMemcpyAsync(ph, ple_ptr, static_cast<size_t>(ple_hb), cudaMemcpyHostToDevice, I.s), "GDN_LOAD ple_hist H2D", err)) {
-            return false;
-        }
+    SnapSlice segs[512];
+    size_t n_segs = 0;
+    uint64_t base_bytes = 0;
+    auto push_seg = [&](void* ptr, uint64_t bytes, uint8_t kind) -> bool {
+        if (bytes == 0) return true;
+        if (n_segs >= 512) { err.assign("GDN_LOAD: segment table overflow"); return false; }
+        segs[n_segs++] = SnapSlice{ptr, bytes, kind};
+        base_bytes += bytes;
+        return true;
+    };
+    for (size_t i = 0; i < gdn_n; ++i) {
+        if (!push_seg(gdn_spans[i].ptr, gdn_spans[i].bytes, gdn_spans[i].ptr ? kSnapSliceDev : kSnapSliceZero)) return false;
     }
-    if (!I.mix->import_gdn_slot(slot, gdn_ptr, ix_ptr, hdr.pos, I.s, err)) return false;
+    if (ple_hb > 0 && !push_seg(ph, ple_hb, kSnapSliceDev)) return false;
+    for (size_t i = 0; i < ix_n; ++i) {
+        if (!push_seg(ix_spans[i].ptr, ix_spans[i].bytes, ix_spans[i].ptr ? kSnapSliceDev : kSnapSliceZero)) return false;
+    }
+
+    SnapSliceCursor cur{segs, n_segs, 0, 0, 0};
+    bool segs_finalized = false;
+    GdnSnapshotHeader hdr{};
+    if (!read_gdn_snapshot(
+            path, exp, hdr, I.snap_buf,
+            [&](const GdnSnapshotHeader& h, uint64_t off, size_t len, const void* src, std::string& e) -> bool {
+                if (!segs_finalized) {
+                    segs_finalized = true;
+                    uint64_t total_b = base_bytes;
+                    if ((h.flags & kGdnFlagHasXlast) != 0) {
+                        if (I.slots[slot].xlast.size() < static_cast<size_t>(c.D)) {
+                            e.assign("GDN_LOAD: slot xlast buffer not pre-allocated");
+                            return false;
+                        }
+                        if (n_segs >= 512) { e.assign("GDN_LOAD: segment table overflow"); return false; }
+                        segs[n_segs++] = SnapSlice{I.slots[slot].xlast.data(), xlast_b, kSnapSliceHost};
+                        total_b += xlast_b;
+                    }
+                    if (h.payload_bytes > total_b) {
+                        if (n_segs >= 512) { e.assign("GDN_LOAD: segment table overflow"); return false; }
+                        segs[n_segs++] = SnapSlice{nullptr, h.payload_bytes - total_b, kSnapSliceZero};
+                        total_b = h.payload_bytes;
+                    }
+                    if (total_b != h.payload_bytes) {
+                        e.assign("GDN_LOAD: segment layout size mismatch");
+                        return false;
+                    }
+                    cur.n_segs = n_segs;
+                }
+                return stream_snap_slices(cur, off, len, const_cast<void*>(src), /*d2h=*/false, I.s, "GDN_LOAD H2D", e);
+            },
+            kDefaultIoThreads, err)) {
+        return false;
+    }
+
+    I.mix->set_slot_pos(slot, hdr.pos);
     // Restore ix_pooled[pos / 4] = ix_dead so rewinding to an earlier GDN checkpoint over a superset KV file is exact.
     if (!I.mix->refresh_ix_after_load(slot, hdr.pos, true, I.s, err)) return false;
 
@@ -2871,13 +3025,7 @@ bool Q4Engine::gdn_load(int slot, const std::string& path, int& pos_out, uint64_
     I.slots[slot].prefix_hash = hdr.token_prefix_hash;
     I.slots[slot].has_gdn_pos = true;
     I.slots[slot].gdn_pos = hdr.pos;
-    if ((hdr.flags & kGdnFlagHasXlast) != 0) {
-        if (I.slots[slot].xlast.size() != static_cast<size_t>(c.D)) I.slots[slot].xlast.resize(static_cast<size_t>(c.D));
-        std::memcpy(I.slots[slot].xlast.data(), xl_ptr, static_cast<size_t>(xlast_b));
-        I.slots[slot].has_xlast = true;
-    } else {
-        I.slots[slot].has_xlast = false;
-    }
+    I.slots[slot].has_xlast = ((hdr.flags & kGdnFlagHasXlast) != 0);
     I.pre_valid = false;
     I.emb_pre_valid = false;
     I.hint.clear();
@@ -2895,11 +3043,10 @@ bool Q4Engine::kv_save(int slot, const std::string& path, int from_page, uint32_
     total_pages_out = 0;
     bytes_out = 0;
     ms_out = 0.0;
-    if (!p_ || !m_ || !p_->mix) { err = "KV_SAVE: engine not initialised"; return false; }
+    if (!p_ || !m_ || !p_->mix) { err.assign("KV_SAVE: engine not initialised"); return false; }
     Impl& I = *p_;
-    if (slot < 0 || slot >= I.nslots) { err = "KV_SAVE: invalid slot"; return false; }
-    if (from_page < 0) { err = "KV_SAVE: negative from_page"; return false; }
-    struct SnapGuard { AlignedBuffer& b; cudaStream_t s; ~SnapGuard() { if (b.bytes()) { cudaStreamSynchronize(s); b.release(); } } } snap_guard{I.snap_buf, I.s};
+    if (slot < 0 || slot >= I.nslots) { err.assign("KV_SAVE: invalid slot"); return false; }
+    if (from_page < 0) { err.assign("KV_SAVE: negative from_page"); return false; }
     const auto t0 = std::chrono::steady_clock::now();
     const Mixers::KvSlotLayout lay = I.mix->kv_slot_layout();
     const int cur_pos = slot_pos(slot);
@@ -2919,9 +3066,11 @@ bool Q4Engine::kv_save(int slot, const std::string& path, int from_page, uint32_
     hdr.record_stride = lay.record_stride;
     hdr.token_prefix_hash = I.slots[slot].prefix_hash;
 
-    constexpr uint32_t kKvBatchPages = 64;
+    const uint32_t kv_batch_pages = (lay.record_stride > 0 && lay.record_stride <= I.snap_buf.capacity())
+                                        ? std::max<uint32_t>(1, static_cast<uint32_t>(I.snap_buf.capacity() / lay.record_stride))
+                                        : 1u;
     if (!write_kv_snapshot(
-            path, hdr, static_cast<uint32_t>(from_page), kKvBatchPages, I.snap_buf,
+            path, hdr, static_cast<uint32_t>(from_page), kv_batch_pages, I.snap_buf,
             [&](uint32_t p0, uint32_t cnt, void* dst, std::string& e) {
                 return I.mix->export_kv_pages(slot, p0, cnt, dst, lay.record_stride, I.s, e);
             },
@@ -2939,11 +3088,10 @@ bool Q4Engine::kv_load(int slot, const std::string& path, int req_pages, uint32_
     pos_out = 0;
     bytes_out = 0;
     ms_out = 0.0;
-    if (!p_ || !m_ || !p_->mix) { err = "KV_LOAD: engine not initialised"; return false; }
+    if (!p_ || !m_ || !p_->mix) { err.assign("KV_LOAD: engine not initialised"); return false; }
     Impl& I = *p_;
-    if (slot < 0 || slot >= I.nslots) { err = "KV_LOAD: invalid slot"; return false; }
-    if (I.spec_open) { err = "KV_LOAD: speculative window open"; return false; }
-    struct SnapGuard { AlignedBuffer& b; cudaStream_t s; ~SnapGuard() { if (b.bytes()) { cudaStreamSynchronize(s); b.release(); } } } snap_guard{I.snap_buf, I.s};
+    if (slot < 0 || slot >= I.nslots) { err.assign("KV_LOAD: invalid slot"); return false; }
+    if (I.spec_open) { err.assign("KV_LOAD: speculative window open"); return false; }
     const auto t0 = std::chrono::steady_clock::now();
     const Mixers::KvSlotLayout lay = I.mix->kv_slot_layout();
 
@@ -2958,11 +3106,13 @@ bool Q4Engine::kv_load(int slot, const std::string& path, int req_pages, uint32_
     exp.record_stride = lay.record_stride;
     exp.max_ctx = opt.max_ctx;
 
-    constexpr uint32_t kKvBatchPages = 64;
+    const uint32_t kv_batch_pages = (lay.record_stride > 0 && lay.record_stride <= I.snap_buf.capacity())
+                                        ? std::max<uint32_t>(1, static_cast<uint32_t>(I.snap_buf.capacity() / lay.record_stride))
+                                        : 1u;
     KvSnapshotHeader hdr{};
     bool allocated = false;
     const bool ok = read_kv_snapshot(
-        path, exp, req_pages, kKvBatchPages, I.snap_buf,
+        path, exp, req_pages, kv_batch_pages, I.snap_buf,
         [&](uint32_t n_pages, const KvSnapshotHeader&, std::string& e) {
             if (!I.mix->alloc_kv_slot_pages(slot, n_pages, I.s, e)) return false;
             allocated = true;

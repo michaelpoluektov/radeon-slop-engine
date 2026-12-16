@@ -152,7 +152,18 @@ public:
         (void)src; (void)dst; (void)src_pos; (void)s; shared_pages = 0; err = "fork_slot: not supported"; return false;
     }
     virtual void set_slot_pos(int k, int pos) { (void)k; (void)pos; }
+    struct GdnSlotSpan {
+        void* ptr = nullptr;    // Device pointer, or nullptr for zero-padding bytes
+        uint64_t bytes = 0;
+    };
     virtual GdnSlotLayout gdn_slot_layout() const { return {}; }
+    virtual bool gdn_slot_spans(int k, GdnSlotSpan* gdn_out, size_t gdn_cap, size_t& gdn_n,
+                                GdnSlotSpan* ix_out, size_t ix_cap, size_t& ix_n, std::string& err) const {
+        (void)k; (void)gdn_out; (void)gdn_cap; (void)ix_out; (void)ix_cap;
+        gdn_n = 0; ix_n = 0;
+        err = "gdn_slot_spans: not supported";
+        return false;
+    }
     virtual bool export_gdn_slot(int k, void* gdn_dst, void* ix_dst, cudaStream_t s, std::string& err) const {
         (void)k; (void)gdn_dst; (void)ix_dst; (void)s; err = "export_gdn_slot: not supported"; return false;
     }
