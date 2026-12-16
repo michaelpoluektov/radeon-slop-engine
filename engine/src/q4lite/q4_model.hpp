@@ -158,8 +158,8 @@ struct LoadOptions {
     int device = 0;
     uint64_t reserve_bytes = 0;      // VRAM to leave free (activations, KV, state)
     bool embed_on_host = false;      // keep embed_tokens in pinned host memory (12 GB cards; the lookup copies N rows)
-    bool embed_on_disk = false;      // offload embed_tokens to NVMe O_DIRECT + bounded LRU (~8.2 MiB, saves 520 MiB RAM)
-    int embed_cache_rows = 4096;     // LRU row capacity when embed_on_disk == true
+    bool embed_on_disk = false;      // offload embed_tokens to NVMe O_DIRECT + bounded LRU (~33 MiB at 16K rows, saves ~490 MiB RAM)
+    int embed_cache_rows = 16384;    // LRU row capacity when embed_on_disk == true (pre-allocated once before seal())
     std::function<void(uint64_t)> on_progress;   // optional cumulative loaded trunk-byte callback (null outside --serve)
 };
 

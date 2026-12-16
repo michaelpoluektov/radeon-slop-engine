@@ -507,6 +507,25 @@ struct VerifyCostModel {
     void set_screen_head(bool use_screen) noexcept {
         draft_base_ms = use_screen ? 1.80f : 2.25f;
         draft_extra_branch_ms = use_screen ? 0.35f : 0.38f;
+        refresh_base_ms = use_screen ? 1.80f : 2.25f;
+        refresh_per_tok_ms = use_screen ? 0.28f : 0.35f;
+    }
+
+    // Dynamically scales draft & refresh costs from active adaptive S8_K vocab size M (arbitrary M).
+    void set_adaptive_vocab(int active_rows) noexcept {
+        if (active_rows <= 0) return;
+        const float m_ratio = static_cast<float>(active_rows) / 16384.0f;
+        draft_base_ms = std::clamp(1.36f + 0.491f * m_ratio, 1.40f, 6.00f);
+        draft_extra_branch_ms = std::clamp(0.24f + 0.09f * m_ratio, 0.25f, 0.70f);
+        // With n>=2 grouped MTP MoE + dead-row masking, refresh(k) runs 1 active-path body + 1 head_top4(1).
+        refresh_base_ms = draft_base_ms;
+        refresh_per_tok_ms = 0.28f;
+    }
+
+    // Graphed N=1 MTP step + GPU radix sampler removes 993 KiB D2H, CPU make_dist, and separate draft_seed_root.
+    void set_n1_gpu_fused(bool on) noexcept {
+        n1_fallback_extra_ms = on ? 0.35f : 2.25f;
+        n1_sampled_d2h_ms = on ? sampled_radix_extra_ms : 2.50f;
     }
 
     float predict_verify_ms_unscaled(int N, float E_unique_total, int ctx_pos,
@@ -612,6 +631,20 @@ struct DraftCalibrator {
     void reset_sequence() noexcept {
         eta_ema = 1.00f;
         eta_sfx_ema = 1.00f;
+    }
+
+    // Calibrates truncated-softmax Platt bias when drafting over an M-row adaptive draft vocabulary (M < V).
+    void set_adaptive_vocab(int active_rows, int full_vocab = 248320) noexcept {
+        if (active_rows <= 0 || full_vocab <= 0 || active_rows >= full_vocab) {
+            platt_b_greedy = 0.00f;
+            platt_b_t1 = -0.35f;
+            return;
+        }
+        const float ref_log = std::log(static_cast<float>(full_vocab) / 16384.0f);
+        const float cur_log = std::log(static_cast<float>(full_vocab) / static_cast<float>(active_rows));
+        const float scale = (ref_log > 1e-4f) ? std::clamp(cur_log / ref_log, 0.0f, 1.5f) : 0.0f;
+        platt_b_greedy = -0.22f * scale;
+        platt_b_t1 = -0.35f - 0.17f * scale;
     }
 
     static inline float sigmoidf_safe(float x) noexcept {
@@ -819,6 +852,18 @@ public:
         have_observed_temp_ = false;
         last_observed_temp_ = 0.0f;
         custom_priors_ = false;
+    }
+
+    // Soft turn boundary: preserves warm hardware latency_scale, temperature state, and ~85% of session EMAs
+    // across multi-turn conversations instead of wiping to cold defaults on every turn.
+    void on_new_turn() noexcept {
+        cal_.eta_ema = std::clamp(0.85f * cal_.eta_ema + 0.15f * 1.00f, cal_.eta_min, cal_.eta_max);
+        cal_.eta_sfx_ema = std::clamp(0.80f * cal_.eta_sfx_ema + 0.20f * 1.00f, 0.65f, 1.15f);
+        lambda_ = std::clamp(0.90f * lambda_ + 0.10f * cfg_.lambda_init, cfg_.lambda_min, cfg_.lambda_max);
+        alpha_prior_ = std::clamp(0.90f * alpha_prior_ + 0.10f * cfg_.alpha_prior_init, 0.25f, 0.96f);
+        tree_.clear();
+        ws_.clear();
+        summary_ = RoundSummary{};
     }
 
     // -------------------------------------------------------------------------

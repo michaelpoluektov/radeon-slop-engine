@@ -10,6 +10,7 @@
 #include "q4_halo.hpp"
 #include "q4_adaptive_vocab.hpp"
 #include "q4_mtp_q4math.hpp"
+#include "q4/kfd_replay.hpp"
 #include "q4/mem_pool.hpp"
 #include "q4/runtime_config.hpp"
 #include "ling32_kernels.hpp"
@@ -103,14 +104,30 @@ __global__ void add_bcast_kernel(const float* __restrict__ h2, const float* __re
     R[at] = h2[at] + e2[static_cast<size_t>(t) * D + (i % D)];
 }
 __global__ void map_emb_ids_kernel(const int* __restrict__ ids, const int32_t* __restrict__ lut, int V, int limit, int n, int* __restrict__ out) {
+    // Route any OOV token to the dedicated zero-filled sentinel row at index `limit` instead of clamping to slot 0 ("!").
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const int id = ids[i];
         if (lut) {
             const int32_t m = (id >= 0 && id < V) ? lut[id] : -1;
-            out[i] = (m >= 0 && m < limit) ? static_cast<int>(m) : 0;
+            out[i] = (m >= 0 && m < limit) ? static_cast<int>(m) : limit;
         } else {
-            out[i] = (id >= 0 && id < limit) ? id : 0;
+            out[i] = (id >= 0 && id < limit) ? id : limit;
         }
+    }
+}
+// Masks dead rejected rows [keep .. n-1] in MTP refresh so their top-k router indices mirror row (keep - 1).
+// Combined with grouped_route deduplication (n >= 2), rejected rows load ZERO extra unique MTP experts from DRAM
+// while kept rows [0 .. keep-1] remain bit-identical (select_row discards rows >= keep).
+__global__ void mask_dead_ridx_kernel(int* __restrict__ ridx, const int* __restrict__ keep_dev, int n, int top_k) {
+    const int k_raw = *keep_dev;
+    const int k = (k_raw < 1) ? 1 : (k_raw > n ? n : k_raw);
+    if (k >= n) return;
+    const int src_row = k - 1;
+    const int total = (n - k) * top_k;
+    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) {
+        const int t = k + (idx / top_k);
+        const int j = idx % top_k;
+        ridx[t * top_k + j] = ridx[src_row * top_k + j];
     }
 }
 __global__ void gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int* __restrict__ out) {
@@ -760,12 +777,14 @@ struct Q4Mtp::Impl {
     int32_t* d_head_ids = nullptr;
     bool d_head_ids_from_pool = false;
     int* d_head_idx = nullptr;      // single int in arena (ip + 80) for body() argmax gather
+    int* d_n1_keep = nullptr;       // single int in arena (ip + 84) holding constant 1 for graphed N=1 step
     SlotUpdate* h_av_plan = nullptr;
     SlotUpdate* d_av_upd = nullptr;
     uint8_t* h_av_emb_stage = nullptr;
     bool av_stage_from_pool = false;
     int adaptive_rows = 0;
     bool use_adaptive = false;
+    mutable uint32_t av_save_ticks = 0;
 
     // Dynamic batched tree drafting (b = 1..4) + winning-path refresh
     struct MtpBatchMetaPod {
@@ -789,6 +808,23 @@ struct Q4Mtp::Impl {
     int gstate_dyn_ref_lin[17] = {0};
     cudaGraphExec_t g_dyn_ref_tree[17] = {nullptr};
     int gstate_dyn_ref_tree[17] = {0};
+    cudaGraphExec_t g_mtp_n1 = nullptr;
+    int gstate_mtp_n1 = 0;
+    const float* g_n1_R = nullptr;
+    const int* g_n1_tok = nullptr;
+    bool last_graph_was_cold = false;
+    void destroy_graphs() {
+        for (cudaGraphExec_t& g : g_mtp_batch) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        for (cudaGraphExec_t& g : g_dyn_ref_lin) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        for (cudaGraphExec_t& g : g_dyn_ref_tree) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        if (g_mtp_n1) { cudaGraphExecDestroy(g_mtp_n1); g_mtp_n1 = nullptr; }
+        for (int& v : gstate_mtp_batch) v = 0;
+        for (int& v : gstate_dyn_ref_lin) v = 0;
+        for (int& v : gstate_dyn_ref_tree) v = 0;
+        gstate_mtp_n1 = 0;
+        g_n1_R = nullptr;
+        g_n1_tok = nullptr;
+    }
     // ExpertCostModel (owned here so its slab lives in StaticPool::HostControl before global_pool().seal())
     ExpertCostModel expert_model;
     void* em_slab = nullptr;
@@ -803,23 +839,35 @@ struct Q4Mtp::Impl {
               const int32_t* d_anc_in = nullptr, const int32_t* d_kv_slot_in = nullptr);
     void head_top4(int b, const float* R_rows, gpu::MtpDraftTop4Dev* out_top4, cudaStream_t st);
     template <class BodyFn>
-    bool run_graph(cudaGraphExec_t& ge, int& state, BodyFn&& body_fn, std::string& err);
+    bool run_graph(cudaGraphExec_t& ge, int& state, BodyFn&& body_fn, std::string& err, bool capture_only = false);
     bool apply_vocab_updates_gpu(const SlotUpdate* upd, int n, std::string& err);
 
     void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout) {
         gpu::hc_norm(R, w.norm, n, c.hc, c.D, c.eps, hn, s);
-        gemv_mtp(w.down, c.hc_rank, c.hcD(), hn, n, t, s, q8tmp, false);
-        if (inject) gemv_mtp(w.inject, c.hc, c.hcD(), hn, n, raw, s, q8tmp, true);
+        if (inject) {
+            const bool pre_q8 = q8tmp && n >= 1 && n <= 16 && (c.hcD() & 255) == 0 &&
+                                (w.down.bits == 4 || w.down.bits == 8) && (w.inject.bits == 4 || w.inject.bits == 8);
+            if (pre_q8) gpu::quant_q8(hn, q8tmp, n, c.hcD(), false, s);
+            const bool conc_ok = pre_q8 || ((w.down.bits != 4 && w.down.bits != 8) && (w.inject.bits != 4 && w.inject.bits != 8));
+            {
+                q4kfd::ConcurrentScope conc(s, conc_ok);
+                gemv_mtp(w.down, c.hc_rank, c.hcD(), hn, n, t, s, pre_q8 ? q8tmp : (conc_ok ? nullptr : q8tmp), pre_q8);
+                gemv_mtp(w.inject, c.hc, c.hcD(), hn, n, raw, s, pre_q8 ? q8tmp : (conc_ok ? nullptr : q8tmp), pre_q8);
+            }
+        } else {
+            gemv_mtp(w.down, c.hc_rank, c.hcD(), hn, n, t, s, q8tmp, false);
+        }
         gpu::hc_down_act(t, n, c.hc_rank, c.hc, s);
         gemv_mtp(w.up, c.hcD(), c.hc_rank, t, n, u, s, q8tmp, false);
         gpu::hc_mix(u, hn, n, c.hc, c.D, xout, s);
     }
-    void moe_routed(int n) {
+    void moe_routed(int n, bool xr_q8_ready = false) {
         const int P = n * c.top_k;
-        if (n >= 16 && have_gw) {
+        // Enable grouped MoE expert deduplication for n >= 2 (covers linear refresh N=2..15 & tree frontier b=2..4; zero extra pool bytes).
+        if (n >= 2 && have_gw) {
             gpu::grouped_route(gw, ridx, P, s);
             if (q8_max > 0 && n <= q8_max) {
-                gpu::quant_q8(xr, q8x, n, c.D, false, s);
+                if (!xr_q8_ready) gpu::quant_q8(xr, q8x, n, c.D, false, s);
                 gpu::grouped_gu_q8(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, q8x, gu, s);
                 gpu::moe_act(sec4, d_experts, 0, ridx, gu, n, c.top_k, c.I_moe, 0.0f, false, q8a, true, s, slab_tab);
                 gpu::grouped_dn_q8(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, q8a, ye, s);
@@ -829,7 +877,7 @@ struct Q4Mtp::Impl {
                 gpu::grouped_dn(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, act, ye, s);
             }
         } else if (q8_max > 0 && n <= q8_max) {
-            gpu::quant_q8(xr, q8x, n, c.D, false, s);
+            if (!xr_q8_ready) gpu::quant_q8(xr, q8x, n, c.D, false, s);
             gpu::moe_gu(sec4, d_experts, 0, ridx, n, c.top_k, c.n_exp, c.D, c.I_moe, q8x, true, gu, s, slab_tab);
             gpu::moe_act(sec4, d_experts, 0, ridx, gu, n, c.top_k, c.I_moe, 0.0f, false, q8a, true, s, slab_tab);
             gpu::moe_dn(sec4, d_experts, 0, ridx, n, c.top_k, c.n_exp, c.D, c.I_moe, q8a, true, ye, s, slab_tab);
@@ -1181,7 +1229,9 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     I.Rsel = static_cast<float*>(take(HD * 4));
     {
         int* ip = static_cast<int*>(take(128 * 4));
-        I.d_pn = ip; I.d_report = ip + 8; I.d_pos_off = ip + 64; I.d_mtp_p0 = ip + 72; I.d_head_idx = ip + 80;
+        I.d_pn = ip; I.d_report = ip + 8; I.d_pos_off = ip + 64; I.d_mtp_p0 = ip + 72; I.d_head_idx = ip + 80; I.d_n1_keep = ip + 84;
+        const int one = 1;
+        if (!cu_ok(cudaMemcpy(I.d_n1_keep, &one, sizeof(int), cudaMemcpyHostToDevice), "MTP d_n1_keep", err)) return false;
     }
     if (!I.spec_gpu_ws.bind_slab(take_te(sg_b), sg_b)) { err = "MTP spec GPU sampler ws"; return false; }
     I.d_Rtree = static_cast<float*>(take_te(rtree_b));
@@ -1241,8 +1291,10 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         if (!defer_emb_dev) {
             const int rows = std::min(c.V, target.embed_disk.active() ? 32768 : 65536);
             const size_t rb = static_cast<size_t>(c.D / 256) * sk_bytes(target.embed.code ? target.embed.code : 8);
-            if (!mtp_init_alloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(rows) * rb, ArenaKind::DeviceMutable, "MTP embedding rows"))
+            // Allocate +1 zero sentinel row at index `rows` so any OOV token embeds as exact 0.0 instead of token 0 ("!").
+            if (!mtp_init_alloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(rows + 1) * rb, ArenaKind::DeviceMutable, "MTP embedding rows"))
                 return false;
+            if (!cu_ok(cudaMemset(I.emb_dev + static_cast<size_t>(rows) * rb, 0, rb), "MTP embedding OOV zero row", err)) return false;
             if (target.embed_disk.active()) {
                 // T4: stream emb_dev H2D in 4 MiB chunks instead of allocating a 65.5 MiB temporary host vector.
                 constexpr int kEmbChunkRows = 2048;
@@ -1275,12 +1327,7 @@ void Q4Mtp::destroy() {
     Impl& I = *p_;
     cudaDeviceSynchronize();
     if (I.have_gw) { gpu::grouped_free(I.gw); I.have_gw = false; }
-    for (cudaGraphExec_t& g : I.g_mtp_batch) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
-    for (cudaGraphExec_t& g : I.g_dyn_ref_lin) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
-    for (cudaGraphExec_t& g : I.g_dyn_ref_tree) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
-    for (int& v : I.gstate_mtp_batch) v = 0;
-    for (int& v : I.gstate_dyn_ref_lin) v = 0;
-    for (int& v : I.gstate_dyn_ref_tree) v = 0;
+    I.destroy_graphs();
     auto mtp_free = [&](void* ptr, ArenaKind kind) {
         if (!ptr) return;
         if (I.from_pool) {
@@ -1502,21 +1549,45 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         L::embed_s8k(tgt->embed.p, D, ids_dev, n, E, s);
     }
     L::fwht128(E, Ex, n, D, s);
-    rms_rows_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);
-    gemv_mtp(fc_emb, D, D, en, n, e2, s, q8tmp);
-    // h2 = fc_hidden @ rmsnorm_flat(R) per stream; Rm = h2 + e2
+    {
+        q4kfd::ConcurrentScope conc(s);
+        rms_rows_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);
+        rms_rows_kernel<<<n, 256, 0, s>>>(d_R, hid_n1, HD, c.eps, HN);
+    }
+    const int nh = n * c.hc;
+    const bool emb_q8 = (q8x && n >= 1 && n <= q8_max && (D & 255) == 0 && (fc_emb.bits == 4 || fc_emb.bits == 8));
+    const bool hid_q8 = (q8tmp && nh >= 1 && nh <= 16 && (D & 255) == 0 && (fc_hid.bits == 4 || fc_hid.bits == 8));
+    if (emb_q8 || hid_q8) {
+        q4kfd::ConcurrentScope conc(s, emb_q8 && hid_q8);
+        if (emb_q8) gpu::quant_q8(en, q8x, n, D, false, s);
+        if (hid_q8) gpu::quant_q8(HN, q8tmp, nh, D, false, s);
+    }
+    {
+        const bool fc_conc = (emb_q8 || (fc_emb.bits != 4 && fc_emb.bits != 8)) &&
+                             (hid_q8 || nh > 16 || (fc_hid.bits != 4 && fc_hid.bits != 8));
+        q4kfd::ConcurrentScope conc(s, fc_conc);
+        gemv_mtp(fc_emb, D, D, en, n, e2, s, emb_q8 ? q8x : (fc_conc ? nullptr : q8tmp), emb_q8);
+        gemv_mtp(fc_hid, D, D, HN, nh, H2, s, hid_q8 ? q8tmp : nullptr, hid_q8);
+    }
     sec("embed_fc_emb");
-    rms_rows_kernel<<<n, 256, 0, s>>>(d_R, hid_n1, HD, c.eps, HN);
-    gemv_mtp(fc_hid, D, D, HN, n * c.hc, H2, s, q8tmp);
     add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
     // attention half
     sec("fc_hid");
     hc_read(ahc, Rm, n, true, x);
     sec("hc_attn");
-    gemv_mtp(wq, 2 * c.q_dim(), D, x, n, pq, s, q8tmp, false);
-    gemv_mtp(wk, c.kv_dim(), D, x, n, pk, s, q8tmp, true);
-    gemv_mtp(wv, c.kv_dim(), D, x, n, pv, s, q8tmp, true);
-    gemv_mtp(w_ix, as.ix_width(), D, x, n, pix, s, q8tmp, true);
+    {
+        const bool qkv_q8 = q8tmp && n >= 1 && n <= 16 && (D & 255) == 0 &&
+                            (wq.bits == 4 || wq.bits == 8) && (wk.bits == 4 || wk.bits == 8) &&
+                            (wv.bits == 4 || wv.bits == 8) && (w_ix.bits == 4 || w_ix.bits == 8);
+        if (qkv_q8) gpu::quant_q8(x, q8tmp, n, D, false, s);
+        const bool qkv_conc = qkv_q8 || ((wq.bits != 4 && wq.bits != 8) && (wk.bits != 4 && wk.bits != 8) &&
+                                         (wv.bits != 4 && wv.bits != 8) && (w_ix.bits != 4 && w_ix.bits != 8));
+        q4kfd::ConcurrentScope conc(s, qkv_conc);
+        gemv_mtp(wq, 2 * c.q_dim(), D, x, n, pq, s, qkv_q8 ? q8tmp : (qkv_conc ? nullptr : q8tmp), qkv_q8);
+        gemv_mtp(wk, c.kv_dim(), D, x, n, pk, s, qkv_q8 ? q8tmp : (qkv_conc ? nullptr : q8tmp), qkv_q8);
+        gemv_mtp(wv, c.kv_dim(), D, x, n, pv, s, qkv_q8 ? q8tmp : (qkv_conc ? nullptr : q8tmp), qkv_q8);
+        gemv_mtp(w_ix, as.ix_width(), D, x, n, pix, s, qkv_q8 ? q8tmp : (qkv_conc ? nullptr : q8tmp), qkv_q8);
+    }
     sec("qkv_gemv");
     if (mode == 0) {
         if (!attn_run(as, aw, ast, asc, pq, pk, pv, pix, n, pos0, po, s, err, aopt, nullptr)) return false;
@@ -1533,16 +1604,41 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     sec("o_inject");
     hc_read(mhc, Rm, n, true, x);
     sec("hc_mlp");
-    gemv_mtp(router, c.n_exp, D, x, n, rlog, s, q8tmp, false);
-    gpu::route_topk(rlog, n, c.n_exp, c.top_k, c.norm_topk, ridx, rw, s);
-    gemv_mtp(sh_g, c.I_shared, D, x, n, shg, s, q8tmp, true);
-    gemv_mtp(sh_u, c.I_shared, D, x, n, shu, s, q8tmp, true);
-    swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(shg, shu, n * c.I_shared, sha);
-    gemv_mtp(sh_d, D, c.I_shared, sha, n, shy, s, q8tmp);
-    L::gemv_f32(sh_gate, 1, D, x, n, sg, s);
+    {
+        const bool rsh_q8 = q8tmp && n >= 1 && n <= 16 && (D & 255) == 0 &&
+                            (router.bits == 4 || router.bits == 8) && (sh_g.bits == 4 || sh_g.bits == 8) &&
+                            (sh_u.bits == 4 || sh_u.bits == 8);
+        if (rsh_q8) gpu::quant_q8(x, q8tmp, n, D, false, s);
+        const bool rsh_conc = rsh_q8 || ((router.bits != 4 && router.bits != 8) && (sh_g.bits != 4 && sh_g.bits != 8) &&
+                                         (sh_u.bits != 4 && sh_u.bits != 8));
+        q4kfd::ConcurrentScope conc(s, rsh_conc);
+        gemv_mtp(router, c.n_exp, D, x, n, rlog, s, rsh_q8 ? q8tmp : (rsh_conc ? nullptr : q8tmp), rsh_q8);
+        gemv_mtp(sh_g, c.I_shared, D, x, n, shg, s, rsh_q8 ? q8tmp : (rsh_conc ? nullptr : q8tmp), rsh_q8);
+        gemv_mtp(sh_u, c.I_shared, D, x, n, shu, s, rsh_q8 ? q8tmp : (rsh_conc ? nullptr : q8tmp), rsh_q8);
+        L::gemv_f32(sh_gate, 1, D, x, n, sg, s);
+        L::fwht128(x, xr, n, D, s);
+    }
+    {
+        q4kfd::ConcurrentScope conc(s);
+        gpu::route_topk(rlog, n, c.n_exp, c.top_k, c.norm_topk, ridx, rw, s);
+        swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(shg, shu, n * c.I_shared, sha);
+    }
+    const bool mask_dead = (keep_dev != nullptr && n >= 2 && have_gw);
+    const bool shd_q8 = q8tmp && n >= 1 && n <= 16 && (c.I_shared & 255) == 0 && (sh_d.bits == 4 || sh_d.bits == 8);
+    if (mask_dead || shd_q8) {
+        q4kfd::ConcurrentScope conc(s, mask_dead && shd_q8);
+        if (mask_dead) mask_dead_ridx_kernel<<<1, 128, 0, s>>>(ridx, keep_dev, n, c.top_k);
+        if (shd_q8) gpu::quant_q8(sha, q8tmp, n, c.I_shared, false, s);
+    }
+    const bool pre_xr_q8 = (q8_max > 0 && n <= q8_max);
+    {
+        const bool shd_conc = pre_xr_q8 && (shd_q8 || (sh_d.bits != 4 && sh_d.bits != 8));
+        q4kfd::ConcurrentScope conc(s, shd_conc);
+        gemv_mtp(sh_d, D, c.I_shared, sha, n, shy, s, shd_q8 ? q8tmp : (shd_conc ? nullptr : q8tmp), shd_q8);
+        if (pre_xr_q8) gpu::quant_q8(xr, q8x, n, D, false, s);
+    }
     sec("router_shared");
-    L::fwht128(x, xr, n, D, s);
-    moe_routed(n);
+    moe_routed(n, pre_xr_q8);
     sec("moe_routed");
     gpu::moe_merge(ye, rw, shy, sg, n, c.top_k, D, y, s);
     gpu::hc_inject(Rm, y, raw, n, c.hc, D, s);
@@ -1770,8 +1866,10 @@ bool Q4Mtp::init_adaptive_vocab(int active_slots, const std::string& vocab_file,
         I.emb_rows = 0;
 
         I.emb_lut_from_pool = use_pool;
+        // Allocate +1 zero sentinel row at index `eff_m` so any residual OOV token embeds as exact 0.0 instead of slot 0 ("!").
         if (!salloc(reinterpret_cast<void**>(&I.h_av_emb_stage), static_cast<size_t>(Impl::kAvMaxBatch) * emb_rb, ArenaKind::HostControl, "MTP av emb stage") ||
-            !salloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(eff_m) * emb_rb, ArenaKind::DeviceMutable, "MTP adaptive emb") ||
+            !salloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(eff_m + 1) * emb_rb, ArenaKind::DeviceMutable, "MTP adaptive emb") ||
+            !cu_ok(cudaMemset(I.emb_dev + static_cast<size_t>(eff_m) * emb_rb, 0, emb_rb), "MTP adaptive emb OOV zero row", err) ||
             !salloc(reinterpret_cast<void**>(&I.d_emb_lut), static_cast<size_t>(I.c.V) * sizeof(int32_t), ArenaKind::DeviceMutable, "MTP adaptive emb LUT") ||
             !cu_ok(cudaMemcpy(I.d_emb_lut, I.av.tok_to_slot(), static_cast<size_t>(I.c.V) * sizeof(int32_t), cudaMemcpyHostToDevice), "MTP adaptive LUT H2D", err))
             return false;
@@ -1851,6 +1949,7 @@ bool Q4Mtp::init_adaptive_vocab(int active_slots, const std::string& vocab_file,
     I.adaptive_rows = eff_m;
     I.use_adaptive = true;
     I.head_rows = eff_m;
+    I.destroy_graphs();
     if (I.halo) {
         std::printf("MTP adaptive vocab: %d active S8_K rows (0 MiB head copy, %.2f MiB head BW/step%s%s)\n",
                     eff_m, (static_cast<double>(eff_m) * (I.c.D / 256) * sk_bytes(8)) / 1048576.0,
@@ -1904,8 +2003,29 @@ bool Q4Mtp::save_vocab_file(const std::string& path, std::string& err) const {
     return p_->av.save_ids_file(path.c_str(), &err);
 }
 
+bool Q4Mtp::maybe_save_vocab_file(const std::string& path, bool on_exit, std::string& err) const {
+    if (!p_ || !p_->use_adaptive || path.empty()) return true;
+    // Post-merge glue can delegate directly to p_->av.maybe_save_ema_file(path.c_str(), on_exit, &err).
+    if (!on_exit && ((++p_->av_save_ticks & 15u) != 0u)) return true;
+    return p_->av.save_ids_file(path.c_str(), &err);
+}
+
+void Q4Mtp::on_slot_reset() {
+    if (!p_) return;
+    reset();
+    p_->last_graph_was_cold = false;
+    // Post-merge glue can also invoke p_->av.on_slot_reset() here.
+}
+
+bool Q4Mtp::last_graph_was_cold() const {
+    return p_ && p_->last_graph_was_cold;
+}
+
 void Q4Mtp::set_head_rows(int n) {
-    p_->head_rows = n;
+    if (p_->head_rows != n) {
+        p_->head_rows = n;
+        p_->destroy_graphs();
+    }
 }
 
 bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
@@ -1950,7 +2070,8 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
                 if (tok > max_tok) max_tok = tok;
             }
         }
-        h_emb.assign(static_cast<size_t>(rows) * emb_rb, 0);
+        // Allocate +1 zero sentinel row at index `rows` so any OOV token embeds as exact 0.0 instead of slot 0.
+        h_emb.assign(static_cast<size_t>(rows + 1) * emb_rb, 0);
         if (min_tok <= max_tok) {
             if (I.tgt->embed_disk.active()) {
                 constexpr int kChunk = 4096;
@@ -2031,6 +2152,7 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
     I.screen.cols = I.c.D;
     I.screen_rows = rows;
     I.use_screen = true;
+    I.destroy_graphs();
     if (I.halo) {
         if (rebuild_emb)
             std::printf("MTP screen head: %d / %d rows S4_K (%.2f MiB), freq-sorted emb %d rows (%.2f MiB)\n",
@@ -2042,13 +2164,10 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
 }
 
 template <class BodyFn>
-bool Q4Mtp::Impl::run_graph(cudaGraphExec_t& ge, int& state, BodyFn&& body_fn, std::string& err) {
-    if (state == 0 || !use_graphs) {   // first call: eagerly (kernel warm-up)
-        const bool ok = body_fn(s);
-        if (ok && use_graphs) state = 1;
-        return ok;
-    }
-    if (state == 1) {
+bool Q4Mtp::Impl::run_graph(cudaGraphExec_t& ge, int& state, BodyFn&& body_fn, std::string& err, bool capture_only) {
+    const bool kfd_direct_cap = (q4_kfd_replay_available() != 0);
+    if (capture_only) {
+        if (!use_graphs || state == 2) return true;
         if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "MTP graph begin", err)) return false;
         const bool bok = body_fn(s);
         cudaGraph_t g = nullptr;
@@ -2058,6 +2177,27 @@ bool Q4Mtp::Impl::run_graph(cudaGraphExec_t& ge, int& state, BodyFn&& body_fn, s
         cudaGraphDestroy(g);
         if (e != cudaSuccess) { err = std::string("MTP graph instantiate: ") + cudaGetErrorString(e); return false; }
         state = 2;
+        return true;
+    }
+    if (!use_graphs || (!kfd_direct_cap && state == 0)) {   // first call on non-KFD: eagerly (kernel warm-up)
+        last_graph_was_cold = true;
+        const bool ok = body_fn(s);
+        if (ok && use_graphs) state = 1;
+        return ok;
+    }
+    if (state != 2) {
+        last_graph_was_cold = true;
+        if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "MTP graph begin", err)) return false;
+        const bool bok = body_fn(s);
+        cudaGraph_t g = nullptr;
+        cudaError_t e = cudaStreamEndCapture(s, &g);
+        if (!bok || e != cudaSuccess) { if (g) cudaGraphDestroy(g); if (e != cudaSuccess) err = std::string("MTP graph end: ") + cudaGetErrorString(e); return false; }
+        e = cudaGraphInstantiate(&ge, g, 0);
+        cudaGraphDestroy(g);
+        if (e != cudaSuccess) { err = std::string("MTP graph instantiate: ") + cudaGetErrorString(e); return false; }
+        state = 2;
+    } else {
+        last_graph_was_cold = false;
     }
     return cu_ok(cudaGraphLaunch(ge, s), "MTP graph launch", err);
 }
@@ -2188,6 +2328,249 @@ bool Q4Mtp::refresh_and_sync_tree(const Q4Engine::SpecDev& sd, const Q4Engine::T
     next_tok_out = I.h_report[1];
     for (int i = 0; i < 16; ++i) win_slots_out[i] = I.h_report[2 + i];
     unpack_top4_dev(I.h_top4[0], next_root_out);
+    return true;
+}
+
+bool Q4Mtp::step_single_and_seed_dev(const float* d_R, const int* d_tok_in, int pos0,
+                                     int& next_tok_out, DraftTopK& next_root_out, std::string& err) {
+    Impl& I = *p_;
+    if (!I.arena || !I.d_Rtree || !I.d_top4 || !I.h_top4 || !I.h_report || !I.d_n1_keep) {
+        err = "step_single_and_seed_dev: MTP not initialized";
+        return false;
+    }
+    const int mtp_p0 = std::max(0, pos0 - I.pos_off);
+    if (mtp_p0 >= I.max_ctx) { err = "step_single_and_seed_dev: context full"; return false; }
+    cudaStream_t s = I.s;
+    if (I.g_mtp_n1 && (I.g_n1_R != d_R || I.g_n1_tok != d_tok_in)) {
+        cudaGraphExecDestroy(I.g_mtp_n1);
+        I.g_mtp_n1 = nullptr;
+        I.gstate_mtp_n1 = 0;
+    }
+    I.g_n1_R = d_R;
+    I.g_n1_tok = d_tok_in;
+    I.h_report[32] = mtp_p0;
+    if (!cu_ok(cudaMemcpyAsync(I.d_mtp_p0, &I.h_report[32], sizeof(int), cudaMemcpyHostToDevice, s), "n1 p0 H2D", err)) return false;
+    auto fn = [&](cudaStream_t st) -> bool {
+        const int HD = I.c.hcD();
+        attn_win_set_pos_dev(I.as, I.win, I.d_mtp_p0, 0, 1, st);
+        auto nosec = [](const char*) {};
+        if (!I.body(1, d_R, d_tok_in, 2, 0, I.d_n1_keep, nullptr, nosec, err)) return false;
+        gpu::scalar_sum(I.d_pn, I.d_mtp_p0, I.d_n1_keep, 0, st);
+        if (!cu_ok(cudaMemcpyAsync(I.d_Rtree, I.Rsel, static_cast<size_t>(HD) * sizeof(float), cudaMemcpyDeviceToDevice, st), "n1 Rtree0 D2D", err)) return false;
+        I.head_top4(1, I.Rsel, I.d_top4, st);
+        return true;
+    };
+    if (!I.run_graph(I.g_mtp_n1, I.gstate_mtp_n1, fn, err)) return false;
+    I.last_n = 1;
+    if (!cu_ok(cudaMemcpyAsync(I.h_report, d_tok_in, sizeof(int), cudaMemcpyDeviceToHost, s), "n1 tok D2H", err) ||
+        !cu_ok(cudaMemcpyAsync(I.h_top4, I.d_top4, sizeof(gpu::MtpDraftTop4Dev), cudaMemcpyDeviceToHost, s), "n1 top4 D2H", err) ||
+        !cu_ok(cudaStreamSynchronize(s), "step_single_and_seed_dev", err)) return false;
+    next_tok_out = I.h_report[0];
+    unpack_top4_dev(I.h_top4[0], next_root_out);
+    return true;
+}
+
+bool Q4Mtp::precapture_graphs(const Q4Engine::SpecDev& sd, const int* ns, int count, bool include_tree_batch, std::string& err) {
+    Impl& I = *p_;
+    if (!I.arena || !I.use_graphs || !q4_kfd_replay_available()) return true;
+    const int HD = I.c.hcD();
+    // 1. Frontier batch graph b=1 (always hot for linear drafting) and optionally b=2..4 for branching trees.
+    const int max_b = include_tree_batch ? 4 : 1;
+    for (int b = 1; b <= max_b; ++b) {
+        if (I.gstate_mtp_batch[b] == 2) continue;
+        auto fn = [&](cudaStream_t st) -> bool {
+            gpu::gather_batch_rows(I.d_Rtree, I.d_batch_meta->parent_slots, b, HD, I.d_Rbatch, st);
+            attn_win_set_tree_slots_dev(I.as, I.win, I.d_pn, I.d_batch_meta->depth, I.d_batch_meta->kv_slot, b, st);
+            auto nosec = [](const char*) {};
+            if (!I.body(b, I.d_Rbatch, I.d_batch_meta->ids, 3, 0, nullptr, nullptr, nosec, err,
+                        I.d_batch_meta->anc, I.d_batch_meta->kv_slot))
+                return false;
+            gpu::scatter_batch_rows(I.Rm, I.d_batch_meta->dst_slots, b, HD, I.d_Rtree, st);
+            I.head_top4(b, I.Rm, I.d_top4, st);
+            return true;
+        };
+        if (!I.run_graph(I.g_mtp_batch[b], I.gstate_mtp_batch[b], fn, err, /*capture_only=*/true)) return false;
+    }
+    // 2. Linear refresh graphs for hot window sizes N.
+    if (sd.R && sd.ids && sd.am && sd.keep && sd.p0 && ns && count > 0) {
+        for (int i = 0; i < count; ++i) {
+            const int N = ns[i];
+            if (N < 2 || N > 16 || I.gstate_dyn_ref_lin[N] == 2) continue;
+            auto fn = [&](cudaStream_t st) -> bool {
+                gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
+                gpu::scalar_sub(I.d_mtp_p0, sd.p0, I.d_pos_off, st);
+                attn_win_set_pos_dev(I.as, I.win, I.d_mtp_p0, 0, N, st);
+                auto nosec = [](const char*) {};
+                if (!I.body(N, sd.R, I.d_ids, 2, 0, sd.keep, nullptr, nosec, err)) return false;
+                gpu::scalar_sum(I.d_pn, I.d_mtp_p0, sd.keep, 0, st);
+                if (!cu_ok(cudaMemcpyAsync(I.d_Rtree, I.Rsel, static_cast<size_t>(HD) * sizeof(float), cudaMemcpyDeviceToDevice, st), "Rtree0 D2D", err)) return false;
+                I.head_top4(1, I.Rsel, I.d_top4, st);
+                pack_lin_report_kernel<<<1, 32, 0, st>>>(sd.keep, sd.am, I.d_report);
+                return true;
+            };
+            if (!I.run_graph(I.g_dyn_ref_lin[N], I.gstate_dyn_ref_lin[N], fn, err, /*capture_only=*/true)) return false;
+        }
+    }
+    // 3. Graphed N=1 fallback step + root top-4 seed.
+    if (sd.R && sd.am && I.d_n1_keep && I.gstate_mtp_n1 != 2) {
+        I.g_n1_R = sd.R;
+        I.g_n1_tok = sd.am;
+        auto fn = [&](cudaStream_t st) -> bool {
+            attn_win_set_pos_dev(I.as, I.win, I.d_mtp_p0, 0, 1, st);
+            auto nosec = [](const char*) {};
+            if (!I.body(1, sd.R, sd.am, 2, 0, I.d_n1_keep, nullptr, nosec, err)) return false;
+            gpu::scalar_sum(I.d_pn, I.d_mtp_p0, I.d_n1_keep, 0, st);
+            if (!cu_ok(cudaMemcpyAsync(I.d_Rtree, I.Rsel, static_cast<size_t>(HD) * sizeof(float), cudaMemcpyDeviceToDevice, st), "n1 Rtree0 D2D", err)) return false;
+            I.head_top4(1, I.Rsel, I.d_top4, st);
+            return true;
+        };
+        if (!I.run_graph(I.g_mtp_n1, I.gstate_mtp_n1, fn, err, /*capture_only=*/true)) return false;
+    }
+    return true;
+}
+
+bool Q4Mtp::bench_draft(Q4Engine& eng, int reps, std::string& report_out, std::string& err) {
+    Impl& I = *p_;
+    if (!I.arena) { err = "bench_draft: MTP not initialized"; return false; }
+    const int eff_reps = std::max(1, reps);
+    const int V = std::max(1, eng.vocab());
+    const int active_vocab = I.use_adaptive ? I.adaptive_rows : (I.use_screen ? I.screen_rows : (I.head_rows > 0 ? I.head_rows : I.c.V));
+    const char* mode_str = I.use_adaptive ? "adaptive" : (I.use_screen ? "screen" : "prefix");
+
+    auto emit_stats = [&](const char* op, int b, int n, std::vector<double>& times) {
+        double sum = 0.0;
+        for (double v : times) sum += v;
+        const double mean_ms = times.empty() ? 0.0 : (sum / static_cast<double>(times.size()));
+        std::sort(times.begin(), times.end());
+        auto pct = [&](double q) -> double {
+            if (times.empty()) return 0.0;
+            const double idx = q * static_cast<double>(times.size() - 1);
+            const size_t lo = static_cast<size_t>(idx);
+            const size_t hi = std::min(times.size() - 1, lo + 1);
+            const double f = idx - static_cast<double>(lo);
+            return times[lo] * (1.0 - f) + times[hi] * f;
+        };
+        const double med_ms = pct(0.50);
+        const double iqr_ms = pct(0.75) - pct(0.25);
+        char line[256];
+        std::snprintf(line, sizeof line,
+                      "bench: draft op=%s b=%d n=%d ms=%.3f median_ms=%.3f iqr_ms=%.3f vocab=%d mode=%s\n",
+                      op, b, n, mean_ms, med_ms, iqr_ms, active_vocab, mode_str);
+        report_out += line;
+    };
+
+    const int seed_prompt[8] = {151644 % V, 8948 % V, 198 % V, 2610 % V, 525 % V, 264 % V, 100 % V, 200 % V};
+    int cur = -1;
+    auto reset_seed = [&]() -> bool {
+        eng.reset();
+        reset();
+        if (!eng.forward(seed_prompt, 8, 1, nullptr, err, &cur)) return false;
+        int nt[8];
+        for (int i = 0; i < 7; ++i) nt[i] = seed_prompt[i + 1];
+        nt[7] = cur;
+        return step(eng.streams_dev(), nt, 8, 0, nullptr, err);
+    };
+
+    using clk = std::chrono::steady_clock;
+    // 1. seed_root
+    if (!reset_seed()) return false;
+    {
+        std::vector<double> times;
+        times.reserve(static_cast<size_t>(eff_reps));
+        DraftTopK dk{};
+        for (int r = 0; r < eff_reps + 2; ++r) {
+            const auto t0 = clk::now();
+            if (!draft_seed_root(eng.pos(), dk, err)) return false;
+            const double ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+            if (r >= 2) times.push_back(ms);
+        }
+        emit_stats("seed_root", 1, 1, times);
+    }
+    // 2. frontier b=1..4
+    for (int b = 1; b <= 4; ++b) {
+        if (!reset_seed()) return false;
+        DraftTopK root_dk{};
+        if (!draft_seed_root(eng.pos(), root_dk, err)) return false;
+        int p_slots[4] = {0, 0, 0, 0};
+        int dst_slots[4] = {1, 2, 3, 4};
+        int toks[4] = {};
+        int deps[4] = {0, 0, 0, 0};
+        int anc64[64] = {};
+        for (int i = 0; i < b; ++i) {
+            toks[i] = (i < root_dk.count && root_dk.ids[i] >= 0) ? root_dk.ids[i] : ((100 + i * 7) % V);
+            anc64[i * 16 + 0] = i;
+        }
+        std::vector<double> times;
+        times.reserve(static_cast<size_t>(eff_reps));
+        DraftTopK out[4];
+        for (int r = 0; r < eff_reps + 2; ++r) {
+            const auto t0 = clk::now();
+            if (!draft_frontier_batch(p_slots, dst_slots, toks, deps, anc64, b, out, err)) return false;
+            const double ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+            if (r >= 2) times.push_back(ms);
+        }
+        emit_stats("frontier", b, b, times);
+    }
+    // 3. refresh_linear N=2,4,6,8
+    const int lin_ns[4] = {2, 4, 6, 8};
+    for (int n : lin_ns) {
+        if (!eng.window_ok(n)) continue;
+        if (!reset_seed()) return false;
+        std::vector<int> seq(static_cast<size_t>(n + 4), cur);
+        for (int i = 1; i < n + 4; ++i) seq[i] = (cur + i * 13) % V;
+        std::vector<double> times;
+        times.reserve(static_cast<size_t>(eff_reps));
+        for (int r = 0; r < eff_reps + 2; ++r) {
+            if (eng.pos() + n + 8 >= eng.opt.max_ctx) { if (!reset_seed()) return false; }
+            if (!eng.spec_launch(seq.data(), n, err, false)) return false;
+            if (!cu_ok(cudaStreamSynchronize(eng.stream()), "bench_draft lin sync", err)) return false;
+            int keep = 1, next_tok = -1;
+            DraftTopK dk{};
+            const auto t0 = clk::now();
+            if (!refresh_and_sync_linear(eng.spec_dev(), n, keep, next_tok, dk, err)) return false;
+            const double ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+            eng.spec_finish(keep);
+            seq[0] = next_tok;
+            if (r >= 2) times.push_back(ms);
+        }
+        emit_stats("refresh_linear", 1, n, times);
+    }
+    // 4. refresh_tree N=4,6,8
+    const int tree_ns[3] = {4, 6, 8};
+    for (int n : tree_ns) {
+        if (!eng.window_ok(n)) continue;
+        if (!reset_seed()) return false;
+        const int arm_a = (n + 1) / 2;
+        const int arm_b = n - 1 - arm_a;
+        std::vector<double> times;
+        times.reserve(static_cast<size_t>(eff_reps));
+        int root_tok = cur;
+        for (int r = 0; r < eff_reps + 2; ++r) {
+            if (eng.pos() + n + 8 >= eng.opt.max_ctx) { if (!reset_seed()) return false; root_tok = cur; }
+            Tree16Host tr;
+            tr.clear();
+            tr.n = n;
+            tr.token_id[0] = root_tok;
+            tr.parent[0] = -1;
+            int idx = 1;
+            for (int k = 1; k <= arm_a; ++k) { tr.token_id[idx] = (root_tok + k * 7) % V; tr.parent[idx] = (k == 1) ? 0 : (idx - 1); ++idx; }
+            for (int k = 1; k <= arm_b; ++k) { tr.token_id[idx] = (root_tok + 100 + k * 11) % V; tr.parent[idx] = (k == 1) ? 0 : (idx - 1); ++idx; }
+            tr.finalize_hld_dfs(4, 3);
+            if (!eng.spec_launch_tree(tr.token_id, tr.parent, tr.depth, tr.gdn_save, tr.gdn_load, &tr.anc[0][0], n, err, false)) return false;
+            if (!cu_ok(cudaStreamSynchronize(eng.stream()), "bench_draft tree sync", err)) return false;
+            int keep = 1, next_tok = -1, ws[16] = {};
+            DraftTopK dk{};
+            const auto t0 = clk::now();
+            if (!refresh_and_sync_tree(eng.spec_dev(), eng.tree_dev(), n, keep, ws, next_tok, dk, err)) return false;
+            const double ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+            eng.spec_finish_tree(ws, keep);
+            root_tok = next_tok;
+            if (r >= 2) times.push_back(ms);
+        }
+        emit_stats("refresh_tree", 1, n, times);
+    }
+    eng.reset();
+    reset();
     return true;
 }
 
@@ -2337,6 +2720,25 @@ void SpecDecoder::reset() {
     have_root_draft_ = false;
 }
 
+void SpecDecoder::on_slot_reset() {
+    mtp_.on_slot_reset();
+    mtp_pos_ = 0;
+    policy_.reset_sequence();
+    have_root_draft_ = false;
+}
+
+void SpecDecoder::reseed_suffix(const int* ids, int n) {
+    if (!ids || n <= 0) return;
+    mtp_.observe_vocab_tokens(ids, n);
+    if (!hd_) return;
+    // Reuse pre-allocated sc_->hist (reserved to max_ctx + 64 before seal) for zero post-seal heap allocations.
+    const size_t cap = sc_->hist.capacity();
+    const int use_n = (cap > 0 && static_cast<size_t>(n) > cap) ? static_cast<int>(cap) : n;
+    const int skip = n - use_n;
+    sc_->hist.assign(ids + skip, ids + n);
+    hd_->rebuild(sc_->hist);
+}
+
 void SpecDecoder::resume_at(int start) {
     if (start == 0) {
         reset();
@@ -2344,13 +2746,17 @@ void SpecDecoder::resume_at(int start) {
         reset();
         mtp_pos_ = -1;
     } else {
-        policy_.reset_sequence();
+        policy_.on_new_turn();
         have_root_draft_ = false;
     }
 }
 
 bool SpecDecoder::chunk(const int* ids, int n, int done, int next_tok, std::string& err) {
     mtp_.observe_vocab_tokens(ids, n);
+    if (mtp_.using_adaptive_vocab() && ids && n > 0) {
+        // Promote OOV tokens across ALL prefill chunks while EmbedDiskStore LRU is 100% hot from Q4Engine::forward.
+        if (!mtp_.warm_seed_vocab(ids, n, -1, 512, err)) return false;
+    }
     if (mtp_prompt_tail_limit() > 0) {
         // Bounded prompt-tail catch-up runs only on the last chunk in start(), avoiding multi-second full-prompt MTP prefill stalls.
         return true;
@@ -2368,12 +2774,10 @@ bool SpecDecoder::start(const int* ids, int n, int done, int first_tok, std::str
     mtp_.observe_vocab_tokens(ids, n);
     mtp_.observe_vocab_tokens(&first_tok, 1);
     if (mtp_.using_adaptive_vocab()) {
-        // Post-prefill Turn-1 warm-seed (<0.15 ms in-place update from 100%-warm EmbedDiskStore LRU, 0 graph recaptures).
-        // Pass extra_tok=-1 so we never trigger a cold NVMe read on the not-yet-fed first_tok.
+        // Warm-seed the final prefill chunk AND first_tok before mtp_.step() so MTP KV sees zero OOV tokens.
+        if (!mtp_.warm_seed_vocab(ids, n, first_tok, 512, err)) return false;
         if (done > 0) {
-            if (!mtp_.refresh_vocab_idle(512, err)) return false;
-        } else {
-            if (!mtp_.warm_seed_vocab(ids, n, -1, 512, err)) return false;
+            if (!mtp_.refresh_vocab_idle(256, err)) return false;
         }
     }
     if (static_cast<int>(sc_->nt_buf.size()) < n) sc_->nt_buf.resize(static_cast<size_t>(n));
@@ -2399,7 +2803,22 @@ bool SpecDecoder::start(const int* ids, int n, int done, int first_tok, std::str
         }
     }
     mtp_pos_ = done + n;
-    policy_.reset_sequence();
+    // Preserve warm calibrator / lambda / latency_scale across multi-turn conversations.
+    policy_.on_new_turn();
+    // One-time capture-only pre-capture of hot window graphs (N=2..8) & MTP graphs under KFD (zero GPU execution!).
+    if (!precaptured_ && q4_kfd_replay_available()) {
+        int hot_ns[7];
+        int hot_cnt = 0;
+        const int hi = std::min(8, std::clamp(dcfg_.max_n, 2, 16));
+        for (int w = 2; w <= hi; ++w) {
+            if (eng_.window_ok(w)) hot_ns[hot_cnt++] = w;
+        }
+        if (hot_cnt > 0) {
+            if (!eng_.precapture_window_graphs(hot_ns, hot_cnt, /*include_sampled=*/true, dcfg_.allow_branching, err)) return false;
+            if (!mtp_.precapture_graphs(eng_.spec_dev(), hot_ns, hot_cnt, dcfg_.allow_branching, err)) return false;
+        }
+        precaptured_ = true;
+    }
     if (!mtp_.draft_seed_root(eng_.pos(), root_draft_, err)) return false;
     have_root_draft_ = true;
     return true;
@@ -2414,14 +2833,22 @@ void SpecDecoder::set_dynamic(const DynamicMtpCfg& cfg) {
     pcfg.uniform_expert_baseline = mtp_.expert_model_uniform();
     VerifyCostModel cost = VerifyCostModel::post_opt_v2();
     cost.direct_ple_per_tok_ms = 0.0f;   // P4 incremental prefetch hides PleIo::Direct latency during drafting
-    cost.set_screen_head(mtp_.using_screen());
+    if (mtp_.using_adaptive_vocab()) {
+        cost.set_adaptive_vocab(mtp_.adaptive_vocab_rows());
+    } else {
+        cost.set_screen_head(mtp_.using_screen());
+    }
+    cost.set_n1_gpu_fused(true);
     policy_ = DynamicMtpPolicy(pcfg, cost);
-    if (mtp_.using_screen()) {
+    if (mtp_.using_adaptive_vocab()) {
+        policy_.calibrator().set_adaptive_vocab(mtp_.adaptive_vocab_rows(), eng_.vocab());
+    } else if (mtp_.using_screen()) {
         // 16K S4_K screen head omits tail vocab mass from softmax denominator; gently adjust Platt bias.
         policy_.calibrator().platt_b_greedy = -0.25f;
         policy_.calibrator().platt_b_t1 = -0.55f;
     }
     have_root_draft_ = false;
+    precaptured_ = false;
 }
 
 void SpecDecoder::set_lookup(const LookupCfg& cfg, size_t capacity) {
@@ -2480,6 +2907,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     const bool host_src = (hd_ != nullptr);
     if (host_src) hd_->rebuild(seq);
     ExpertCostModel& em = mtp_.expert_model();
+    struct EmDeferGuard {
+        ExpertCostModel& em;
+        ~EmDeferGuard() { em.set_defer_cold_misses(false); }
+    } em_defer_guard{em};
     const bool capture_ridx = eng_.capture_win_ridx();
     int oov_buf[64] = {};
     int oov_n = 0;
@@ -2524,7 +2955,9 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             }
         }
 
-        // 2. Begin round & P4 incremental PLE prefetch for admitted root / suffix nodes
+        // 2. Begin round & P4 incremental PLE prefetch for admitted root / suffix nodes.
+        // Defer cold Section 2 lookahead misses off the synchronous draft loop into the GPU-busy verify window!
+        em.set_defer_cold_misses(true);
         policy_.begin_round(root_tok, root_draft_, em, pos0, room, round_sp.temperature,
                             root_sfx.count > 0 ? &root_sfx : nullptr);
         int prefetched_n = 0;
@@ -2590,6 +3023,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
 
         // 4. Post-draft exact pruning + HLD-DFS relabeling (guarantees max_gdn_slots <= 3)
         const Tree16Host& tr = policy_.finalize_and_prune(em, pos0);
+        em.set_defer_cold_misses(false);
         const DynamicMtpPolicy::RoundSummary& sum = policy_.last_summary();
         const int N = tr.n;
 
@@ -2601,18 +3035,45 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         int produced[17] = {};
         int np = 0;
         bool is_tree_round = false;
+        bool round_was_cold = false;
 
         if (N <= 1 || !eng_.window_ok(N)) {
-            // Flat distribution fallback: graphed single-token decode (zero verify overhead!)
+            // Flat distribution fallback: graphed single-token decode + GPU radix sampler + graphed MTP N=1 step+seed!
             if (!round_sampled) {
                 if (!eng_.forward(&root_tok, 1, 1, nullptr, err, &next_tok)) return false;
+                if (!mtp_.step_single_and_seed_dev(eng_.streams_dev(), eng_.argmax_dev(), pos0, next_tok, root_draft_, err)) return false;
+                round_was_cold = mtp_.last_graph_was_cold();
+            } else if (use_gpu_sample) {
+                // Zero 993 KiB D2H + zero CPU make_dist: compute logits on GPU, sample N=1 on GPU, run graphed MTP step+seed!
+                if (!eng_.forward(&root_tok, 1, 1, nullptr, err, nullptr)) return false;
+                double u_rand[32] = {};
+                std::uniform_real_distribution<double> udist(0.0, 1.0);
+                u_rand[gpu::SpecGpuSamplerWs::kMaxN] = udist(rng);
+                if (gpu::spec_sample_window_gpu(gpu_ws, eng_.logits_dev(), V, 1, &root_tok,
+                                                round_sp.temperature, round_sp.top_k, round_sp.top_p, round_sp.min_p,
+                                                round_sp.has_penalty(), round_sp.pen_repeat, round_sp.pen_freq, round_sp.pen_present,
+                                                round_sp.pen_last_n, round_sp.pen_from, seq, scratch, pen_host, u_rand,
+                                                eng_.keep_dev(), eng_.argmax_dev(), eng_.stream())) {
+                    if (!mtp_.step_single_and_seed_dev(eng_.streams_dev(), eng_.argmax_dev(), pos0, next_tok, root_draft_, err)) return false;
+                    round_was_cold = mtp_.last_graph_was_cold();
+                } else {
+                    if (lg_single.size() < static_cast<size_t>(V)) lg_single.resize(static_cast<size_t>(V));
+                    if (!eng_.spec_logits(lg_single.data(), 1, err)) return false;
+                    make_dist(lg_single.data(), V, round_sp, seq, copy, scratch, dist);
+                    next_tok = dist.draw(rng);
+                    if (!mtp_.step(eng_.streams_dev(), &next_tok, 1, std::max(0, pos0 - mtp_.pos_offset()), nullptr, err)) return false;
+                    if (!mtp_.draft_seed_root(eng_.pos(), root_draft_, err)) return false;
+                    round_was_cold = true;
+                }
             } else {
                 if (!eng_.forward(&root_tok, 1, 1, &lg_single, err, nullptr)) return false;
                 make_dist(lg_single.data(), V, round_sp, seq, copy, scratch, dist);
                 next_tok = dist.draw(rng);
+                if (!mtp_.step(eng_.streams_dev(), &next_tok, 1, std::max(0, pos0 - mtp_.pos_offset()), nullptr, err)) return false;
+                if (!mtp_.draft_seed_root(eng_.pos(), root_draft_, err)) return false;
+                round_was_cold = true;
             }
-            if (!mtp_.step(eng_.streams_dev(), &next_tok, 1, std::max(0, pos0 - mtp_.pos_offset()), nullptr, err)) return false;
-            if (!mtp_.draft_seed_root(eng_.pos(), root_draft_, err)) return false;
+            em.flush_pending_la(4);
             mtp_pos_ = eng_.pos();
             keep = 1;
             win_slots[0] = 0;
@@ -2623,9 +3084,12 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             // Linear verify path (fast graphed linear window + winning-path refresh)
             if (!round_sampled) {
                 if (!eng_.spec_launch(tr.token_id, N, err, false)) return false;
+                // GPU is busy running 40-layer verify (~55-75 ms): flush deferred cold Sec2 misses on CPU for free!
+                em.flush_pending_la(8);
                 if (!mtp_.refresh_and_sync_linear(eng_.spec_dev(), N, keep, next_tok, root_draft_, err)) return false;
             } else {
                 if (!eng_.spec_launch(tr.token_id, N, err, true)) return false;
+                em.flush_pending_la(8);
                 bool gpu_done = false;
                 if (use_gpu_sample) {
                     double u_rand[32] = {};
@@ -2651,6 +3115,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     if (!mtp_.refresh_and_sync_linear(eng_.spec_dev(), N, k_d, nt_d, root_draft_, err)) return false;
                 }
             }
+            round_was_cold = eng_.spec_last_was_cold() || mtp_.last_graph_was_cold();
             eng_.spec_finish(keep);
             mtp_pos_ = eng_.pos();
             for (int i = 0; i < keep; ++i) {
@@ -2668,9 +3133,11 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             const Q4Engine::TreeDev td = eng_.tree_dev();
             if (!round_sampled) {
                 if (!eng_.spec_launch_tree(tr.token_id, tr.parent, tr.depth, tr.gdn_save, tr.gdn_load, &tr.anc[0][0], N, err, false)) return false;
+                em.flush_pending_la(8);
                 if (!mtp_.refresh_and_sync_tree(eng_.spec_dev(), td, N, keep, win_slots, next_tok, root_draft_, err)) return false;
             } else {
                 if (!eng_.spec_launch_tree(tr.token_id, tr.parent, tr.depth, tr.gdn_save, tr.gdn_load, &tr.anc[0][0], N, err, true)) return false;
+                em.flush_pending_la(8);
                 bool gpu_done = false;
                 if (use_gpu_sample) {
                     double u_rand[16] = {};
@@ -2748,6 +3215,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     if (!mtp_.refresh_and_sync_tree(eng_.spec_dev(), td, N, k_d, ws_d, nt_d, root_draft_, err)) return false;
                 }
             }
+            round_was_cold = eng_.spec_last_was_cold() || mtp_.last_graph_was_cold();
             eng_.spec_finish_tree(win_slots, keep);
             mtp_pos_ = eng_.pos();
             for (int i = 0; i < keep; ++i) committed_toks[i] = tr.token_id[win_slots[i]];
@@ -2761,10 +3229,12 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         const double ver_plus_ref_ms = std::chrono::duration<double, std::milli>(clk::now() - t_ver0).count();
         const double round_ms = std::chrono::duration<double, std::milli>(clk::now() - t_round0).count();
         const float est_ref_ms = policy_.cost_model().predict_refresh_ms(static_cast<float>(keep));
-        const float obs_ver_ms = (N >= 2 && ver_plus_ref_ms > est_ref_ms + 5.0f)
+        // Never let cold non-graphed / capture rounds pollute VerifyCostModel::latency_scale or lambda!
+        const float obs_round_ms = round_was_cold ? -1.0f : static_cast<float>(round_ms);
+        const float obs_ver_ms = (!round_was_cold && N >= 2 && ver_plus_ref_ms > est_ref_ms + 5.0f)
                                      ? static_cast<float>(ver_plus_ref_ms - est_ref_ms)
                                      : -1.0f;
-        policy_.observe_round(keep, N, static_cast<float>(round_ms), obs_ver_ms);
+        policy_.observe_round(keep, N, obs_round_ms, obs_ver_ms);
 
         if (st) {
             ++st->rounds;
@@ -2804,7 +3274,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
 
         for (int i = 0; i < np; ++i) seq.push_back(produced[i]);
         if (mtp_.using_adaptive_vocab()) {
-            // Track OOV tokens from committed_toks[0..keep-1] (just loaded into EmbedDiskStore's RAM LRU by Q4Engine -> 0 NVMe misses!).
+            // Track OOV tokens from committed_toks[0..keep-1] + newly generated next_tok and promote promptly (threshold 4).
             for (int i = 0; i < keep; ++i) {
                 const int ct = committed_toks[i];
                 if (!mtp_.is_vocab_token_active(ct)) {
@@ -2812,8 +3282,12 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     if (oov_n < 64) oov_buf[oov_n++] = ct;
                 }
             }
+            if (next_tok >= 0 && !mtp_.is_vocab_token_active(next_tok)) {
+                turn_had_oov = true;
+                if (oov_n < 64) oov_buf[oov_n++] = next_tok;
+            }
             mtp_.observe_vocab_tokens(produced, np);
-            if (oov_n >= 16) {
+            if (oov_n >= 4) {
                 if (!mtp_.warm_seed_vocab(oov_buf, oov_n, -1, 32, err)) return false;
                 oov_n = 0;
             }
