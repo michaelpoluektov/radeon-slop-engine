@@ -4,8 +4,10 @@
 
 #include "q4/fixed_containers.hpp"
 
+#include <atomic>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -32,6 +34,8 @@ enum class HarnessCmdKind {
     SlotFork,      // SLOT_FORK <src_slot> <dst_slot>
     MemStats,      // MEM_STATS
     VisionStatus,  // VISION_STATUS
+    Stats,         // STATS (mean decode/prefill TPS + live currently-running TPS)
+    SuffixSeed,    // SUFFIX_SEED <slot> <id,id,...>
     Quit           // QUIT
 };
 
@@ -126,6 +130,251 @@ struct PhaseTempFsm {
         }
         return active_temp() != before;
     }
+};
+
+// Zero-alloc, lock-free thread-safe tracker for Harness TPS telemetry:
+//   - Mean decode TPS & mean prefill TPS across the session (cumulative tokens / cumulative ms)
+//   - Currently running (live) decode/prefill TPS updated per prefill chunk & per decode step/window
+//   - Safe to read asynchronously from LineInput while PREFILL or DECODE is running!
+class HarnessTpsTracker {
+public:
+    enum Phase : int32_t {
+        Idle = 0,
+        Prefill = 1,
+        Decode = 2,
+    };
+
+    void reset() noexcept {
+        phase_.store(Idle, std::memory_order_relaxed);
+        active_slot_.store(-1, std::memory_order_relaxed);
+        cur_toks_.store(0, std::memory_order_relaxed);
+        cur_ms_x100_.store(0, std::memory_order_relaxed);
+        cur_tps_x100_.store(0, std::memory_order_relaxed);
+        cum_decode_toks_.store(0, std::memory_order_relaxed);
+        cum_decode_ms_x100_.store(0, std::memory_order_relaxed);
+        cum_prefill_toks_.store(0, std::memory_order_relaxed);
+        cum_prefill_ms_x100_.store(0, std::memory_order_relaxed);
+        last_decode_tps_x100_.store(0, std::memory_order_relaxed);
+        last_prefill_tps_x100_.store(0, std::memory_order_relaxed);
+        win_head_ = 0;
+        win_count_ = 0;
+    }
+
+    void begin_prefill(int slot) noexcept {
+        active_slot_.store(slot, std::memory_order_relaxed);
+        cur_toks_.store(0, std::memory_order_relaxed);
+        cur_ms_x100_.store(0, std::memory_order_relaxed);
+        cur_tps_x100_.store(0, std::memory_order_relaxed);
+        phase_.store(Prefill, std::memory_order_release);
+    }
+
+    // Called after each prefill chunk: updates live chunk TPS + in-flight prefill totals.
+    void note_prefill_chunk(int slot, uint64_t done_toks, double total_ms, uint64_t chunk_toks, double chunk_ms) noexcept {
+        const double live = (chunk_toks > 0 && chunk_ms > 0.0)
+                                ? (static_cast<double>(chunk_toks) / (chunk_ms * 1e-3))
+                                : (total_ms > 0.0 ? static_cast<double>(done_toks) / (total_ms * 1e-3) : 0.0);
+        active_slot_.store(slot, std::memory_order_relaxed);
+        cur_toks_.store(done_toks, std::memory_order_relaxed);
+        cur_ms_x100_.store(to_x100(total_ms), std::memory_order_relaxed);
+        cur_tps_x100_.store(to_x100(live), std::memory_order_relaxed);
+        phase_.store(Prefill, std::memory_order_release);
+    }
+
+    void end_prefill(uint64_t total_toks, double total_ms) noexcept {
+        if (total_toks > 0 && total_ms > 0.0) {
+            cum_prefill_toks_.fetch_add(total_toks, std::memory_order_relaxed);
+            cum_prefill_ms_x100_.fetch_add(to_x100(total_ms), std::memory_order_relaxed);
+            last_prefill_tps_x100_.store(to_x100(static_cast<double>(total_toks) / (total_ms * 1e-3)),
+                                         std::memory_order_relaxed);
+        }
+        cur_toks_.store(0, std::memory_order_relaxed);
+        cur_ms_x100_.store(0, std::memory_order_relaxed);
+        cur_tps_x100_.store(0, std::memory_order_relaxed);
+        active_slot_.store(-1, std::memory_order_relaxed);
+        phase_.store(Idle, std::memory_order_release);
+    }
+
+    void begin_decode(int slot, double t_start_s, uint64_t base_toks = 0) noexcept {
+        win_head_ = 0;
+        win_count_ = 1;
+        win_tok_[0] = base_toks;
+        win_t_[0] = t_start_s;
+        active_slot_.store(slot, std::memory_order_relaxed);
+        cur_toks_.store(base_toks, std::memory_order_relaxed);
+        cur_ms_x100_.store(0, std::memory_order_relaxed);
+        cur_tps_x100_.store(0, std::memory_order_relaxed);
+        phase_.store(Decode, std::memory_order_release);
+    }
+
+    // Called as decode tokens are emitted (per token or per spec round): computes rolling windowed
+    // live decode TPS over the recent ~0.5 s (or last up to 31 observations) so speed changes show immediately.
+    void note_decode_progress(int slot, uint64_t made_toks, double elapsed_ms, double now_s) noexcept {
+        // Push sample into fixed 32-entry ring buffer (zero heap allocs).
+        const uint32_t idx = (win_head_ + win_count_) & (kWinCap - 1u);
+        win_tok_[idx] = made_toks;
+        win_t_[idx] = now_s;
+        if (win_count_ < kWinCap) {
+            ++win_count_;
+        } else {
+            win_head_ = (win_head_ + 1u) & (kWinCap - 1u);
+        }
+        // Advance window tail so span stays >= 0.35 s when available (smooth yet responsive to burst/dip shifts).
+        while (win_count_ > 2u) {
+            const uint32_t next_head = (win_head_ + 1u) & (kWinCap - 1u);
+            if ((now_s - win_t_[next_head]) >= 0.35) {
+                win_head_ = next_head;
+                --win_count_;
+            } else {
+                break;
+            }
+        }
+        const double dt_win = now_s - win_t_[win_head_];
+        const uint64_t dtok_win = made_toks >= win_tok_[win_head_] ? (made_toks - win_tok_[win_head_]) : 0u;
+        double live = 0.0;
+        if (dt_win >= 1e-4 && dtok_win > 0u) {
+            live = static_cast<double>(dt_win > 0.0 ? dtok_win / dt_win : 0.0);
+        } else if (elapsed_ms > 0.0 && made_toks > 0u) {
+            live = static_cast<double>(made_toks) / (elapsed_ms * 1e-3);
+        }
+        active_slot_.store(slot, std::memory_order_relaxed);
+        cur_toks_.store(made_toks, std::memory_order_relaxed);
+        cur_ms_x100_.store(to_x100(elapsed_ms), std::memory_order_relaxed);
+        cur_tps_x100_.store(to_x100(live), std::memory_order_relaxed);
+        phase_.store(Decode, std::memory_order_release);
+    }
+
+    void end_decode(uint64_t total_toks, double total_ms) noexcept {
+        if (total_toks > 0 && total_ms > 0.0) {
+            cum_decode_toks_.fetch_add(total_toks, std::memory_order_relaxed);
+            cum_decode_ms_x100_.fetch_add(to_x100(total_ms), std::memory_order_relaxed);
+            last_decode_tps_x100_.store(to_x100(static_cast<double>(total_toks) / (total_ms * 1e-3)),
+                                        std::memory_order_relaxed);
+        }
+        cur_toks_.store(0, std::memory_order_relaxed);
+        cur_ms_x100_.store(0, std::memory_order_relaxed);
+        cur_tps_x100_.store(0, std::memory_order_relaxed);
+        active_slot_.store(-1, std::memory_order_relaxed);
+        phase_.store(Idle, std::memory_order_release);
+    }
+
+    // Add standalone completed batch/step decode stats without clobbering active phase (for multi-slot B>=2).
+    void add_completed_decode(uint64_t toks, double ms) noexcept {
+        if (toks > 0 && ms > 0.0) {
+            cum_decode_toks_.fetch_add(toks, std::memory_order_relaxed);
+            cum_decode_ms_x100_.fetch_add(to_x100(ms), std::memory_order_relaxed);
+            last_decode_tps_x100_.store(to_x100(static_cast<double>(toks) / (ms * 1e-3)),
+                                        std::memory_order_relaxed);
+        }
+    }
+
+    void add_completed_prefill(uint64_t toks, double ms) noexcept {
+        if (toks > 0 && ms > 0.0) {
+            cum_prefill_toks_.fetch_add(toks, std::memory_order_relaxed);
+            cum_prefill_ms_x100_.fetch_add(to_x100(ms), std::memory_order_relaxed);
+            last_prefill_tps_x100_.store(to_x100(static_cast<double>(toks) / (ms * 1e-3)),
+                                         std::memory_order_relaxed);
+        }
+    }
+
+    struct Snapshot {
+        Phase phase = Idle;
+        int32_t slot = -1;
+        double cur_tps = 0.0;
+        double cur_decode_tps = 0.0;
+        double cur_prefill_tps = 0.0;
+        double mean_decode_tps = 0.0;
+        double mean_prefill_tps = 0.0;
+        double last_decode_tps = 0.0;
+        double last_prefill_tps = 0.0;
+        uint64_t cur_toks = 0;
+        double cur_ms = 0.0;
+        uint64_t decode_toks = 0;
+        double decode_ms = 0.0;
+        uint64_t prefill_toks = 0;
+        double prefill_ms = 0.0;
+    };
+
+    Snapshot snapshot() const noexcept {
+        Snapshot s{};
+        const Phase ph = static_cast<Phase>(phase_.load(std::memory_order_acquire));
+        s.phase = ph;
+        s.slot = active_slot_.load(std::memory_order_relaxed);
+        s.cur_toks = cur_toks_.load(std::memory_order_relaxed);
+        s.cur_ms = static_cast<double>(cur_ms_x100_.load(std::memory_order_relaxed)) * 0.01;
+        s.cur_tps = (ph == Idle) ? 0.0 : (static_cast<double>(cur_tps_x100_.load(std::memory_order_relaxed)) * 0.01);
+        s.cur_decode_tps = (ph == Decode) ? s.cur_tps : 0.0;
+        s.cur_prefill_tps = (ph == Prefill) ? s.cur_tps : 0.0;
+
+        uint64_t d_toks = cum_decode_toks_.load(std::memory_order_relaxed);
+        double d_ms = static_cast<double>(cum_decode_ms_x100_.load(std::memory_order_relaxed)) * 0.01;
+        uint64_t p_toks = cum_prefill_toks_.load(std::memory_order_relaxed);
+        double p_ms = static_cast<double>(cum_prefill_ms_x100_.load(std::memory_order_relaxed)) * 0.01;
+        if (ph == Decode) {
+            d_toks += s.cur_toks;
+            d_ms += s.cur_ms;
+        } else if (ph == Prefill) {
+            p_toks += s.cur_toks;
+            p_ms += s.cur_ms;
+        }
+        s.decode_toks = d_toks;
+        s.decode_ms = d_ms;
+        s.prefill_toks = p_toks;
+        s.prefill_ms = p_ms;
+        s.mean_decode_tps = (d_toks > 0 && d_ms > 0.0) ? (static_cast<double>(d_toks) / (d_ms * 1e-3)) : 0.0;
+        s.mean_prefill_tps = (p_toks > 0 && p_ms > 0.0) ? (static_cast<double>(p_toks) / (p_ms * 1e-3)) : 0.0;
+        s.last_decode_tps = static_cast<double>(last_decode_tps_x100_.load(std::memory_order_relaxed)) * 0.01;
+        s.last_prefill_tps = static_cast<double>(last_prefill_tps_x100_.load(std::memory_order_relaxed)) * 0.01;
+        return s;
+    }
+
+    int format_stats(char* buf, size_t cap) const noexcept {
+        const Snapshot s = snapshot();
+        const char* pname = (s.phase == Prefill) ? "prefill" : ((s.phase == Decode) ? "decode" : "idle");
+        return std::snprintf(
+            buf, cap,
+            "STATS phase=%s slot=%d cur_tps=%.2f cur_decode_tps=%.2f cur_prefill_tps=%.2f "
+            "mean_decode_tps=%.2f mean_prefill_tps=%.2f last_decode_tps=%.2f last_prefill_tps=%.2f "
+            "decode_toks=%llu decode_ms=%.1f prefill_toks=%llu prefill_ms=%.1f",
+            pname, s.slot, s.cur_tps, s.cur_decode_tps, s.cur_prefill_tps,
+            s.mean_decode_tps, s.mean_prefill_tps, s.last_decode_tps, s.last_prefill_tps,
+            static_cast<unsigned long long>(s.decode_toks), s.decode_ms,
+            static_cast<unsigned long long>(s.prefill_toks), s.prefill_ms);
+    }
+
+    int format_live(char* buf, size_t cap, int slot) const noexcept {
+        const Snapshot s = snapshot();
+        const char* pname = (s.phase == Prefill) ? "prefill" : "decode";
+        return std::snprintf(
+            buf, cap,
+            "TPS_LIVE %d phase=%s cur_tps=%.2f mean_decode_tps=%.2f mean_prefill_tps=%.2f toks=%llu ms=%.1f",
+            slot, pname, s.cur_tps, s.mean_decode_tps, s.mean_prefill_tps,
+            static_cast<unsigned long long>(s.cur_toks), s.cur_ms);
+    }
+
+private:
+    static uint64_t to_x100(double v) noexcept {
+        if (!std::isfinite(v) || v <= 0.0) return 0u;
+        const double scaled = v * 100.0;
+        if (scaled >= 1e16) return 0xFFFFFFFFFFFFULL;
+        return static_cast<uint64_t>(scaled + 0.5);
+    }
+
+    static constexpr uint32_t kWinCap = 32u;
+    std::atomic<int32_t> phase_{Idle};
+    std::atomic<int32_t> active_slot_{-1};
+    std::atomic<uint64_t> cur_toks_{0};
+    std::atomic<uint64_t> cur_ms_x100_{0};
+    std::atomic<uint64_t> cur_tps_x100_{0};
+    std::atomic<uint64_t> cum_decode_toks_{0};
+    std::atomic<uint64_t> cum_decode_ms_x100_{0};
+    std::atomic<uint64_t> cum_prefill_toks_{0};
+    std::atomic<uint64_t> cum_prefill_ms_x100_{0};
+    std::atomic<uint64_t> last_decode_tps_x100_{0};
+    std::atomic<uint64_t> last_prefill_tps_x100_{0};
+    uint64_t win_tok_[kWinCap] = {};
+    double win_t_[kWinCap] = {};
+    uint32_t win_head_ = 0;
+    uint32_t win_count_ = 0;
 };
 
 namespace harness_detail {
@@ -276,7 +525,21 @@ inline bool parse_harness_cmd(std::string_view line, HarnessCmd& out, std::strin
     if (op == "QUIT") { out.kind = HarnessCmdKind::Quit; return true; }
     if (op == "MEM_STATS") { out.kind = HarnessCmdKind::MemStats; return true; }
     if (op == "VISION_STATUS") { out.kind = HarnessCmdKind::VisionStatus; return true; }
+    if (op == "STATS") { out.kind = HarnessCmdKind::Stats; return true; }
     if (op == "GEN") { out.kind = HarnessCmdKind::LegacyGen; return true; }
+
+    if (op == "SUFFIX_SEED") {
+        if (w.size() != 3 || !parse_int_strict(w[1], out.slot) || out.slot < 0) {
+            err = "expected: SUFFIX_SEED <slot> <id,id,...>";
+            return false;
+        }
+        if (!parse_id_csv(w[2], out.ids)) {
+            err = "SUFFIX_SEED: bad token id list";
+            return false;
+        }
+        out.kind = HarnessCmdKind::SuffixSeed;
+        return true;
+    }
 
     if (op == "STOP") {
         out.kind = HarnessCmdKind::Stop;

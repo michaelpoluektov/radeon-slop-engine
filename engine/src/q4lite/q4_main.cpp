@@ -9,7 +9,7 @@
 //                                       (int32 P, int32 K, ids[P,K], logits[P,K], lse[P]), DIR/<id>.R39.f32 (4 x 2048 streams after layer 39, last position)
 //                                       and DIR/<id>.gen.json ({"nan": bool})
 //   --info                              print the file's tiers / codes and exit
-//   --mtp MTP.strata [--lookup N (4, 0=off)] [--mtp-tree] [--mtp-max-n N (16)] [--mtp-vocab N (16384 adaptive S8_K, 0=all)] [--mtp-vocab-file PATH]
+//   --mtp MTP.strata [--lookup N (4, 0=off)] [--mtp-tree] [--mtp-max-n N (16)] [--mtp-vocab N (24576 adaptive S8_K, 0=all)] [--mtp-vocab-file PATH]
 //                                       dynamic cost-benefit speculative decoding (greedy output matches plain greedy)
 //   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and acceptance per step
 // Defaults: --kv int8 --chunk 1024 --max-ctx 32768 --pool-mib 18432 --ple-io auto(direct) --embed-io auto(disk) --device 0 --top 256
@@ -67,8 +67,9 @@ namespace {
 struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
     float temp = 0.0f, top_p = 1.0f; int top_k = 64; uint64_t seed = 0; int mtp_screen = -1;
-    int mtp_vocab = -1;                 // -1 = auto (16384 adaptive S8_K), 0 = full vocab, >0 = explicit active slots
-    std::string mtp_vocab_file;         // --mtp-vocab-file PATH (or STRATA_MTP_VOCAB_FILE): optional 64 KiB active-ID persistence
+    int mtp_vocab = -1;                 // -1 = auto (24576 adaptive S8_K), 0 = full vocab, >0 = explicit active slots
+    std::string mtp_vocab_file;         // --mtp-vocab-file PATH (or STRATA_MTP_VOCAB_FILE / $STATE_DIRECTORY/mtp_vocab_ema.bin; "off" disables)
+    std::string tokenizer_json;         // --tokenizer PATH (or STRATA_TOKENIZER_JSON): optional HF tokenizer.json for JSON/diff ShadowSAM drafting
     int lookup_cons = 0;                // --lookup-cons N: consensus lookup (needs --lookup), a single occurrence needs an N-token match
     int lookup = 0, num_digit0 = -1;    // --lookup N (suffix lookup min match; default 4 when --mtp is active, 0 = off), --num-draft DIGIT0 (numeric progression drafter)
     bool lookup_set = false;
@@ -86,7 +87,9 @@ struct Opts {
     bool chunk_set = false;
     bool spec_host = false, info = false, version = false, capture = false, nan_check = true, profile = false, qsa_lsa = false;
     bool serve = false;
-    std::string eos_csv, bench_win;
+    std::string eos_csv, bench_win, bench_tree_win;
+    int bench_win_pos = -1;
+    bool bench_draft = false;
     int reps = 20;
     double vram_budget_gb = -1.0;       // --vram-budget GB: VRAM for the routed experts
     double expert_frac = -1.0;          // --expert-frac F: measurement, F of the expert bytes in VRAM
@@ -153,11 +156,15 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--ids-file") o.ids_file = next();
         else if (a == "--gen") o.gen = std::atoi(next());
         else if (a == "--bench-window") o.bench_win = next();
+        else if (a == "--bench-window-pos") o.bench_win_pos = std::atoi(next());
+        else if (a == "--bench-tree-window") o.bench_tree_win = next();
+        else if (a == "--bench-draft") o.bench_draft = true;
         else if (a == "--reps") o.reps = std::atoi(next());
         else if (a == "--mtp") o.mtp = next();
         else if (a == "--spec-host") o.spec_host = true;   // the host-accept (sampling) cycle even for temperature 0: the test of the sampling path
         else if (a == "--mtp-vocab") o.mtp_vocab = std::atoi(next());
         else if (a == "--mtp-vocab-file") o.mtp_vocab_file = next();
+        else if (a == "--tokenizer") o.tokenizer_json = next();
         else if (a == "--lookup-cons") o.lookup_cons = std::atoi(next());
         else if (a == "--lookup") { o.lookup = std::atoi(next()); o.lookup_set = true; }
         else if (a == "--num-draft") o.num_digit0 = std::atoi(next());
@@ -527,11 +534,39 @@ int main(int argc, char** argv) {
     }
 
     const int V = model.cfg.V;
+    HostShadowTokenizer shadow_tok;
+    std::string tok_path = o.tokenizer_json;
+    if (tok_path.empty()) {
+        if (const char* e = std::getenv("STRATA_TOKENIZER_JSON"); e && e[0]) tok_path = e;
+    }
+    if (!tok_path.empty()) {
+        std::string terr;
+        if (shadow_tok.load_file(tok_path, terr)) {
+            HostDrafter::set_global_shadow_codec(shadow_tok.make_codec());
+            std::fprintf(stderr, "ShadowSAM tokenizer loaded: %s (%d tokens)\n", tok_path.c_str(), shadow_tok.vocab_size());
+        } else {
+            std::fprintf(stderr, "ShadowSAM tokenizer (%s): %s (disabled)\n", tok_path.c_str(), terr.c_str());
+        }
+    }
     Q4Mtp mtp;
     const bool use_mtp = !o.mtp.empty();
     std::string mtp_vocab_file = o.mtp_vocab_file;
-    if (mtp_vocab_file.empty()) {
-        if (const char* e = std::getenv("STRATA_MTP_VOCAB_FILE"); e && e[0]) mtp_vocab_file = e;
+    auto is_disabled_path = [](const std::string& p) {
+        return p == "off" || p == "none" || p == "0";
+    };
+    if (is_disabled_path(mtp_vocab_file)) {
+        mtp_vocab_file.clear();
+    } else if (mtp_vocab_file.empty()) {
+        if (const char* e = std::getenv("STRATA_MTP_VOCAB_FILE"); e && e[0]) {
+            if (!is_disabled_path(e)) mtp_vocab_file = e;
+        } else if (const char* sd = std::getenv("STATE_DIRECTORY"); sd && sd[0]) {
+            // Systemd StateDirectory integration (covers both services.qwen4-engine and external harnesses).
+            std::string dir(sd);
+            const size_t colon = dir.find(':');
+            if (colon != std::string::npos) dir.resize(colon);
+            while (!dir.empty() && dir.back() == '/') dir.pop_back();
+            if (!dir.empty()) mtp_vocab_file = dir + "/mtp_vocab_ema.bin";
+        }
     }
     auto save_mtp_vocab_if_set = [&]() {
         if (use_mtp && !mtp_vocab_file.empty() && mtp.using_adaptive_vocab()) {
@@ -558,7 +593,7 @@ int main(int argc, char** argv) {
         if (eff_mtp_vocab < 0) {
             if (const char* e = std::getenv("STRATA_HALO_Q4_MTP_VOCAB"); e && e[0]) eff_mtp_vocab = std::atoi(e);
             else if (const char* e = std::getenv("STRATA_Q4_MTP_VOCAB"); e && e[0]) eff_mtp_vocab = std::atoi(e);
-            else eff_mtp_vocab = av_enabled ? 16384 : 32768;
+            else eff_mtp_vocab = av_enabled ? 24576 : 32768;
         }
         const bool want_adaptive = !want_screen && av_enabled &&
                                    model.head.p != nullptr && model.head.code == 8 && (model.head.cols & 255) == 0 &&
@@ -639,15 +674,79 @@ int main(int argc, char** argv) {
         if (global_pool().active()) std::fprintf(stderr, "%s\n", eng.format_mem_stats().c_str());
         return ok ? 0 : 1;
     }
-    if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
-        std::vector<int> ids = parse_ids(o.ids_csv);
-        if (ids.empty() && !o.prompts.empty()) { std::ifstream pf(o.prompts); std::string line; if (std::getline(pf, line)) ids = parse_ids(line); }
-        if (ids.empty()) { std::fprintf(stderr, "--bench-window needs --ids or --prompts\n"); return 2; }
+    auto summarize_samples = [](std::vector<double> vals, double& mean_out, double& median_out, double& iqr_out) {
+        if (vals.empty()) { mean_out = median_out = iqr_out = 0.0; return; }
+        double sum = 0.0;
+        for (double v : vals) sum += v;
+        mean_out = sum / static_cast<double>(vals.size());
+        std::sort(vals.begin(), vals.end());
+        auto pct = [&](double p) -> double {
+            const double idx = p * static_cast<double>(vals.size() - 1);
+            const size_t lo = static_cast<size_t>(idx);
+            const size_t hi = std::min(vals.size() - 1, lo + 1);
+            const double frac = idx - static_cast<double>(lo);
+            return vals[lo] * (1.0 - frac) + vals[hi] * frac;
+        };
+        median_out = pct(0.50);
+        iqr_out = pct(0.75) - pct(0.25);
+    };
+    auto load_bench_prompt = [&](int target_pos, std::vector<int>& out_ids) -> bool {
+        out_ids = parse_ids(o.ids_csv);
+        if (out_ids.empty() && !o.prompts.empty()) {
+            std::ifstream pf(o.prompts);
+            std::string line;
+            if (std::getline(pf, line)) out_ids = parse_ids(line);
+        }
+        if (out_ids.empty()) return false;
+        if (target_pos > 0) {
+            if (static_cast<int>(out_ids.size()) > target_pos) {
+                out_ids.resize(static_cast<size_t>(target_pos));
+            } else if (static_cast<int>(out_ids.size()) < target_pos) {
+                const size_t base = out_ids.size();
+                out_ids.reserve(static_cast<size_t>(target_pos));
+                while (static_cast<int>(out_ids.size()) < target_pos) {
+                    out_ids.push_back(out_ids[out_ids.size() % base]);
+                }
+            }
+        }
+        return true;
+    };
+    auto build_canonical_tree = [](int N, const int* gt, Tree16Host& tr, const char*& shape_label) {
+        tr.clear();
+        tr.n = std::clamp(N, 2, 16);
+        if (tr.n == 4) shape_label = "2x2";
+        else if (tr.n == 6) shape_label = "3x2";
+        else if (tr.n == 8) shape_label = "4x2";
+        else shape_label = "2arm";
+        const int arm1 = std::max(1, (tr.n + 1) / 2);  // primary spine nodes 1..arm1 (depth 1..arm1)
+        tr.token_id[0] = gt[0];
+        tr.parent[0] = -1;
+        for (int i = 1; i <= arm1 && i < tr.n; ++i) {
+            tr.token_id[i] = gt[i];
+            tr.parent[i] = i - 1;
+        }
+        for (int i = arm1 + 1; i < tr.n; ++i) {
+            tr.token_id[i] = (gt[i - arm1] + 17 + i) % 16384;
+            tr.parent[i] = (i == arm1 + 1) ? 0 : (i - 1);
+        }
+        tr.finalize_hld_dfs(4, 3);
+    };
+    if (!o.bench_win.empty() || !o.bench_tree_win.empty()) {
+        std::vector<int> ids;
+        if (!load_bench_prompt(o.bench_win_pos, ids)) {
+            std::fprintf(stderr, "--bench-window / --bench-tree-window needs --ids or --prompts\n");
+            return 2;
+        }
+        const int pos0 = static_cast<int>(ids.size());
         std::vector<int> ns = parse_ids(o.bench_win);
+        std::vector<int> tns = parse_ids(o.bench_tree_win);
         const int reps = std::max(1, o.reps);
+        const bool sampled_mode = (o.temp > 0.0f);
+        const char* mode_s = sampled_mode ? "sampled" : "greedy";
         int maxn = 2;
         for (int n : ns) maxn = std::max(maxn, n);
-        const int G = (reps + 3) * maxn + 8;
+        for (int n : tns) maxn = std::max(maxn, n);
+        const int G = std::max(64, (reps + 4) * maxn + 16);
         auto prefill = [&](int& cur) -> bool {
             eng.reset();
             size_t done = 0;
@@ -663,6 +762,7 @@ int main(int argc, char** argv) {
         int cur = -1;
         if (!prefill(cur)) { std::fprintf(stderr, "bench prefill: %s\n", err.c_str()); return 1; }
         std::vector<int> g;
+        g.reserve(static_cast<size_t>(G));
         g.push_back(cur);
         for (int i = 1; i < G; ++i) {
             int nxt = -1;
@@ -670,32 +770,221 @@ int main(int argc, char** argv) {
             cur = nxt;
             g.push_back(cur);
         }
-        {   // plain decode time of the same tokens, for the ratio
+        if (!ns.empty()) {
             if (!prefill(cur)) return 1;
             const auto t0 = std::chrono::steady_clock::now();
             int nxt = -1;
             for (int i = 0; i < 64; ++i) { if (!eng.forward(&cur, 1, 1, nullptr, err, &nxt)) return 1; cur = nxt; }
-            std::printf("bench: plain decode step %.3f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 64.0);
+            std::printf("bench: plain decode step %.3f ms (pos=%d)\n",
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 64.0, pos0);
         }
         for (int n : ns) {
             if (n < 2 || n > 64 || !eng.window_ok(n)) { std::printf("bench: window N=%d not available\n", n); continue; }
             if (!prefill(cur)) return 1;
-            size_t at = 0;   // g[at] is the token the next window starts with
-            double tot = 0;
-            int timed = 0, full = 0;
+            size_t at = 0;
+            std::vector<double> samples;
+            samples.reserve(static_cast<size_t>(reps));
+            int full = 0;
             for (int r = 0; r < reps + 2; ++r) {
-                if (at + n >= g.size()) break;
+                if (at + static_cast<size_t>(n) >= g.size()) break;
                 const auto t0 = std::chrono::steady_clock::now();
-                if (!eng.spec_launch(g.data() + at, n, err)) { std::fprintf(stderr, "bench window: %s\n", err.c_str()); return 1; }
-                (void) cudaStreamSynchronize(eng.stream());
+                if (!eng.spec_launch(g.data() + at, n, err, sampled_mode)) { std::fprintf(stderr, "bench window: %s\n", err.c_str()); return 1; }
+                int keep = n;
+                if (sampled_mode) {
+                    if (!eng.spec_commit_keep(keep, g[at + static_cast<size_t>(n)], err)) { std::fprintf(stderr, "bench commit: %s\n", err.c_str()); return 1; }
+                    (void) cudaStreamSynchronize(eng.stream());
+                } else {
+                    (void) cudaStreamSynchronize(eng.stream());
+                    (void) cudaMemcpy(&keep, eng.spec_dev().keep, sizeof(int), cudaMemcpyDeviceToHost);
+                }
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                int keep = 0;
-                (void) cudaMemcpy(&keep, eng.spec_dev().keep, sizeof(int), cudaMemcpyDeviceToHost);
                 eng.spec_finish(keep);
                 at += static_cast<size_t>(std::max(1, keep));
-                if (r >= 2) { tot += ms; ++timed; full += keep == n; }
+                if (r >= 2) { samples.push_back(ms); full += (keep == n); }
             }
-            std::printf("bench: window N=%d: %.3f ms per window over %d windows (%d fully accepted)\n", n, timed ? tot / timed : 0.0, timed, full);
+            double mean_ms = 0.0, med_ms = 0.0, iqr_ms = 0.0;
+            summarize_samples(samples, mean_ms, med_ms, iqr_ms);
+            std::printf("bench: window N=%d: %.3f ms per window over %zu windows (%d fully accepted) pos=%d mode=%s median_ms=%.3f iqr_ms=%.3f\n",
+                        n, mean_ms, samples.size(), full, pos0, mode_s, med_ms, iqr_ms);
+        }
+        for (int n : tns) {
+            if (n < 2 || n > 16 || !eng.window_ok(n)) { std::printf("bench: tree_window N=%d not available\n", n); continue; }
+            if (!prefill(cur)) return 1;
+            size_t at = 0;
+            std::vector<double> samples;
+            samples.reserve(static_cast<size_t>(reps));
+            const char* shape_label = "2arm";
+            for (int r = 0; r < reps + 2; ++r) {
+                if (at + static_cast<size_t>(n) >= g.size()) break;
+                Tree16Host tr;
+                build_canonical_tree(n, g.data() + at, tr, shape_label);
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!eng.spec_launch_tree(tr.token_id, tr.parent, tr.depth, tr.gdn_save, tr.gdn_load, &tr.anc[0][0],
+                                          tr.n, err, sampled_mode)) {
+                    std::fprintf(stderr, "bench tree_window: %s\n", err.c_str());
+                    return 1;
+                }
+                int keep = 1;
+                int win_slots[16] = {};
+                if (sampled_mode) {
+                    keep = std::max(1, (tr.n + 1) / 2);
+                    for (int k = 0; k < keep; ++k) win_slots[k] = k;
+                    (void) cudaMemcpyAsync(eng.tree_dev().win_slots, win_slots, sizeof(int) * static_cast<size_t>(keep), cudaMemcpyHostToDevice, eng.stream());
+                    (void) cudaMemcpyAsync(eng.keep_dev(), &keep, sizeof(int), cudaMemcpyHostToDevice, eng.stream());
+                    (void) cudaMemcpyAsync(eng.tree_dev().bonus_tok, &g[at + static_cast<size_t>(keep)], sizeof(int), cudaMemcpyHostToDevice, eng.stream());
+                    if (!eng.spec_commit_tree_dev(err)) { std::fprintf(stderr, "bench tree commit: %s\n", err.c_str()); return 1; }
+                    (void) cudaStreamSynchronize(eng.stream());
+                } else {
+                    (void) cudaStreamSynchronize(eng.stream());
+                    (void) cudaMemcpy(&keep, eng.spec_dev().keep, sizeof(int), cudaMemcpyDeviceToHost);
+                    (void) cudaMemcpy(win_slots, eng.tree_dev().win_slots, sizeof(int) * static_cast<size_t>(std::clamp(keep, 1, 16)), cudaMemcpyDeviceToHost);
+                }
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                eng.spec_finish_tree(win_slots, keep);
+                at += static_cast<size_t>(std::max(1, keep));
+                if (r >= 2) samples.push_back(ms);
+            }
+            double mean_ms = 0.0, med_ms = 0.0, iqr_ms = 0.0;
+            summarize_samples(samples, mean_ms, med_ms, iqr_ms);
+            std::printf("bench: tree_window N=%d shape=%s: %.3f ms per window over %zu windows pos=%d mode=%s median_ms=%.3f iqr_ms=%.3f\n",
+                        n, shape_label, mean_ms, samples.size(), pos0, mode_s, med_ms, iqr_ms);
+        }
+        if (!o.bench_draft) return 0;
+    }
+    if (o.bench_draft) {
+        if (!use_mtp) { std::fprintf(stderr, "--bench-draft requires --mtp\n"); return 2; }
+        std::vector<int> ids;
+        if (!load_bench_prompt(o.bench_win_pos > 0 ? o.bench_win_pos : 64, ids)) {
+            ids.assign({248045, 846, 198, 7734, 264, 16338, 351, 992, 17, 15, 3074, 198, 248046, 198, 248045, 74455, 198});
+        }
+        const int reps = std::max(1, o.reps);
+        const char* vmode = mtp.using_screen() ? "screen" : (mtp.using_adaptive_vocab() ? "adaptive" : "prefix");
+        const int vrows = mtp.using_adaptive_vocab() ? mtp.adaptive_vocab_rows() : (o.mtp_vocab > 0 ? o.mtp_vocab : V);
+        auto prep_mtp = [&](std::vector<int>& gt) -> bool {
+            eng.reset();
+            mtp.reset();
+            mtp.set_pos_offset(0);
+            int cur = -1;
+            size_t done = 0;
+            while (done < ids.size()) {
+                const int n = static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done));
+                const bool last = done + n == ids.size();
+                if (!eng.forward(ids.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) return false;
+                done += n;
+            }
+            const int tail_n = std::min<int>(static_cast<int>(ids.size()), 32);
+            std::vector<int> shifted(static_cast<size_t>(tail_n));
+            const int base_off = static_cast<int>(ids.size()) - tail_n;
+            for (int i = 0; i + 1 < tail_n; ++i) shifted[i] = ids[static_cast<size_t>(base_off + i + 1)];
+            shifted[static_cast<size_t>(tail_n - 1)] = cur;
+            mtp.set_pos_offset(base_off);
+            if (!mtp.step(eng.streams_dev(), shifted.data(), tail_n, base_off, nullptr, err)) return false;
+            gt.clear();
+            gt.push_back(cur);
+            for (int i = 1; i < 20; ++i) gt.push_back(ids[static_cast<size_t>(i % ids.size())]);
+            return true;
+        };
+        std::vector<int> gt;
+        if (!prep_mtp(gt)) { std::fprintf(stderr, "bench-draft init: %s\n", err.c_str()); return 1; }
+
+        // 1. seed_root
+        {
+            std::vector<double> samples;
+            samples.reserve(static_cast<size_t>(reps));
+            DraftTopK root{};
+            for (int r = 0; r < reps + 2; ++r) {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!mtp.draft_seed_root(1, root, err)) { std::fprintf(stderr, "bench-draft seed_root: %s\n", err.c_str()); return 1; }
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (r >= 2) samples.push_back(ms);
+            }
+            double mean_ms = 0.0, med_ms = 0.0, iqr_ms = 0.0;
+            summarize_samples(samples, mean_ms, med_ms, iqr_ms);
+            std::printf("bench: draft op=seed_root b=1 n=1 ms=%.3f median_ms=%.3f iqr_ms=%.3f vocab=%d mode=%s\n",
+                        mean_ms, med_ms, iqr_ms, vrows, vmode);
+        }
+        // 2. frontier b=1..4
+        for (int b = 1; b <= 4; ++b) {
+            std::vector<double> samples;
+            samples.reserve(static_cast<size_t>(reps));
+            const int par[4] = {0, 0, 0, 0};
+            const int dst[4] = {1, 2, 3, 4};
+            const int toks[4] = {gt[1], gt[2], gt[3], gt[4]};
+            const int depths[4] = {1, 1, 1, 1};
+            int anc64[64];
+            for (int i = 0; i < 64; ++i) anc64[i] = -1;
+            for (int j = 0; j < 4; ++j) { anc64[j * 16 + 0] = 0; anc64[j * 16 + 1] = dst[j]; }
+            DraftTopK out[4];
+            for (int r = 0; r < reps + 2; ++r) {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!mtp.draft_frontier_batch(par, dst, toks, depths, anc64, b, out, err)) {
+                    std::fprintf(stderr, "bench-draft frontier b=%d: %s\n", b, err.c_str());
+                    return 1;
+                }
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (r >= 2) samples.push_back(ms);
+            }
+            double mean_ms = 0.0, med_ms = 0.0, iqr_ms = 0.0;
+            summarize_samples(samples, mean_ms, med_ms, iqr_ms);
+            std::printf("bench: draft op=frontier b=%d n=%d ms=%.3f median_ms=%.3f iqr_ms=%.3f vocab=%d mode=%s\n",
+                        b, b, mean_ms, med_ms, iqr_ms, vrows, vmode);
+        }
+        // 3. refresh_linear N=2,4,6,8
+        for (int n : {2, 4, 6, 8}) {
+            if (!eng.window_ok(n)) continue;
+            if (!prep_mtp(gt)) return 1;
+            std::vector<double> samples;
+            samples.reserve(static_cast<size_t>(reps));
+            for (int r = 0; r < reps + 2; ++r) {
+                if (!eng.spec_launch(gt.data(), n, err, false)) { std::fprintf(stderr, "bench-draft ref_lin launch: %s\n", err.c_str()); return 1; }
+                (void) cudaStreamSynchronize(eng.stream());
+                int keep = 1, nxt = 0;
+                DraftTopK root{};
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!mtp.refresh_and_sync_linear(eng.spec_dev(), n, keep, nxt, root, err)) {
+                    std::fprintf(stderr, "bench-draft refresh_linear N=%d: %s\n", n, err.c_str());
+                    return 1;
+                }
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                eng.spec_finish(keep);
+                if (r >= 2) samples.push_back(ms);
+            }
+            double mean_ms = 0.0, med_ms = 0.0, iqr_ms = 0.0;
+            summarize_samples(samples, mean_ms, med_ms, iqr_ms);
+            std::printf("bench: draft op=refresh_linear b=1 n=%d ms=%.3f median_ms=%.3f iqr_ms=%.3f vocab=%d mode=%s\n",
+                        n, mean_ms, med_ms, iqr_ms, vrows, vmode);
+        }
+        // 4. refresh_tree N=4,6,8
+        for (int n : {4, 6, 8}) {
+            if (!eng.window_ok(n)) continue;
+            if (!prep_mtp(gt)) return 1;
+            std::vector<double> samples;
+            samples.reserve(static_cast<size_t>(reps));
+            const char* shape_label = "2arm";
+            for (int r = 0; r < reps + 2; ++r) {
+                Tree16Host tr;
+                build_canonical_tree(n, gt.data(), tr, shape_label);
+                if (!eng.spec_launch_tree(tr.token_id, tr.parent, tr.depth, tr.gdn_save, tr.gdn_load, &tr.anc[0][0], tr.n, err, false)) {
+                    std::fprintf(stderr, "bench-draft ref_tree launch: %s\n", err.c_str());
+                    return 1;
+                }
+                (void) cudaStreamSynchronize(eng.stream());
+                int keep = 1, nxt = 0;
+                int win_slots[16] = {};
+                DraftTopK root{};
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!mtp.refresh_and_sync_tree(eng.spec_dev(), eng.tree_dev(), tr.n, keep, win_slots, nxt, root, err)) {
+                    std::fprintf(stderr, "bench-draft refresh_tree N=%d: %s\n", n, err.c_str());
+                    return 1;
+                }
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                eng.spec_finish_tree(win_slots, keep);
+                if (r >= 2) samples.push_back(ms);
+            }
+            double mean_ms = 0.0, med_ms = 0.0, iqr_ms = 0.0;
+            summarize_samples(samples, mean_ms, med_ms, iqr_ms);
+            std::printf("bench: draft op=refresh_tree b=1 n=%d ms=%.3f median_ms=%.3f iqr_ms=%.3f vocab=%d mode=%s\n",
+                        n, mean_ms, med_ms, iqr_ms, vrows, vmode);
         }
         return 0;
     }
@@ -723,6 +1012,7 @@ int main(int argc, char** argv) {
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
         if (use_mtp) {
             sc.mtp = &mtp;
+            sc.mtp_vocab_file = mtp_vocab_file;
             sc.lookup.min_match = o.lookup;
             sc.lookup.digit0 = o.num_digit0;
             sc.lookup.cons_single = o.lookup_cons;
