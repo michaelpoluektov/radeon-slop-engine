@@ -86,6 +86,7 @@ bool hc_inject_read_prefill_halo_bf16(uint16_t* h_bf16, const float* y_prev, con
 void halo_dense_q8_init(int max_n, int max_k);
 void halo_dense_q8_free();
 bool halo_dense_q8_ready();
+int halo_dense_q8_cap();
 strata::ling32::gpu::Q8Blk* halo_dense_q8_buf();
 void gemv_s8f_q8_pre_halo(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s);
 void gemv_s8f_q8_halo(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);

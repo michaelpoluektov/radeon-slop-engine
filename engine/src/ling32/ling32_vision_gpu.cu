@@ -532,7 +532,7 @@ bool VisionGpu::encode(const PreparedImage& img, std::vector<float>& out, std::s
     busy_ = true;
     struct Done { VisionGpu* g; ~Done() { g->busy_ = false; g->last_use_ = std::chrono::steady_clock::now(); g->cv_.notify_all(); } } done{this};
     const VisionCfg& c = cfg_;
-    if (c.head_dim() != AHD || c.hidden % 4 || c.ffn % 4 || img.gh % c.merge || img.gw % c.merge || img.pix.empty()) { err = "vision gpu: unsupported geometry"; return false; }
+    if (c.head_dim() != AHD || c.hidden % 4 || c.ffn % 4 || c.patch_vals() % 4 || c.mid() % 4 || img.gh % c.merge || img.gw % c.merge || img.pix.empty()) { err = "vision gpu: unsupported geometry"; return false; }
     if (!cuok(cudaSetDevice(device_), "cudaSetDevice", err)) return false;
     const int S = img.gh * img.gw, D = c.hidden, F = c.ffn, H = c.heads, PV = c.patch_vals(), T = S / (c.merge * c.merge), MD = c.merged_dim(), O = c.out_dim, MID = c.mid();
     // T3: Lifetime-aliased activations for this picture (225.25 -> 103.25 MiB at S=4096):

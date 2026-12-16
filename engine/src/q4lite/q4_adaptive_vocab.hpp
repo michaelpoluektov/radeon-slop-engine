@@ -1282,6 +1282,7 @@ private:
             if (freq_[t] == 0u && global_ema_[t] == 0u && last_seen_[t] == 0u) {
                 std::swap(evict_buf_[zero_found], evict_buf_[scan]);
                 ++zero_found;
+                --scan;
             } else {
                 --scan;
             }

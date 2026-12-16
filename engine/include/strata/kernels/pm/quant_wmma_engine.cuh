@@ -99,6 +99,7 @@ k_quant_wmma_engine(
     constexpr float kHsDiv255 = CodecTraits<C>::kWmmaScaleMul / 255.0f;
     constexpr bool kUseTab = IS_MOE && CodecTraits<C>::kNeedsLut;
 
+    static_assert(IS_MOE || !CodecTraits<C>::kNeedsLut, "Dense WMMA does not load LUT codecs");
     static_assert(BM == 64 && (BN == 16 || BN == 32 || BN == 64 || BN == 128), "Unsupported WMMA tile BN");
     static_assert(NS == 1 || (NS == 2 && BN <= 64), "2-slice WMMA fits <= 32 KiB LDS for BN <= 64");
 
@@ -183,7 +184,8 @@ k_quant_wmma_engine(
     const int nsb = K >> 8;
     const int ngr = K >> 6;
     const int g0 = IS_MOE ? 0 : (static_cast<int>(blockIdx.z) * (nsb / static_cast<int>(gridDim.z)) * 4);
-    const int g1 = IS_MOE ? ngr : (g0 + (nsb / static_cast<int>(gridDim.z)) * 4);
+    const int g1 = IS_MOE ? ngr : ((static_cast<int>(blockIdx.z) + 1 == static_cast<int>(gridDim.z))
+                                       ? ngr : (g0 + (nsb / static_cast<int>(gridDim.z)) * 4));
 
     // Cooperative A loader coordinates (4 threads per row -> 16B chunk each)
     const int a_r0 = tid >> 2;
@@ -661,7 +663,21 @@ k_bf16_wmma_gemm_hilo(int M, int N, int K,
         }
     }
 #else
-    (void)M; (void)N; (void)K; (void)A; (void)lda; (void)W_bf16; (void)ldw; (void)bias; (void)C; (void)ldc; (void)add;
+    // Portable scalar fallback off gfx11/gfx12 so k_bf16_wmma_gemm_hilo is never a silent no-op.
+    const int m0 = static_cast<int>(blockIdx.y) * 64;
+    const int n0 = static_cast<int>(blockIdx.x) * 64;
+    for (int idx = static_cast<int>(threadIdx.x); idx < 64 * 64; idx += static_cast<int>(blockDim.x)) {
+        const int dm = idx >> 6, dn = idx & 63;
+        const int m = m0 + dm, n = n0 + dn;
+        if (m < M && n < N) {
+            float acc = bias ? bias[n] : 0.0f;
+            const float* ar = A + static_cast<size_t>(m) * lda;
+            const uint16_t* wr = W_bf16 + static_cast<size_t>(n) * ldw;
+            for (int k = 0; k < K; ++k) acc = fmaf(ar[k], bf16_to_f32(wr[k]), acc);
+            float* c_dst = C + static_cast<size_t>(m) * ldc + n;
+            *c_dst = add ? (*c_dst + acc) : acc;
+        }
+    }
 #endif
 }
 
@@ -737,7 +753,8 @@ k_quant_wmma_s8t16_engine(
     const int nsb = K >> 8;
     const int kt = K >> 6;
     const int g0 = static_cast<int>(blockIdx.z) * (nsb / static_cast<int>(gridDim.z)) * 4;
-    const int g1 = g0 + (nsb / static_cast<int>(gridDim.z)) * 4;
+    const int g1 = (static_cast<int>(blockIdx.z) + 1 == static_cast<int>(gridDim.z))
+                       ? kt : (g0 + (nsb / static_cast<int>(gridDim.z)) * 4);
 
     const size_t scales_bytes = static_cast<size_t>(rows) * static_cast<size_t>(kt) * sizeof(uint16_t);
     const size_t weights_off = (scales_bytes + 127u) & ~size_t(127u);

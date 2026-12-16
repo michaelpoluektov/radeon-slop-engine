@@ -1422,7 +1422,9 @@ k_qsa_verify_union_build_unified(const int32_t* __restrict__ sel_ids, const int3
         return;
     }
 
-    // General fallback (>32K context): warp 0 merges n <= 16 sorted lists in ascending order
+    // General fallback (>32K context): warp 0 merges n <= 16 sorted lists in ascending order.
+    // Note: requires d_anc == nullptr (enforced by host guard at launch_verify_union_attn for max_ctx > 32768).
+    if (d_anc != nullptr) { if (t == 0) *d_union_n = 0; return; }
     if (t >= 32) return;
     int m_ptr = 0, m_nfull = 0, m_ntot = 0;
     uint32_t m_tail_mask = 0u;

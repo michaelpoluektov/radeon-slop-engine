@@ -6,6 +6,7 @@
 #include "q4_draft.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +14,7 @@
 #include <fstream>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <vector>
 #include <unistd.h>
 
@@ -390,6 +392,62 @@ int main() {
 
         CHECK(host_untracked_allocs() == 0);
         host_alloc_guard_set_sealed(false);
+
+        // 5c1. SLOT_TRUNCATE suffix drop on restored .tok window at pos=20000 (>16384):
+        // tok holds trailing 16384 tokens [3616..19999]; truncating to 18000->10000->3000 must drop exact deltas (0 allocs).
+        {
+            std::vector<int> s_tok(kMaxSuffixSnapTokens);
+            for (size_t i = 0; i < kMaxSuffixSnapTokens; ++i) s_tok[i] = static_cast<int>(3616 + i);
+            reset_host_untracked_allocs();
+            host_alloc_guard_set_sealed(true);
+            truncate_suffix_tokens(s_tok, 20000, 18000, 0);
+            CHECK(s_tok.size() == 14384u && s_tok.front() == 3616 && s_tok.back() == 17999);
+            truncate_suffix_tokens(s_tok, 18000, 10000, 0);
+            CHECK(s_tok.size() == 6384u && s_tok.front() == 3616 && s_tok.back() == 9999);
+            s_tok.push_back(10000);  // capacity >= 16384 -> 0 alloc
+            truncate_suffix_tokens(s_tok, 10000, 10000, 1);
+            CHECK(s_tok.size() == 6384u && s_tok.back() == 9999);
+            truncate_suffix_tokens(s_tok, 10000, 3000, 0);
+            CHECK(s_tok.empty());
+            CHECK(host_untracked_allocs() == 0);
+            host_alloc_guard_set_sealed(false);
+        }
+
+        // 5c2. Concurrent seqlock verification on HarnessTpsTracker: reader never observes double-counted or torn turns.
+        {
+            HarnessTpsTracker stps;
+            std::atomic<bool> done{false};
+            std::atomic<int> bad_snap{0};
+            constexpr int kTurns = 400;
+            std::thread reader([&]() {
+                uint64_t prev_toks = 0;
+                while (!done.load(std::memory_order_acquire)) {
+                    const auto sn = stps.snapshot();
+                    if (sn.decode_toks < prev_toks || sn.decode_toks > static_cast<uint64_t>(kTurns) * 10u) {
+                        bad_snap.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (sn.phase == HarnessTpsTracker::Idle && sn.cur_toks != 0) {
+                        bad_snap.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (sn.phase == HarnessTpsTracker::Decode && (sn.decode_toks % 10u) != (sn.cur_toks % 10u)) {
+                        bad_snap.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    prev_toks = sn.decode_toks;
+                }
+            });
+            for (int t = 0; t < kTurns; ++t) {
+                stps.begin_decode(0, static_cast<double>(t));
+                for (uint64_t k = 1; k <= 10; ++k) {
+                    stps.note_decode_progress(0, k, static_cast<double>(k) * 20.0, static_cast<double>(t) + static_cast<double>(k) * 0.02);
+                }
+                stps.end_decode(10, 200.0);
+            }
+            done.store(true, std::memory_order_release);
+            reader.join();
+            const auto fin = stps.snapshot();
+            CHECK(bad_snap.load() == 0);
+            CHECK(fin.phase == HarnessTpsTracker::Idle && fin.decode_toks == static_cast<uint64_t>(kTurns) * 10u);
+        }
 
         // 5d. Verify AdaptiveDraftVocab Q4AVEMA2 save + load triggers ZERO host_untracked_allocs under real Q4_TRAP_HOST_ALLOC=1!
         {

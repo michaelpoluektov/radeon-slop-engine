@@ -221,8 +221,10 @@ k_mtp_top4_prob_entropy(const float* __restrict__ logits, const int* __restrict_
         if (mask_nul && tok == 188) continue;
         const float dx = lg[r] - mval;
         const float ex = __expf(dx);
-        es += ex;
-        xs += dx * ex;
+        if (ex > 0.0f) {
+            es += ex;
+            xs += dx * ex;
+        }
     }
     es = pm::warp_sum_f32(es);
     xs = pm::warp_sum_f32(xs);
@@ -281,7 +283,8 @@ __global__ void gather_commit_ridx_u8_kernel(const uint8_t* __restrict__ src, co
 
 void launch_ple_hist(const float* gvn, float* hist, float* scratch, const int* slots,
                      const int* keep_ptr, int keep_val, int ch, int H, cudaStream_t s) {
-    if (H > 0 && H <= 16) {
+    if (H <= 0 || ch <= 0) return;
+    if (H <= 16) {
         pm::k_ple_hist_engine<true><<<(ch + 255) / 256, 256, 0, s>>>(gvn, hist, nullptr, slots, keep_ptr, keep_val, ch, H);
         return;
     }

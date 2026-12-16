@@ -42,7 +42,7 @@ k_cs_xnorm_init(const float* __restrict__ x, int D, float* __restrict__ meta_f, 
 #pragma unroll
         for (int w = 0; w < 8; ++w) tot += wsum[w];
         meta_f[0] = sqrtf(tot);
-        meta_f[1] = -1e30f;
+        meta_f[1] = -INFINITY;
         meta_i[0] = 0;
         meta_i[1] = 0;
     }
@@ -392,13 +392,13 @@ k_cs_compute_tau(const float* __restrict__ d_seed_scores,
     if (threadIdx.x != 0) return;
     const int n = min(meta_i[0], 96);
     if (n <= 0) {
-        meta_f[1] = -1e30f;
+        meta_f[1] = -INFINITY;
         return;
     }
     for (int i = 0; i < n; ++i) {
         const float v = d_seed_scores[i];
         if (!isfinite(v)) {
-            meta_f[1] = -1e30f;  // Never prune on non-finite activations/weights
+            meta_f[1] = -INFINITY;  // Never prune on non-finite activations/weights
             return;
         }
         sc[i] = v;
@@ -483,7 +483,7 @@ void gemv_s8t16_q8_halo(const uint8_t* W, int rows, int K,
                         const float* x, int N,
                         float* out, int out_stride, cudaStream_t s, int total_rows) {
     if (rows <= 0 || N <= 0) return;
-    if (!halo_dense_q8_ready() || N > 16) {
+    if (!halo_dense_q8_ready() || N > 16 || N * (K >> 6) > halo_dense_q8_cap()) {
         gemv_s8t16_f32(W, rows, K, x, N, out, out_stride, s, total_rows);
         return;
     }
@@ -514,12 +514,19 @@ void gemv_s8t16_q8_idx_halo(const uint8_t* W, const int32_t* row_ids,
                             strata::ling32::gpu::Q8Blk* q8_scratch) {
     if (rows <= 0 || N <= 0) return;
     strata::ling32::gpu::Q8Blk* q8buf = q8_scratch ? q8_scratch : halo_dense_q8_buf();
-    if (q8buf && N <= 16) {
+    const bool q8_ok = q8buf && (q8_scratch != nullptr || (N <= 16 && N * (K >> 6) <= halo_dense_q8_cap()));
+    if (q8_ok && N <= 16) {
         strata::ling32::gpu::quant_q8(x, q8buf, N, K, false, s);
         gemv_s8t16_q8_idx_pre_halo(W, row_ids, rows, total_rows, K, q8buf, N, out, out_stride, s);
         return;
     }
-    gemv_s8t16_f32(W, total_rows, K, x, N, out, out_stride, s);
+    const unsigned gx = static_cast<unsigned>((rows + 3) / 4);
+    if (N == 1) {
+        pm::k_gemv_s8t16_f32_idx_engine<1, true><<<dim3(gx, 1u), 128, 0, s>>>(W, row_ids, rows, total_rows, K, x, 1, out, out_stride);
+    } else {
+        pm::k_gemv_s8t16_f32_idx_engine<4, false><<<dim3(gx, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(
+            W, row_ids, rows, total_rows, K, x, N, out, out_stride);
+    }
 }
 
 void gemv_s8t16_f32(const uint8_t* W, int rows, int K,

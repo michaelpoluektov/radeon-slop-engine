@@ -754,6 +754,8 @@ struct Q4Mtp::Impl {
     int32_t* d_emb_lut = nullptr;
     bool emb_lut_from_pool = false;
     gpu::SpecGpuSamplerWs spec_gpu_ws;
+    void* h_spec_stage = nullptr;
+    bool h_spec_stage_from_pool = false;
     DevMat screen;                  // the owner's 64K screen head (S4_K [65536, 2048], Section 2 of the target file) + its token ids
     int* d_screen_ids = nullptr;
     void* screen_buf = nullptr;
@@ -1285,6 +1287,19 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
             I.h_top4_from_pool = false;
         }
     }
+    if (!I.h_spec_stage) {
+        const size_t ssb = gpu::SpecGpuSamplerWs::host_stage_bytes();
+        if (I.from_pool && global_pool().active()) {
+            void* hs = global_pool().alloc(ArenaKind::HostControl, ssb, 64, "MTP spec sampler host stage", err);
+            if (!hs) return false;
+            I.h_spec_stage = hs;
+            I.h_spec_stage_from_pool = true;
+        } else {
+            if (!cu_ok(cudaMallocHost(&I.h_spec_stage, ssb), "MTP spec sampler host stage", err)) return false;
+            I.h_spec_stage_from_pool = false;
+        }
+        I.spec_gpu_ws.bind_host_stage(I.h_spec_stage, ssb);
+    }
     if (!target.embed.p) {
         if (!mtp_init_alloc(reinterpret_cast<void**>(&I.d_embids), static_cast<size_t>(I.M) * sizeof(int), ArenaKind::Scratch, "MTP ids"))
             return false;
@@ -1399,6 +1414,12 @@ void Q4Mtp::destroy() {
     if (I.d_embids) { mtp_free(I.d_embids, ArenaKind::Scratch); I.d_embids = nullptr; }
     I.emb_rows = 0;
     I.spec_gpu_ws.release();
+    if (I.h_spec_stage) {
+        if (I.h_spec_stage_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::HostControl, I.h_spec_stage); }
+        else cudaFreeHost(I.h_spec_stage);
+        I.h_spec_stage = nullptr;
+        I.h_spec_stage_from_pool = false;
+    }
     if (I.d_screen_ids) {
         if (I.screen_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::DeviceMutable, I.d_screen_ids); }
         else cudaFree(I.d_screen_ids);
@@ -2730,9 +2751,10 @@ struct SpecDecoder::Scratch {
 
 SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m) : eng_(e), mtp_(m), sc_(new Scratch()) {
     sc_->nt_buf.resize(static_cast<size_t>(std::max<int>(eng_.opt.max_tokens, 64)));
-    sc_->scratch.reserve(256);
-    sc_->pen_host.reserve(256);
-    sc_->hist.reserve(static_cast<size_t>(std::max<int>(eng_.opt.max_ctx, 256)) + 64);
+    const size_t ctx_cap = static_cast<size_t>(std::max<int>(eng_.opt.max_ctx, 256)) + 64;
+    sc_->scratch.reserve(ctx_cap);
+    sc_->pen_host.reserve(ctx_cap);
+    sc_->hist.reserve(ctx_cap);
     const size_t V = static_cast<size_t>(std::max<int>(eng_.vocab(), 0));
     if (V > 0) {
         sc_->lg_single.reserve(V);
@@ -2817,7 +2839,12 @@ bool SpecDecoder::start(const int* ids, int n, int done, int first_tok, std::str
     nt[n - 1] = first_tok;
     const int lim = mtp_prompt_tail_limit();
     if (lim <= 0) {
-        if (!mtp_.step(eng_.streams_dev(), nt, n, done, nullptr, err)) return false;
+        if (done != mtp_pos_ || done < mtp_.pos_offset()) {
+            mtp_.reset();
+            mtp_.set_pos_offset(done);
+        }
+        const int pos0 = std::max(0, done - mtp_.pos_offset());
+        if (!mtp_.step(eng_.streams_dev(), nt, n, pos0, nullptr, err)) return false;
     } else {
         const bool can_continue = (done == mtp_pos_) && (done >= mtp_.pos_offset()) && (n <= lim) &&
                                   ((done - mtp_.pos_offset()) + n <= eng_.opt.max_ctx);
@@ -2961,6 +2988,14 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             }
         }
     };
+
+    const bool has_phase_switch = (sp.post_temp >= 0.0f && std::fabs(sp.post_temp - sp.temperature) > 1e-4f);
+    policy_.set_phase_boundary_tokens(has_phase_switch ? sp.think_start_id : -1,
+                                      has_phase_switch ? sp.think_end_id : -1);
+    struct PhaseTokGuard {
+        DynamicMtpPolicy& pol;
+        ~PhaseTokGuard() { pol.set_phase_boundary_tokens(-1, -1); }
+    } phase_tok_guard{policy_};
 
     while (made < limit) {
         if (cancelled && cancelled()) { finish_vocab_turn(); end = DecodeEnd::Cancel; return true; }

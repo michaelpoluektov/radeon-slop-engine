@@ -178,6 +178,8 @@ public:
     bool fork_slot(int src_slot, int dst_slot, uint32_t& shared_pages, std::string& err);
     bool ensure_slot_kv(int slot, int pos0, int n, std::string& err);
     bool save_slot_xlast(int slot, int row, std::string& err);
+    bool save_slot_xlast_from_spec(int slot, std::string& err);
+    void invalidate_slot_xlast(int slot);
     bool slot_has_xlast(int slot) const;
     bool eval_slot_head(int slot, std::vector<float>* logits, int* argmax_out, std::string& err);
     void update_slot_prefix_hash(int slot, const int* ids, int n);

@@ -1169,7 +1169,7 @@ int run_repack(const Options& opt) {
     StrataSectionEntry out_secs[STRATA_NUM_SECTIONS]{};
     for (int i = 0; i < STRATA_NUM_SECTIONS; ++i) {
         out_secs[i].section_id = static_cast<uint32_t>(i);
-        out_secs[i].flags = in_hdr.sections[i].flags;
+        out_secs[i].flags = in_hdr.sections[i].flags & ~STRATA_SEC_FLAG_ALIGN_2M;
         out_secs[i].reserved = 0;
     }
 
@@ -1403,8 +1403,8 @@ int run_repack(const Options& opt) {
                 const uint64_t src_off = static_cast<uint64_t>(item.at("offset").i());
                 const uint64_t src_len = static_cast<uint64_t>(item.at("bytes").i());
 
-                // If regenerating lm_head CS metadata, skip any stale prior copies
-                if (emit_lm_head_cs && (name == kSec2LmHeadCsNorms || name == kSec2LmHeadCsProxy)) {
+                // If regenerating or disabling lm_head CS metadata, skip any stale prior copies
+                if ((emit_lm_head_cs || !opt.lm_head_norms) && (name == kSec2LmHeadCsNorms || name == kSec2LmHeadCsProxy)) {
                     continue;
                 }
                 if (opt.slim_aux && !is_sec2_retained_under_slim_aux(name)) {
@@ -1774,6 +1774,7 @@ int run_repack(const Options& opt) {
                 sum.sxd_is_inv = true;
             }
             if (sum.strp_sorted) out_secs[4].flags |= STRATA_SEC4_FLAG_STRP_SORTED;
+            else if (opt.experts_q4) out_secs[4].flags &= ~STRATA_SEC4_FLAG_STRP_SORTED;
         } else if (in_hdr.sections[4].byte_length > 0) {
             // Non-expert Section 4 (if any): stream-copy verbatim
             const uint64_t sec4_align = opt.align_2m ? STRATA_ALIGN_2M : STRATA_PAGE_SIZE_16K;

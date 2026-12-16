@@ -834,6 +834,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         const bool use_fa_wmma = false;
         const int n_causal_aligned = 0;
 #endif
+        bool sel_sorted = true;
         for (int t0 = 0; t0 < N; t0 += sc.sel_batch) {
             const int nb = std::min(sc.sel_batch, N - t0);
             if (use_fa_wmma && !opt.dump_sel && (t0 + nb <= n_causal_aligned)) continue;
@@ -855,6 +856,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
                     st.ward, st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, sc.cap, q,
                     sc.sel_ids + (size_t) t0 * sc.cap, stream, active,
                     sc.sel_scores, (uint64_t) sc.sel_batch * (uint64_t) sc.max_blocks * sizeof(float));
+                if (tp_done) sel_sorted = false;
             }
             if (!tp_done && K::qsa_lsa_scan_enabled() && active >= K::qsa_lsa_min_blocks()) {
                 tp_done = K::qsa_block_select_lsa(
@@ -885,13 +887,13 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         bool done = false;
         bool gate_done = false;
 #if defined(__HIPCC__)
-        if (N >= 2 && N <= kAttnVerifyMax) {
+        if (sel_sorted && N >= 2 && N <= kAttnVerifyMax) {
             if (launch_verify_union_attn(s, st, sc, pools, sc.steps, q_proj, out, N, q, exact_mode, stream)) {
                 done = true;
                 gate_done = true;
             }
         }
-        if (!done && use_fa_wmma) {
+        if (!done && use_fa_wmma && (sel_sorted || n_causal_aligned == N)) {
             auto run_fa = [&](auto kv_tag) {
                 constexpr int KM = decltype(kv_tag)::value;
                 float* dst = pf_plan.fused_gate ? out : sc.attn;
@@ -1103,6 +1105,11 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         // #7 fix: do NOT fire 55 extra two-pass kernels under default --max-ctx 32768 when live pos <= 8192;
         // for --max-ctx > 32768 (64K..256K graphed windows), two-pass kernels also early-exit on live pos <= 8192!
         if (st.max_ctx > halo_two_pass_win_min_ctx() && st.ix_i8 && st.ix_env && sc.tp_buf && n >= 2) {
+            // Sync newly completed intra-window blocks into ix_i8/ix_env before two-pass selection.
+            halo_qsa::k_halo_ix_sync_dev<<<1, 128, 0, stream>>>(
+                st.ix_pooled, d.steps + K::kStepPos, nullptr,
+                static_cast<halo_qsa::HaloIxBlockI8*>(st.ix_i8),
+                static_cast<halo_qsa::HaloIxSuperEnvI8*>(st.ix_env), n);
             halo_qsa::TwoPassScratch tp;
             halo_qsa::two_pass_scratch_assign(sc.sel_batch, st.max_ctx, sc.tp_buf, tp);
             tp_done = halo_qsa::halo_qsa_two_pass_select(
@@ -1147,7 +1154,7 @@ bool attn_window_commit_dev(const AttnShape& s, const AttnWeights& w, const Attn
         if (st.ix_i8 && st.ix_env) {
             halo_qsa::k_halo_ix_sync_dev<<<1, 128, 0, stream>>>(
                 st.ix_pooled, d.steps + K::kStepPos, keep_dev, static_cast<halo_qsa::HaloIxBlockI8*>(st.ix_i8),
-                static_cast<halo_qsa::HaloIxSuperEnvI8*>(st.ix_env));
+                static_cast<halo_qsa::HaloIxSuperEnvI8*>(st.ix_env), n);
         }
     } catch (const std::exception& e) {
         err = std::string("attn_window_commit_dev: ") + e.what();
@@ -1796,6 +1803,12 @@ bool attn_decode_batch_slots(const AttnShape& s, const AttnWeights& w, const Att
                 const K::QsaIndexerBuffers ib{sts[r]->ix_tail, sts[r]->ix_dead, sts[r]->ix_pooled, sts[r]->ix_block_pos};
                 K::native_qsa_indexer_append(sc.raw + (size_t) r * s.ixd, sc.steps + (size_t) r * K::kStepCount + K::kStepPos,
                                              0, w.ixk_g, kEps, ib, q, sts[r]->max_ctx, K::rope_scaling(), stream);
+                if (sts[r]->ix_i8 && sts[r]->ix_env) {
+                    halo_qsa::k_halo_ix_sync_dev<<<1, 128, 0, stream>>>(
+                        sts[r]->ix_pooled, sc.steps + (size_t) r * K::kStepCount + K::kStepNKv, nullptr,
+                        static_cast<halo_qsa::HaloIxBlockI8*>(sts[r]->ix_i8),
+                        static_cast<halo_qsa::HaloIxSuperEnvI8*>(sts[r]->ix_env));
+                }
             }
         }
 

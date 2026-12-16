@@ -38,11 +38,12 @@ __device__ __forceinline__ float index_dot4_head_rs(const float4& k4, const floa
     r += __shfl_xor_sync(kFullMask, r, 4);
     r += __shfl_xor_sync(kFullMask, r, 2);
     r += __shfl_xor_sync(kFullMask, r, 1);
+    const float s0 = __shfl_sync(kFullMask, r, 0);
     const float s1 = __shfl_sync(kFullMask, r, 8);
     const float s2 = __shfl_sync(kFullMask, r, 16);
     const float s3 = __shfl_sync(kFullMask, r, 24);
     float score = 0.0f;
-    if (r > 0.0f) score += r;
+    if (s0 > 0.0f) score += s0;
     if (s1 > 0.0f) score += s1;
     if (s2 > 0.0f) score += s2;
     if (s3 > 0.0f) score += s3;

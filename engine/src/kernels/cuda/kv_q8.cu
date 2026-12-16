@@ -44,6 +44,7 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
     if (pos < 0) return;
     const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
     const bool is_v = (blockIdx.z & 1) == 1;
+    if (is_v && k_q == v_q && k_scale == v_scale && kcur == vcur) return;
     const int groups = head_dim / KV_Q8_GROUP;
     const float x = (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t];
     // max |x| over the 64 values: two warps, then combine through shared memory in a fixed order

@@ -159,6 +159,7 @@ inline DenseDispatchPlan select_dense_plan(int rows, int K, int N, int code, int
         int sk = 24 / (base_ctas > 0 ? base_ctas : 1);
         if (sk > 4) sk = 4;
         if (sk > nsb / 2) sk = nsb / 2;
+        while (sk > 1 && (nsb % sk) != 0) --sk;
         if (sk >= 2) plan.split_k = sk;
     }
     return plan;

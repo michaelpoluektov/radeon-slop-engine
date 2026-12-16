@@ -1047,13 +1047,14 @@ k_hc_p4_up_mix_swiz4_pf(const uint8_t* __restrict__ w_up,
                     float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
                     am = hc_dpp_max16(am);
                     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-                    const uint32_t pk = (static_cast<uint32_t>(static_cast<int>(rintf(v[0] * inv))) & 0xFFu) |
-                                        ((static_cast<uint32_t>(static_cast<int>(rintf(v[1] * inv))) & 0xFFu) << 8) |
-                                        ((static_cast<uint32_t>(static_cast<int>(rintf(v[2] * inv))) & 0xFFu) << 16) |
-                                        ((static_cast<uint32_t>(static_cast<int>(rintf(v[3] * inv))) & 0xFFu) << 24);
+                    const uint32_t pk = (static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v[0] * inv)))) & 0xFFu) |
+                                        ((static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v[1] * inv)))) & 0xFFu) << 8) |
+                                        ((static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v[2] * inv)))) & 0xFFu) << 16) |
+                                        ((static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v[3] * inv)))) & 0xFFu) << 24);
                     *reinterpret_cast<uint32_t*>(xr_i8_out + static_cast<size_t>(tk) * D + d0_blk + lane * 4) = pk;
                     if (hl == 0) xr_xs_out[static_cast<size_t>(tk) * (D >> 6) + (d0_blk >> 6) + hw] = am / 127.0f;
-                } else if (xr_out) {
+                }
+                if (xr_out) {
                     *reinterpret_cast<float4*>(xr_out + static_cast<size_t>(tk) * D + d0_blk + lane * 4) =
                         make_float4(v[0], v[1], v[2], v[3]);
                 }
@@ -1411,6 +1412,7 @@ void halo_dense_q8_free() {
 }
 
 bool halo_dense_q8_ready() { return g_halo_q8_buf != nullptr && g_halo_q8_cap > 0; }
+int halo_dense_q8_cap() { return g_halo_q8_cap; }
 strata::ling32::gpu::Q8Blk* halo_dense_q8_buf() { return g_halo_q8_buf; }
 
 void gemv_s8f_q8_pre_halo(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s) {

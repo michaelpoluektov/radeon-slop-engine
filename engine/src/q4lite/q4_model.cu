@@ -560,7 +560,8 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
                 f.reader().read_at(p_off, &hdr, sizeof(hdr), cs_err) &&
                 artifact::validate_lm_head_cs_header(hdr, tp->bytes) &&
                 static_cast<int>(hdr.vocab_size) == cfg.V &&
-                static_cast<int>(hdr.hidden_size) == cfg.D) {
+                static_cast<int>(hdr.hidden_size) == cfg.D &&
+                (((hdr.flags & artifact::LM_HEAD_CS_FLAG_FP16_EFF_SCALE) != 0) == (head.code == ling32::kCodeS8KT16))) {
                 const size_t sz_proxy = align_up(static_cast<size_t>(tp->bytes));
                 const size_t sz_norms = align_up(static_cast<size_t>(tn->bytes));
                 const size_t sz_total = sz_proxy + sz_norms;

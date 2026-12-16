@@ -122,27 +122,40 @@ __global__ void __launch_bounds__(128) k_halo_ix_update_env(const float* __restr
 }
 
 // Unified graph-capturable 1-CTA sync (replaces k_halo_ix_sync_dev_step AND k_halo_ix_sync_dev_win!):
-//   - keep_ptr == nullptr: single-token decode mode (pos_or_nkv_ptr points to step_nkv)
-//   - keep_ptr != nullptr: speculative window commit mode (pos_or_nkv_ptr points to step0_pos, keep_ptr = keep count)
+//   - keep_ptr == nullptr && win_n <= 0: single-token decode mode (pos_or_nkv_ptr points to step_nkv)
+//   - keep_ptr == nullptr && win_n > 0:  speculative pre-select window sync (pos_or_nkv_ptr = step0_pos, syncs [p0>>2, (p0+win_n)>>2))
+//   - keep_ptr != nullptr:               speculative window commit mode (pos_or_nkv_ptr = step0_pos, keep_ptr = keep;
+//                                        also tightens super-block envelopes up to (p0+win_n)>>2 back to n_valid = (p0+keep)>>2)
 __global__ void __launch_bounds__(128) k_halo_ix_sync_dev(const float* __restrict__ ix_pooled,
                                                           const int32_t* __restrict__ pos_or_nkv_ptr,
                                                           const int32_t* __restrict__ keep_ptr,
                                                           HaloIxBlockI8* __restrict__ ix_i8,
-                                                          HaloIxSuperEnvI8* __restrict__ env) {
+                                                          HaloIxSuperEnvI8* __restrict__ env,
+                                                          int win_n = 0) {
     __shared__ float s_am[4];
-    int b0 = 0, b1 = 0;
+    int b0 = 0, b1 = 0, b1_env = 0;
     if (keep_ptr == nullptr) {
-        const int n_kv = *pos_or_nkv_ptr;
-        if (n_kv <= 0 || (n_kv & 3) != 0) return;
-        b1 = n_kv >> 2;
-        b0 = b1 - 1;
+        if (win_n > 0) {
+            const int p0 = *pos_or_nkv_ptr;
+            b0 = p0 >> 2;
+            b1 = (p0 + win_n) >> 2;
+            b1_env = b1;
+            if (b1 <= b0) return;
+        } else {
+            const int n_kv = *pos_or_nkv_ptr;
+            if (n_kv <= 0 || (n_kv & 3) != 0) return;
+            b1 = n_kv >> 2;
+            b0 = b1 - 1;
+            b1_env = b1;
+        }
     } else {
         const int keep = *keep_ptr;
         if (keep <= 0) return;
         const int p0 = *pos_or_nkv_ptr;
         b0 = p0 >> 2;
         b1 = (p0 + keep) >> 2;
-        if (b1 <= b0) return;
+        b1_env = (win_n > keep) ? ((p0 + win_n) >> 2) : b1;
+        if (b1 <= b0 && b1_env <= b0) return;
     }
     const int d = static_cast<int>(threadIdx.x);
     for (int b = b0; b < b1; ++b) {
@@ -150,7 +163,7 @@ __global__ void __launch_bounds__(128) k_halo_ix_sync_dev(const float* __restric
         __syncthreads();
     }
     const int sb0 = b0 >> 4;
-    const int sb1 = ((b1 - 1) >> 4) + 1;
+    const int sb1 = ((b1_env - 1) >> 4) + 1;
     for (int sb = sb0; sb < sb1; ++sb) {
         strata::kernels::pm::pm_ix_update_env_128(ix_pooled, sb, b1, d, s_am, env[sb].k_max, env[sb].k_min, &env[sb].scale);
         __syncthreads();

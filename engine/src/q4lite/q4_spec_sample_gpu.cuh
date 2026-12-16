@@ -25,6 +25,10 @@ struct SpecGpuSamplerWs {
     SpecPenEntry* d_pen = nullptr;  // [pen_cap]
     int32_t* d_win = nullptr;       // [32]: win[0..15], drop_toks[0..15]
     double* d_u = nullptr;          // [32]: u_acc[0..15], u_draw[0..15]
+    int32_t* h_win = nullptr;       // persistent/pinned host staging for async H2D
+    double* h_u = nullptr;          // persistent/pinned host staging for async H2D
+    int32_t h_win_inline[32] = {};
+    double h_u_inline[32] = {};
     size_t pen_cap = 0;
     bool owned = true;
 
@@ -32,6 +36,24 @@ struct SpecGpuSamplerWs {
     static constexpr int kMaxK = 64;
     static constexpr int kMaxN = 16;
     static constexpr size_t kDefaultPenCap = 4096;
+
+    static constexpr size_t host_stage_bytes() {
+        return 256u + 256u;  // aligned h_win[32] (128B) + h_u[32] (256B)
+    }
+
+    void bind_host_stage(void* h_slab, size_t bytes) {
+        if (h_slab && bytes >= host_stage_bytes()) {
+            uint8_t* p = static_cast<uint8_t*>(h_slab);
+            h_win = reinterpret_cast<int32_t*>(p);
+            h_u = reinterpret_cast<double*>(p + 256u);
+        } else {
+            h_win = h_win_inline;
+            h_u = h_u_inline;
+        }
+    }
+
+    int32_t* win_stage() { return h_win ? h_win : h_win_inline; }
+    double* u_stage() { return h_u ? h_u : h_u_inline; }
 
     static size_t align256(size_t x) { return (x + 255u) & ~size_t(255u); }
 
@@ -93,6 +115,8 @@ struct SpecGpuSamplerWs {
         d_pen = nullptr;
         d_win = nullptr;
         d_u = nullptr;
+        h_win = nullptr;
+        h_u = nullptr;
         pen_cap = 0;
         owned = true;
     }
@@ -680,8 +704,11 @@ inline bool spec_sample_window_gpu(SpecGpuSamplerWs& ws, const float* d_logits, 
                                    const double u_rand[32], int32_t* d_keep, int32_t* d_argmax, cudaStream_t s) {
     pen_host.clear();
     const bool use_pen = has_pen && pen_last_n != 0;
-    int32_t win_pack[2 * SpecGpuSamplerWs::kMaxN] = {};
+    int32_t* win_pack = ws.win_stage();
+    double* u_stage = ws.u_stage();
+    std::fill_n(win_pack, 2 * SpecGpuSamplerWs::kMaxN, 0);
     for (int i = 0; i < N; ++i) win_pack[i] = win[i];
+    for (int i = 0; i < 2 * SpecGpuSamplerWs::kMaxN; ++i) u_stage[i] = u_rand[i];
     int drop_old = 0;
     if (use_pen) {
         const int n = static_cast<int>(seq.size());
@@ -710,8 +737,8 @@ inline bool spec_sample_window_gpu(SpecGpuSamplerWs& ws, const float* d_logits, 
     }
     if (!ws.ensure(pen_host.size())) return false;
     if (!pen_host.empty() && cudaMemcpyAsync(ws.d_pen, pen_host.data(), pen_host.size() * sizeof(SpecPenEntry), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
-    if (cudaMemcpyAsync(ws.d_win, win_pack, sizeof(win_pack), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
-    if (cudaMemcpyAsync(ws.d_u, u_rand, 2 * SpecGpuSamplerWs::kMaxN * sizeof(double), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(ws.d_win, win_pack, 2 * SpecGpuSamplerWs::kMaxN * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(ws.d_u, u_stage, 2 * SpecGpuSamplerWs::kMaxN * sizeof(double), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
 
     const int K = temperature <= 0.0f ? 1 : std::min(std::max(1, top_k), SpecGpuSamplerWs::kMaxK);
     const int nb = SpecGpuSamplerWs::kNb;
@@ -740,8 +767,11 @@ inline bool spec_sample_tree_gpu(SpecGpuSamplerWs& ws, const float* d_logits, in
                                  int32_t* d_argmax, int32_t* d_bonus_tok, cudaStream_t s) {
     pen_host.clear();
     const bool use_pen = has_pen && pen_last_n != 0;
-    int32_t win_pack[2 * SpecGpuSamplerWs::kMaxN] = {};
+    int32_t* win_pack = ws.win_stage();
+    double* u_stage = ws.u_stage();
+    std::fill_n(win_pack, 2 * SpecGpuSamplerWs::kMaxN, 0);
     for (int i = 0; i < N; ++i) win_pack[i] = win[i];
+    for (int i = 0; i < SpecGpuSamplerWs::kMaxN; ++i) u_stage[i] = u_rand[i];
     int drop_old = 0;
     if (use_pen) {
         const int n = static_cast<int>(seq.size());
@@ -769,8 +799,8 @@ inline bool spec_sample_tree_gpu(SpecGpuSamplerWs& ws, const float* d_logits, in
     }
     if (!ws.ensure(pen_host.size())) return false;
     if (!pen_host.empty() && cudaMemcpyAsync(ws.d_pen, pen_host.data(), pen_host.size() * sizeof(SpecPenEntry), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
-    if (cudaMemcpyAsync(ws.d_win, win_pack, sizeof(win_pack), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
-    if (cudaMemcpyAsync(ws.d_u, u_rand, SpecGpuSamplerWs::kMaxN * sizeof(double), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(ws.d_win, win_pack, 2 * SpecGpuSamplerWs::kMaxN * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(ws.d_u, u_stage, SpecGpuSamplerWs::kMaxN * sizeof(double), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
 
     const int K = temperature <= 0.0f ? 1 : std::min(std::max(1, top_k), SpecGpuSamplerWs::kMaxK);
     const int nb = SpecGpuSamplerWs::kNb;

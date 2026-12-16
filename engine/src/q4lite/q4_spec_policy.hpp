@@ -862,6 +862,16 @@ public:
         return false;
     }
 
+    void set_phase_boundary_tokens(int32_t a, int32_t b) noexcept {
+        phase_toks_[0] = a;
+        phase_toks_[1] = b;
+    }
+
+    bool is_leaf_only_token(int32_t tok) const noexcept {
+        if (is_stop_token(tok)) return true;
+        return tok >= 0 && (tok == phase_toks_[0] || tok == phase_toks_[1]);
+    }
+
     void reset_sequence() noexcept {
         lambda_ = std::clamp(cfg_.lambda_init, cfg_.lambda_min, cfg_.lambda_max);
         alpha_prior_ = std::clamp(cfg_.alpha_prior_init, 0.25f, 0.96f);
@@ -962,7 +972,7 @@ public:
                            int ctx_pos) noexcept {
         if (!cfg_.allow_suffix_graft || prop.count <= 0) return 0;
         if (anchor_slot < 0 || anchor_slot >= tree_.n) return 0;
-        if (anchor_slot > 0 && is_stop_token(tree_.token_id[anchor_slot])) return 0;
+        if (anchor_slot > 0 && is_leaf_only_token(tree_.token_id[anchor_slot])) return 0;
 
         int added = 0;
         int cur_parent = anchor_slot;
@@ -986,7 +996,7 @@ public:
                     }
                 }
                 cur_parent = existing;
-                if (is_stop_token(tok)) break;
+                if (is_leaf_only_token(tok)) break;
                 continue;
             }
 
@@ -1036,7 +1046,7 @@ public:
             ++summary_.suffix_nodes_admitted;
             ++added;
             cur_parent = nid;
-            if (is_stop_token(tok)) break;
+            if (is_leaf_only_token(tok)) break;
         }
         return added;
     }
@@ -1061,7 +1071,7 @@ public:
         int fn = 0;
         for (int u = 1; u < tree_.n; ++u) {
             if (mtp_done_[u]) continue;
-            if (is_stop_token(tree_.token_id[u])) continue;
+            if (is_leaf_only_token(tree_.token_id[u])) continue;
             const int p = tree_.parent[u];
             if (p < 0 || !mtp_done_[p]) continue;
             if (child_count_[u] > 0) continue;
@@ -1547,7 +1557,7 @@ private:
 
     void push_mtp_candidates(int parent_slot, const DraftTopK& dk) noexcept {
         if (parent_slot < 0 || parent_slot >= tree_.n || dk.count <= 0) return;
-        if (parent_slot > 0 && is_stop_token(tree_.token_id[parent_slot])) return;
+        if (parent_slot > 0 && is_leaf_only_token(tree_.token_id[parent_slot])) return;
         const int next_dep = tree_.depth[parent_slot] + 1;
         if (next_dep >= round_budget_) return;
 
@@ -1734,9 +1744,10 @@ private:
     bool have_observed_temp_ = false;
     float last_observed_temp_ = 0.0f;
     bool custom_priors_ = false;
-    static constexpr int kMaxStopTokens = 16;
+    static constexpr int kMaxStopTokens = 64;
     int32_t stop_ids_[kMaxStopTokens] = {};
     int n_stop_ = 0;
+    int32_t phase_toks_[2] = {-1, -1};
 };
 
 // =============================================================================

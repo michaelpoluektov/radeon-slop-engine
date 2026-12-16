@@ -904,10 +904,9 @@ bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q
         k_qsa_fp32_shortlist<<<grid, 256, 0, st>>>(
             pooled, dead, q_idx, steps, nq, max_blocks, reach, d_theta, d_shortlist, d_cnt);
     }
-    if (exact) {
+    if (exact || true) {
+        // Always sort winning block IDs ascending & 4-aligned so QsaAttnEngine sparse prefill / verify-union stay exact.
         k_qsa_radix64_expand<true><<<(unsigned) nq, 256, 0, st>>>(d_shortlist, d_cnt, steps, cap, ids, d_fail);
-    } else {
-        k_qsa_radix64_expand<false><<<(unsigned) nq, 256, 0, st>>>(d_shortlist, d_cnt, steps, cap, ids, d_fail);
     }
     k_qsa_lsa_fallback<<<(unsigned) nq, 256, 0, st>>>(pooled, dead, q_idx, steps, max_blocks, cap, d_fail, ids);
 
@@ -1076,8 +1075,20 @@ k_qsa_ward_cluster_window(const float* __restrict__ ix_pooled, int win0, int n_w
         for (int m = 0; m < kWardMaxMembers; ++m) dst_m[m] = s_mem[i][m];
         st.member_cnt[gid] = s_cnt[i];
     }
-    __syncthreads();
-    if (i == 0) atomicMax(st.clustered_wins, win + 1);
+}
+
+__global__ void __launch_bounds__(32)
+k_qsa_ward_advance_wins(int lim, const int32_t* __restrict__ d_step_opt, QsaWardState st) {
+    if (threadIdx.x != 0) return;
+    int want = lim;
+    if (d_step_opt != nullptr) {
+        const int n_bid = d_step_opt[kStepNBid];
+        want = (n_bid >= kWardWinBlocks + kWardExactTailBlocks)
+                   ? ((n_bid - kWardExactTailBlocks) / kWardWinBlocks)
+                   : 0;
+        if (want > st.max_wins) want = st.max_wins;
+    }
+    if (want > *st.clustered_wins) *st.clustered_wins = want;
 }
 
 __global__ void __launch_bounds__(256)
@@ -1419,12 +1430,14 @@ void qsa_ward_cluster_range(const float* ix_pooled, int n_blocks_completed, cons
     const int lim = want_wins < st.max_wins ? want_wins : st.max_wins;
     if (lim <= 0) return;
     k_qsa_ward_cluster_window<<<(unsigned) lim, 128, 0, (cudaStream_t) stream>>>(ix_pooled, 0, lim, nullptr, st);
+    k_qsa_ward_advance_wins<<<1, 32, 0, (cudaStream_t) stream>>>(lim, nullptr, st);
 }
 
 void qsa_ward_cluster_dev_step(const float* ix_pooled, const int32_t* d_step, const QsaWardState& st, void* stream) {
     if (!ix_pooled || !d_step || !st.centroids || !st.clustered_wins || st.max_wins <= 0) return;
     k_qsa_ward_cluster_window<<<(unsigned) st.max_wins, 128, 0, (cudaStream_t) stream>>>(
         ix_pooled, 0, st.max_wins, d_step, st);
+    k_qsa_ward_advance_wins<<<1, 32, 0, (cudaStream_t) stream>>>(st.max_wins, d_step, st);
 }
 
 bool qsa_block_select_ward_lsa(const QsaWardState& ward, const float* ix_pooled, const float* dead,

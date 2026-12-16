@@ -100,6 +100,10 @@ int main() {
     av.observe_tokens(high_id_prompt.data(), static_cast<int>(high_id_prompt.size()));
     const int n1 = av.plan_promotions(high_id_prompt.data(), static_cast<int>(high_id_prompt.size()), 512, upd, true);
     CHECK(n1 == 300);
+    // Tail-slot eviction order: cold untouched evictions must drain highest-ID tail slots (24575..), never low-ID BPE (2048..).
+    CHECK(upd[0].slot > upd[1].slot && upd[299].slot >= 24000);
+    for (int i = 1; i < n1; ++i) CHECK(upd[i - 1].slot > upd[i].slot);
+    for (int t = 2048; t < 2560; ++t) CHECK(av.is_active(t));
     for (int i = 0; i < 300; ++i) {
         CHECK(av.is_active(100000 + i));
         CHECK(av.global_ema_table()[100000 + i] == 128u);

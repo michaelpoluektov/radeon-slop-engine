@@ -87,6 +87,19 @@ gemv_f32_engine(const float* __restrict__ W, int rows, int K, const float* __res
             for (int r = 0; r < NR; ++r) acc[r][t] += w[r].x * xv.x + w[r].y * xv.y + w[r].z * xv.z + w[r].w * xv.w;
         }
     }
+    const int k_rem = K & 3;
+    if (k_rem > 0 && lane < k_rem) {
+        const int ki = (k4 << 2) + lane;
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const float wv = W[static_cast<size_t>(min(row0 + r, rows - 1)) * K + ki];
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 1 && t0 + t >= N) break;
+                acc[r][t] += wv * x[static_cast<size_t>(t0 + t) * K + ki];
+            }
+        }
+    }
 #pragma unroll
     for (int r = 0; r < NR; ++r)
 #pragma unroll
@@ -193,6 +206,7 @@ static bool gemv_f32_rows_on() {
 }
 
 void gemv_f32(const float* W, int rows, int K, const float* x, int N, float* out, cudaStream_t s) {
+    if (N <= 0 || rows <= 0 || K <= 0) return;
     if (N <= 1) gemv_f32_engine<1, 1, true><<<dim3((rows + 3) / 4, N), 128, 0, s>>>(W, rows, K, x, N, out);
     else if (N >= 64 && rows % 4 == 0 && (K & 3) == 0 && gemv_f32_rows_on())
         gemv_f32_engine<8, 4, false><<<dim3((rows + 15) / 16, (N + 7) / 8), 128, 0, s>>>(W, rows, K, x, N, out);

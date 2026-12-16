@@ -242,9 +242,13 @@ struct HostShadowTokenizer::Impl {
         int32_t merged = -1;
     };
     std::unordered_map<uint64_t, MergeVal> merges;
+    mutable std::vector<std::pair<size_t, size_t>> spans_buf;
+    mutable std::vector<int32_t> work_buf;
 
     Impl() {
         for (int b = 0; b < 256; ++b) byte_id[b] = -1;
+        spans_buf.reserve(512);
+        work_buf.reserve(256);
     }
 
     static bool cb_piece(void* ctx, int32_t id, const char** data, size_t* len) {
@@ -275,10 +279,10 @@ struct HostShadowTokenizer::Impl {
         if (!self || !self->loaded || (!data && len > 0)) return false;
         out.clear();
         if (len == 0) return true;
-        std::vector<std::pair<size_t, size_t>> spans;
+        auto& spans = self->spans_buf;
+        spans.clear();
         split_pretokens(data, len, spans);
-        std::vector<int32_t> work;
-        work.reserve(64);
+        auto& work = self->work_buf;
         for (const auto& sp : spans) {
             work.clear();
             for (size_t k = 0; k < sp.second; ++k) {

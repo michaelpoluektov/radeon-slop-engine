@@ -73,8 +73,8 @@ inline GdnDispatchPlan select_gdn_plan(int N, int hv, bool bf16_state, bool allo
         return (e && e[0]) ? std::atoi(e) : 0;
     }();
     if (env_min_n > 0) {
-        if (N < env_min_n) return GdnDispatchPlan{GdnDispatchKind::RecurrenceDirect, 0, N};
         const int bulk = (N / GdnArchSpec::kWmmaChunk) * GdnArchSpec::kWmmaChunk;
+        if (N < env_min_n || bulk <= 0) return GdnDispatchPlan{GdnDispatchKind::RecurrenceDirect, 0, N};
         return GdnDispatchPlan{GdnDispatchKind::WmmaBulkPlusTail, bulk, N - bulk};
     }
 

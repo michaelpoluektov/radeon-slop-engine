@@ -228,13 +228,13 @@ struct Top4Reg {
     int i0, i1, i2, i3;
 
     __device__ __forceinline__ static Top4Reg init() {
-        return {-3.0e38f, -3.0e38f, -3.0e38f, -3.0e38f, -1, -1, -1, -1};
+        return {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -1, -1, -1, -1};
     }
     __device__ __forceinline__ static bool better(float av, int ai, float bv, int bi) {
-        return av > bv || (av == bv && ai < bi);
+        return bi < 0 || av > bv || (av == bv && ai < bi);
     }
     __device__ __forceinline__ void insert(float x, int ix) {
-        if (ix < 0) return;
+        if (ix < 0 || isnan(x)) return;
         if (ix == i0 || ix == i1 || ix == i2 || ix == i3) return;
         if (!better(x, ix, v3, i3)) return;
         if (better(x, ix, v0, i0)) {

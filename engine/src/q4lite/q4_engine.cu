@@ -344,6 +344,7 @@ struct Q4Engine::Impl {
         }
     }
     int nslots = 1, cur = 0;
+    int last_spec_win_row = -1;
     std::vector<SlotSt> slots;
     AlignedBuffer snap_buf;
     FixedVec<cudaGraphExec_t, 32>& gx() { return cur == 0 ? gexec : slots[cur].gexec; }
@@ -1268,6 +1269,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     gu_m, dn_m, st, gu_cnt, dn_cnt, defer_sh_dn, m_->sxd_is_inv);
             }
             if (!used_moe_v3_bf16) {
+                if (xr_i8_ready && !xr_ready) L::fwht128(I.x, I.xr, N, D, st);
                 const bool use_moe_q8 = (I.halo == 2 && I.moe.q8_max > 0 && N <= I.moe.q8_max);
                 moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, nullptr,
                            use_moe_q8 ? I.moe.q8x : nullptr, use_moe_q8 ? I.moe.q8a : nullptr, xr_q8_ready);
@@ -1344,6 +1346,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                          gpu::dense_gemm_fwht(m_->head.p, m_->head.code, m_->head.rows, m_->head.cols, m_->head.qp, m_->head.ep, xl, n_logits, I.lg, c.V, st))) {
                 L::fwht128(xl, I.xlast, n_logits, D, st);
                 gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
+            } else if (I.batch) {
+                // Keep I.xlast populated for --parallel >= 8 save_slot_xlast(k, r) when dense_gemm_fwht bypasses I.xlast.
+                L::fwht128(xl, I.xlast, n_logits, D, st);
             }
         }
     };
@@ -1552,10 +1557,16 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (use_win_hc_pf) {
                 int8_t* xr_i8 = nullptr;
                 float* xr_xs = nullptr;
+                auto dense_i8_mat_ok = [](const DevMat& t) {
+                    return t.p != nullptr && t.rows > 8 &&
+                           (t.code == 3 || t.code == 4 || t.code == 5 || t.code == 6 || t.code == 8 ||
+                            (t.code == ling32::kCodeS8KT16 && (t.rows & 15) == 0));
+                };
                 const bool can_i8 = N > d_gemv_nmax() && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
                                     rcfg.halo_pf_i8_ns == 1 &&
-                                    (Ly.is_full ? (Ly.attn.q.p != nullptr && (Ly.attn.q.code == 8 || Ly.attn.q.code == ling32::kCodeS8KT16))
-                                                : (Ly.gdn.qkv.p != nullptr && (Ly.gdn.qkv.code == 8 || Ly.gdn.qkv.code == ling32::kCodeS8KT16))) &&
+                                    (Ly.is_full ? (dense_i8_mat_ok(Ly.attn.q) && dense_i8_mat_ok(Ly.attn.k) &&
+                                                   dense_i8_mat_ok(Ly.attn.v) && dense_i8_mat_ok(Ly.attn.ix_qk))
+                                                : (dense_i8_mat_ok(Ly.gdn.qkv) && dense_i8_mat_ok(Ly.gdn.z))) &&
                                     gpu::dense_ws_prepare_i8(static_cast<size_t>(N) * static_cast<size_t>(D), st, xr_i8, xr_xs);
                 float* attn_x_out = Ly.is_full ? nullptr : I.x;
                 gpu::hc_inject_read_prefill_halo_f32_i8(I.h, nullptr, nullptr,
@@ -1588,7 +1599,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                                         Ly.moe.sh_gate.p && Ly.moe.sh_up.p &&
                                         (Ly.moe.sh_gate.code == 8 || Ly.moe.sh_gate.code == ling32::kCodeS8KT16) &&
                                         (Ly.moe.sh_up.code == 8 || Ly.moe.sh_up.code == ling32::kCodeS8KT16) &&
+                                        c.I_moe == 512 && c.n_exp <= 256 &&
                                         I.moe.tc && I.moe.gw.perm && tc_codes_ok(*m_, I.moe) &&
+                                        ((18 * I.moe.gw.code_stride) / 40 >= std::max(c.n_exp, (N * c.top_k) / 65 + 1)) &&
+                                        static_cast<size_t>(N) * static_cast<size_t>(c.top_k) * static_cast<size_t>(c.I_moe) <= I.moe.gw.x_cap &&
                                         gpu::dense_ws_prepare_i8(static_cast<size_t>(N) * static_cast<size_t>(D), st, xr_i8, xr_xs);
                 gpu::hc_inject_read_prefill_halo_f32_i8(I.h, I.y, I.raw,
                                                         Ly.hc_mlp.norm, Ly.hc_mlp.down.p, Ly.hc_mlp.up.p, Ly.hc_mlp.inject.p,
@@ -2195,10 +2209,16 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (use_halo_hc_bf16) {
             int8_t* xr_i8 = nullptr;
             float* xr_xs = nullptr;
+            auto dense_i8_mat_ok = [](const DevMat& t) {
+                return t.p != nullptr && t.rows > 8 &&
+                       (t.code == 3 || t.code == 4 || t.code == 5 || t.code == 6 || t.code == 8 ||
+                        (t.code == ling32::kCodeS8KT16 && (t.rows & 15) == 0));
+            };
             const bool can_i8 = !I.seg && !I.batch && !opt.capture && N > d_gemv_nmax() &&
                                 gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && rcfg.halo_pf_i8_ns == 1 &&
-                                (Ly.is_full ? (Ly.attn.q.p != nullptr && (Ly.attn.q.code == 8 || Ly.attn.q.code == ling32::kCodeS8KT16))
-                                            : (Ly.gdn.qkv.p != nullptr && (Ly.gdn.qkv.code == 8 || Ly.gdn.qkv.code == ling32::kCodeS8KT16))) &&
+                                (Ly.is_full ? (dense_i8_mat_ok(Ly.attn.q) && dense_i8_mat_ok(Ly.attn.k) &&
+                                               dense_i8_mat_ok(Ly.attn.v) && dense_i8_mat_ok(Ly.attn.ix_qk))
+                                            : (dense_i8_mat_ok(Ly.gdn.qkv) && dense_i8_mat_ok(Ly.gdn.z))) &&
                                 gpu::dense_ws_prepare_i8(static_cast<size_t>(N) * static_cast<size_t>(D), s, xr_i8, xr_xs);
             // Attention mixer never reads unrotated I.x; skipping I.x write on full-attn layers saves 8.4 MB/layer!
             float* attn_x_out = (Ly.is_full && !I.seg && !I.batch && !opt.capture) ? nullptr : I.x;
@@ -2233,8 +2253,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                                     Ly.moe.sh_gate.p && Ly.moe.sh_up.p &&
                                     (Ly.moe.sh_gate.code == 8 || Ly.moe.sh_gate.code == ling32::kCodeS8KT16) &&
                                     (Ly.moe.sh_up.code == 8 || Ly.moe.sh_up.code == ling32::kCodeS8KT16) &&
+                                    c.I_moe == 512 && c.n_exp <= 256 &&
                                     opt.moe_tc_min_n > 0 && I.moe.tc && I.moe.gw.perm && tc_codes_ok(*m_, I.moe) &&
-                                    ((18 * I.moe.gw.code_stride) / 32 >= std::max(c.n_exp, (N * c.top_k) / 65 + 1)) &&
+                                    ((18 * I.moe.gw.code_stride) / 40 >= std::max(c.n_exp, (N * c.top_k) / 65 + 1)) &&
+                                    static_cast<size_t>(N) * static_cast<size_t>(c.top_k) * static_cast<size_t>(c.I_moe) <= I.moe.gw.x_cap &&
                                     gpu::dense_ws_prepare_i8(static_cast<size_t>(N) * static_cast<size_t>(D), s, xr_i8, xr_xs);
             gpu::hc_inject_read_prefill_halo_bf16(halo_h_bf16, I.y, I.raw,
                                                   Ly.hc_mlp.norm, Ly.hc_mlp.down.p, Ly.hc_mlp.up.p, Ly.hc_mlp.inject.p,
@@ -2617,6 +2639,8 @@ void Q4Engine::spec_finish_tree(const int* win_slots, int keep) {
     I.mix->window_committed(I.spec_pos0, keep);
     pos_ = I.spec_pos0 + keep;
     I.gdn_pos_dirty = false;
+    if (I.cur >= 0 && I.cur < I.nslots) I.slots[I.cur].has_xlast = false;
+    I.last_spec_win_row = (keep > 0) ? (win_slots ? win_slots[keep - 1] : (keep - 1)) : -1;
 }
 
 Q4Engine::TreeDev Q4Engine::tree_dev() const {
@@ -2917,6 +2941,8 @@ void Q4Engine::spec_finish(int keep) {
     I.mix->window_committed(I.spec_pos0, keep);
     pos_ = I.spec_pos0 + keep;
     I.gdn_pos_dirty = false;
+    if (I.cur >= 0 && I.cur < I.nslots) I.slots[I.cur].has_xlast = false;
+    I.last_spec_win_row = (keep > 0) ? (keep - 1) : -1;
 }
 
 Q4Engine::SpecDev Q4Engine::spec_dev() const { return SpecDev{p_->d_ids, p_->d_argmax, p_->d_keep, p_->d_p0, p_->h}; }
@@ -3132,6 +3158,29 @@ bool Q4Engine::save_slot_xlast(int slot, int row, std::string& err) {
     }
     I.slots[slot].has_xlast = true;
     return true;
+}
+
+bool Q4Engine::save_slot_xlast_from_spec(int slot, std::string& err) {
+    if (!p_ || !m_) { err = "save_slot_xlast_from_spec: engine not initialised"; return false; }
+    Impl& I = *p_;
+    if (slot < 0 || slot >= I.nslots) { err = "save_slot_xlast_from_spec: invalid slot"; return false; }
+    const int row = I.last_spec_win_row;
+    if (row < 0 || row >= I.win_n) return true;
+    const int D = m_->cfg.D;
+    L::fwht128(I.x + static_cast<size_t>(row) * D, I.xlast, 1, D, I.s);
+    if (I.slots[slot].xlast.size() != static_cast<size_t>(D)) I.slots[slot].xlast.resize(static_cast<size_t>(D));
+    if (!cu_ok(cudaMemcpyAsync(I.slots[slot].xlast.data(), I.xlast, static_cast<size_t>(D) * sizeof(float),
+                               cudaMemcpyDeviceToHost, I.s), "spec xlast D2H", err) ||
+        !cu_ok(cudaStreamSynchronize(I.s), "spec xlast sync", err)) {
+        return false;
+    }
+    I.slots[slot].has_xlast = true;
+    return true;
+}
+
+void Q4Engine::invalidate_slot_xlast(int slot) {
+    if (!p_ || slot < 0 || slot >= p_->nslots) return;
+    p_->slots[slot].has_xlast = false;
 }
 
 bool Q4Engine::slot_has_xlast(int slot) const {

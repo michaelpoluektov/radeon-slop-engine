@@ -225,9 +225,24 @@ k_route(const int* __restrict__ idx, int P, int E, int* perm, int* tile_e, int* 
         }
     }
     __syncthreads();
-    for (int p = threadIdx.x; p < P; p += blockDim.x) {
-        const int e = idx[p];
-        perm[exp_start[e] + atomicAdd(&cur[e], 1)] = p;
+    // Deterministic strictly-ascending scatter (reuses cur[0..E-1] as LDS chunk buffer, 0 atomics -> 100% repeatable perm[]).
+    int* s_idx = cur;
+    const int ch_sz = (E < 256) ? E : 256;
+    for (int e_base = 0; e_base < E; e_base += static_cast<int>(blockDim.x)) {
+        const int e = e_base + static_cast<int>(threadIdx.x);
+        int out_pos = (e < E) ? exp_start[e] : 0;
+        const int my_cnt = (e < E) ? cnt[e] : 0;
+        for (int base = 0; base < P; base += ch_sz) {
+            const int n_ch = min(ch_sz, P - base);
+            if (static_cast<int>(threadIdx.x) < n_ch) s_idx[threadIdx.x] = idx[base + threadIdx.x];
+            __syncthreads();
+            if (e < E && my_cnt > 0) {
+                for (int j = 0; j < n_ch; ++j) {
+                    if (s_idx[j] == e) perm[out_pos++] = base + j;
+                }
+            }
+            __syncthreads();
+        }
     }
 }
 
@@ -1111,7 +1126,9 @@ bool dense_ws_prepare_i8(size_t elems, cudaStream_t s, int8_t*& x1_out, float*& 
     int dev = 0;
     cudaGetDevice(&dev);
     if (halo_q4_mode(dev) != 2 || !grouped_tc_available(dev)) return false;
-    if (Q4RuntimeConfig::get().halo_pf_i8_ns != 1) return false;
+    const auto& rcfg = Q4RuntimeConfig::get();
+    static const int use_dir = Q4RuntimeConfig::env_int("STRATA_Q4_PF_I8_DIR", 1);
+    if (rcfg.halo_pf_i8_ns != 1 || !rcfg.dir_wire || !use_dir) return false;
     DenseWsH* ws = dense_ws_for_stream(s);
     if (!ws) return false;
     if (elems > ws->x_cap || !ws->x1 || !ws->xs) {

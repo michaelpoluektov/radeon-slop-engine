@@ -127,18 +127,25 @@ inline void emit_spec_stats(int slot, const SpecStats& sstats) noexcept {
           sstats.src_rounds[1], sstats.src_rounds[0], sstats.plain_fallback_rounds, sstats.verify_ms, sstats.mtp_ms);
 }
 
-// Zero-alloc helper: forwards EOS + per-request stop IDs to SpecDecoder so drafts never expand past a stop token.
-inline void set_spec_stop_tokens(SpecDecoder* spec, const std::vector<int>& eos, const std::vector<int>& extra) noexcept {
-    if (!spec) return;
-    int stops[16];
+// Zero-alloc helper: forwards deduplicated EOS + per-request stop IDs (up to 64) to SpecDecoder
+// so drafts never expand past a stop token. Returns false if unique stop tokens exceed 64 (caller disables spec).
+inline bool set_spec_stop_tokens(SpecDecoder* spec, const std::vector<int>& eos, const std::vector<int>& extra) noexcept {
+    int stops[64];
     int n = 0;
-    for (int id : eos) {
-        if (id >= 0 && n < 16) stops[n++] = id;
-    }
-    for (int id : extra) {
-        if (id >= 0 && n < 16) stops[n++] = id;
-    }
-    spec->set_stop_tokens(stops, n);
+    auto add = [&](int id) noexcept -> bool {
+        if (id < 0) return true;
+        for (int i = 0; i < n; ++i) {
+            if (stops[i] == id) return true;
+        }
+        if (n >= 64) return false;
+        stops[n++] = id;
+        return true;
+    };
+    bool ok = true;
+    for (int id : eos) if (!add(id)) ok = false;
+    for (int id : extra) if (!add(id)) ok = false;
+    if (spec) spec->set_stop_tokens(stops, n);
+    return ok;
 }
 
 // Zero-alloc between-turn throttle for Q4AVEMA2 persistent adaptive draft-vocab saves.
@@ -173,7 +180,8 @@ class LineInput {
         static constexpr size_t kCap = 8;
         std::atomic<bool> stop{false};
         std::atomic<uint64_t> stop_slots{0};
-        HarnessTpsTracker* tps = nullptr;
+        bool stats_enabled = false;
+        HarnessTpsTracker tps;
         std::mutex mutex;
         std::condition_variable ready;
         std::condition_variable space;
@@ -186,6 +194,7 @@ class LineInput {
 public:
     std::atomic<bool>& stop = state_->stop;
     std::atomic<uint64_t>& stop_slots = state_->stop_slots;
+    HarnessTpsTracker& tps() noexcept { return state_->tps; }
     bool slot_stopped(int k) const {
         if (stop.load()) return true;
         return k >= 0 && k < 64 && ((stop_slots.load() & (1ULL << k)) != 0);
@@ -193,8 +202,8 @@ public:
     void clear_slot_stop(int k) {
         if (k >= 0 && k < 64) stop_slots.fetch_and(~(1ULL << k));
     }
-    void start(size_t line_cap = 131072, HarnessTpsTracker* tps_tracker = nullptr) {
-        state_->tps = tps_tracker;
+    void start(size_t line_cap = 131072, bool enable_stats = true) {
+        state_->stats_enabled = enable_stats;
         for (size_t i = 0; i < State::kCap; ++i) {
             state_->ring[i].reserve(line_cap);
         }
@@ -215,8 +224,8 @@ public:
                         continue;
                     }
                 }
-                if (sv == "STATS" && state->tps != nullptr) {
-                    emit_tps_stats(*state->tps);
+                if (sv == "STATS" && state->stats_enabled) {
+                    emit_tps_stats(state->tps);
                     continue;
                 }
                 const bool quit = (sv == "QUIT");
@@ -579,11 +588,11 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     std::string verr;
     verr.reserve(256);
     const bool telemetry_on = harness_telemetry_enabled();
-    HarnessTpsTracker tps;
     VocabSaveThrottle vocab_save;
     vocab_save.init();
     LineInput in;
-    in.start(line_cap, &tps);
+    in.start(line_cap, true);
+    HarnessTpsTracker& tps = in.tps();
     std::string line;
     line.reserve(line_cap);
     HarnessCmd cmd;
@@ -617,8 +626,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     auto flush_pending_commit = [&](const char* op_name) -> int {
         // returns 0 ok, 1 recoverable cmd error (already emitted), 2 fatal
         if (!has_pending_commit) return 0;
-        has_pending_commit = false;
         if (E.slot_pos(0) >= max_ctx) {
+            has_pending_commit = false;
+            pending_commit_tok = -1;
             has_lg = false;
             return 0;
         }
@@ -631,7 +641,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             proto("ERR forward: %s", err.c_str());
             return 2;
         }
-        E.update_slot_prefix_hash(0, &pending_commit_tok, 1);
+        const int ptok = pending_commit_tok;
+        has_pending_commit = false;
+        pending_commit_tok = -1;
+        E.update_slot_prefix_hash(0, &ptok, 1);
         if (!E.save_slot_xlast(0, 0, err)) {
             proto("ERR xlast: %s", err.c_str());
             return 2;
@@ -710,20 +723,23 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 continue;
             }
             if (cmd.kind == HarnessCmdKind::SlotTruncate) {
+                int uncomm = 0;
                 if (has_pending_commit) {
                     if (cmd.new_pos <= E.slot_pos(0)) {
                         has_pending_commit = false;
                         pending_commit_tok = -1;
+                        uncomm = 1;
                     } else {
                         const int frc = flush_pending_commit("SLOT_TRUNCATE");
                         if (frc == 2) return 1;
                         if (frc == 1) continue;
                     }
                 }
+                const int old_fed = E.slot_pos(0);
                 uint32_t freed = 0;
                 if (!E.truncate_slot(0, cmd.new_pos, freed, err)) { emit_cmd_err("SLOT_TRUNCATE", err); continue; }
                 fed = cmd.new_pos;
-                if (static_cast<int>(tok.size()) > fed) tok.resize(static_cast<size_t>(fed));
+                truncate_suffix_tokens(tok, old_fed, cmd.new_pos, uncomm);
                 tok_snap_pos = -1;
                 has_lg = false;
                 spec_prefill_ready = false;
@@ -844,10 +860,6 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 const int cur_pos = E.slot_pos(0);
                 if (cur_pos + eff_N > max_ctx) { proto("ERR PREFILL: prompt exceeds context (%d + %d > %d)", cur_pos, eff_N, max_ctx); continue; }
                 if (!E.ensure_slot_kv(0, cur_pos, eff_N, err)) { emit_cmd_err("PREFILL", err); continue; }
-                if (prepended) {
-                    has_pending_commit = false;
-                    pending_commit_tok = -1;
-                }
                 tok_snap_pos = -1;
                 spec_prefill_ready = false;
                 prefill_last_ids.clear();
@@ -867,13 +879,18 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                     if (mm_req) chunk_rows(E, mp, done, n, crow);
                     if (!E.forward(pq.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err, nullptr)) {
                         tps.end_prefill(static_cast<uint64_t>(done), (now_s() - t0) * 1000.0);
+                        if (done > 0) E.invalidate_slot_xlast(0);
                         if (is_oom_kv_err(err)) { proto("ERR %s", err.c_str()); cancelled = true; break; }
                         proto("ERR forward: %s", err.c_str());
                         return 1;
                     }
+                    if (done == 0 && prepended > 0) {
+                        has_pending_commit = false;
+                        pending_commit_tok = -1;
+                    }
                     E.update_slot_prefix_hash(0, pq.ids.data() + done, n);
-                    // Avoid duplicating the prepended deferred commit token (already at tok.back()).
-                    const int tok_skip = (done == 0 && prepended > 0) ? prepended : 0;
+                    // Avoid duplicating the prepended deferred commit token (when already at tok.back()).
+                    const int tok_skip = (done == 0 && prepended > 0 && !tok.empty() && tok.back() == pq.ids[0]) ? prepended : 0;
                     if (n > tok_skip) {
                         tok.insert(tok.end(), pq.ids.begin() + done + tok_skip, pq.ids.begin() + done + n);
                     }
@@ -907,6 +924,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 tps.end_prefill(static_cast<uint64_t>(done), total_ms);
                 vocab_save.note_tokens(done);
                 if (cancelled) {
+                    if (done > 0) E.invalidate_slot_xlast(0);
                     spec_prefill_ready = false;
                     prefill_last_ids.clear();
                     proto("DONE 0 0 %.1f cancel", total_ms);
@@ -940,7 +958,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 const int room = std::max(0, max_ctx - E.slot_pos(0));
                 const int limit = std::min(dq.max_new, room);
                 auto want_dev_now = [&]() { return E.halo_mode() != 0 && fsm.active_temp() <= 0.0f && !dq.has_penalty(); };
-                const bool use_spec = spec && !mm_dirty && (cmd.spec != 0) && (limit >= 3);
+                const bool stops_ok = !spec || set_spec_stop_tokens(spec.get(), cfg.eos, cmd.stop_ids);
+                const bool use_spec = spec && !mm_dirty && (cmd.spec != 0) && (limit >= 3) && stops_ok;
                 bool can_spec_start = use_spec && spec_prefill_ready && !prefill_last_ids.empty();
                 spec_prefill_ready = false;
                 bool spec_ran = false;
@@ -987,6 +1006,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                     else if (cancelled) finish = "cancel";
                     if (!done_after && use_spec && !spec_ran && (can_spec_start || (has_spec_seed && (limit - made) >= 2))) {
                         spec_ran = true;
+                        need_save_xlast = false;
                         const int* seed_ptr = can_spec_start ? prefill_last_ids.data() : &spec_seed_tok;
                         const int seed_n = can_spec_start ? static_cast<int>(prefill_last_ids.size()) : 1;
                         const int seed_off = can_spec_start ? prefill_last_off : spec_seed_pos;
@@ -1001,7 +1021,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                         const int made_before = made;
                         // Exclude spec->start() setup (vocab refresh + prompt-tail MTP catch-up) from decode_ms,
                         // matching CLI spec_generate_dynamic semantics.
-                        set_spec_stop_tokens(spec.get(), cfg.eos, cmd.stop_ids);
+                        (void)set_spec_stop_tokens(spec.get(), cfg.eos, cmd.stop_ids);
                         const double ts0 = now_s();
                         const bool start_ok = spec->start(seed_ptr, seed_n, seed_off, next, err);
                         const double ts1 = now_s();
@@ -1021,13 +1041,17 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                                                   last_live_s = now;
                                               }
                                               if (is_stop_tok(t, cfg.eos, cmd.stop_ids)) { finish = "stop"; return false; }
-                                              if (in.slot_stopped(0)) { finish = "cancel"; return false; }
                                               return true;
                                           },
                                           [&]() { if (in.slot_stopped(0)) { finish = "cancel"; return true; } return false; },
                                           &sstats, end, err)) {
-                            tps.end_decode(static_cast<uint64_t>(made), std::max(0.0, (now_s() - t1 - spec_start_s) * 1000.0));
+                            const int committed_err = E.pos() - pos_base;
+                            if (committed_err > 0 && fed_tok_idx + static_cast<size_t>(committed_err) <= tok.size()) {
+                                E.update_slot_prefix_hash(0, tok.data() + fed_tok_idx, committed_err);
+                            }
+                            fed = E.slot_pos(0);
                             if (is_oom_kv_err(err)) { proto("ERR %s", err.c_str()); finish = "oom"; has_lg = false; break; }
+                            tps.end_decode(static_cast<uint64_t>(made), std::max(0.0, (now_s() - t1 - spec_start_s) * 1000.0));
                             proto("ERR mtp: %s", err.c_str());
                             return 1;
                         }
@@ -1071,6 +1095,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                         if ((made - made_before) == committed && E.slot_pos(0) < max_ctx) {
                             has_pending_commit = true;
                             pending_commit_tok = tok.back();
+                        } else if (committed > 0) {
+                            if (!E.save_slot_xlast_from_spec(0, err)) { proto("ERR xlast: %s", err.c_str()); return 1; }
                         }
                         has_lg = false;
                         break;
@@ -1267,34 +1293,34 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 sp.post_temp = gen_fsm.post_temp; sp.think_start_id = gen_fsm.think_start_id; sp.think_end_id = gen_fsm.think_end_id; sp.in_think = gen_fsm.in_think ? 1 : 0;
                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
                 have_stats = true;
-                set_spec_stop_tokens(spec.get(), cfg.eos, {});
-                if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
-                    !spec->decode(tok, made, limit, sp, rng,
-                                  [&](int t) {
-                                      gen_fsm.observe(t);
-                                      q.temperature = gen_fsm.active_temp();
-                                      proto("T %d", t);
-                                      if (is_eos(t)) { finish = "stop"; return false; }
-                                      if (in.stop.load()) { finish = "cancel"; return false; }
-                                      return true;
-                                  },
-                                  [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, &sstats, end, err)) {
-                    proto("ERR mtp: %s", err.c_str());
-                    return 1;
+                if (set_spec_stop_tokens(spec.get(), cfg.eos, {})) {
+                    if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
+                        !spec->decode(tok, made, limit, sp, rng,
+                                      [&](int t) {
+                                          gen_fsm.observe(t);
+                                          q.temperature = gen_fsm.active_temp();
+                                          proto("T %d", t);
+                                          if (is_eos(t)) { finish = "stop"; return false; }
+                                          return true;
+                                      },
+                                      [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, &sstats, end, err)) {
+                        proto("ERR mtp: %s", err.c_str());
+                        return 1;
+                    }
+                    for (int j = 0; j < 16; ++j) { spec_offered += sstats.tried[j]; spec_accepted += sstats.accepted[j]; }   // covers all rounds (MTP + lookup)
+                    fed = E.pos();
+                    if (end != SpecDecoder::DecodeEnd::NeedPlain) break;
+                    // no room for another window: feed the pending token and finish one token at a time
+                    dev_tok = -1;
+                    const bool want_dev = gen_want_dev();
+                    if (!E.forward(&tok.back(), 1, 1, want_dev ? nullptr : &lg, err, want_dev ? &dev_tok : nullptr)) {
+                        proto("ERR forward: %s", err.c_str());
+                        return 1;
+                    }
+                    have_dev_tok = want_dev;
+                    fed = E.pos();
+                    continue;
                 }
-                for (int j = 0; j < 16; ++j) { spec_offered += sstats.tried[j]; spec_accepted += sstats.accepted[j]; }   // covers all rounds (MTP + lookup)
-                fed = E.pos();
-                if (end != SpecDecoder::DecodeEnd::NeedPlain) break;
-                // no room for another window: feed the pending token and finish one token at a time
-                dev_tok = -1;
-                const bool want_dev = gen_want_dev();
-                if (!E.forward(&tok.back(), 1, 1, want_dev ? nullptr : &lg, err, want_dev ? &dev_tok : nullptr)) {
-                    proto("ERR forward: %s", err.c_str());
-                    return 1;
-                }
-                have_dev_tok = want_dev;
-                fed = E.pos();
-                continue;
             }
             dev_tok = -1;
             const bool want_dev = gen_want_dev();

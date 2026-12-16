@@ -225,6 +225,7 @@ __device__ __forceinline__ RawWmmaA<C> prefetch_wmma_raw(const uint8_t* blk, int
 
 template <int C>
 __device__ __forceinline__ iu8frag_t decode_wmma_raw(const RawWmmaA<C>& r, const uint32_t* s_tab) {
+    static_assert(sizeof(iu8frag_t) == 16, "decode_wmma_raw assumes 16-byte GFX11 iu8frag_t");
     iu8frag_t f;
     if constexpr (C == 8) {
         const uint32_t u[4] = {
