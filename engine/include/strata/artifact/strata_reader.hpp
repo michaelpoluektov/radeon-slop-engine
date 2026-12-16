@@ -1,6 +1,8 @@
 // include/strata/artifact/strata_reader.hpp - Native .strata v1.0 container reader (docs/FORMAT-SPEC.md §2)
 #pragma once
 
+#include "strata/artifact/opt_layout.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -12,6 +14,7 @@ namespace strata::artifact {
 
 constexpr size_t STRATA_PAGE_SIZE = 4096;
 constexpr size_t STRATA_PAGE_SIZE_16K = 16384;
+constexpr size_t STRATA_PAGE_SIZE_2M = STRATA_ALIGN_2M;  // 2 MiB superpage alignment for Sec 1 & Sec 4
 constexpr size_t STRATA_TABLE_OFFSET_4K = 0x10;   // section table of the 4 KiB layout (every file up to 0.2.22)
 constexpr size_t STRATA_TABLE_OFFSET_16K = 0x20;  // section table of the 16 KiB layout (strata_layout.hpp tells them apart)
 constexpr uint16_t STRATA_NUM_SECTIONS = 6;
@@ -79,6 +82,12 @@ public:
 
     const StrataHeader& header() const noexcept { return hdr_; }
     uint8_t format_minor() const noexcept { return static_cast<uint8_t>(hdr_.flags & 0xFFu); }
+    uint16_t tile_layout_id() const noexcept { return hdr_.tile_layout_id; }
+    const StrataOptMetadata& opt_metadata() const noexcept { return opt_meta_; }
+    bool is_section_2m_aligned(uint32_t section_id) const noexcept;
+    bool has_2m_aligned_weights() const noexcept;
+    bool sxd_is_inv() const noexcept { return opt_meta_.sxd_is_inv; }
+    bool has_lm_head_cs() const noexcept { return opt_meta_.lm_head_cs; }
     const std::string& manifest_json() const noexcept { return manifest_json_; }
     const std::vector<StrataExpertEntry>& expert_directory() const noexcept { return experts_; }
     const std::vector<uint16_t>& vram_load_order() const noexcept { return vram_load_order_; }
@@ -104,6 +113,7 @@ private:
     bool direct_is_direct_ = false;
     uint64_t file_size_ = 0;
     StrataHeader hdr_{};
+    StrataOptMetadata opt_meta_{};
     std::string manifest_json_;
     std::vector<StrataExpertEntry> experts_;
     std::vector<uint16_t> vram_load_order_;

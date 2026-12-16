@@ -29,6 +29,8 @@ void StrataFileReader::close() {
     strata::q4lite::DirectIO::close_fd(direct_fd_);
     direct_is_direct_ = false;
     file_size_ = 0;
+    hdr_ = StrataHeader{};
+    opt_meta_ = StrataOptMetadata{};
     manifest_json_.clear();
     manifest_json_.shrink_to_fit();
     experts_.clear();
@@ -61,6 +63,20 @@ bool StrataFileReader::is_vision_shard() const {
     if (hdr_.profile == StrataProfile::VisionShard) return true;
     std::string arch;
     return manifest_top_string("arch", arch) && arch == "inkling2_vision";
+}
+
+bool StrataFileReader::is_section_2m_aligned(uint32_t section_id) const noexcept {
+    if (section_id >= STRATA_NUM_SECTIONS) return false;
+    const auto& sec = hdr_.sections[section_id];
+    if (sec.byte_length == 0) return true;
+    return (sec.file_offset % STRATA_PAGE_SIZE_2M) == 0;
+}
+
+bool StrataFileReader::has_2m_aligned_weights() const noexcept {
+    const bool has_s1 = hdr_.sections[1].byte_length > 0;
+    const bool has_s4 = hdr_.sections[4].byte_length > 0;
+    if (!has_s1 && !has_s4) return false;
+    return is_section_2m_aligned(1) && is_section_2m_aligned(4);
 }
 
 bool StrataFileReader::open(const std::string& path, std::string& err) {
@@ -133,6 +149,18 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
             }
             ZSTD_freeDCtx(dctx);
         }
+    }
+
+    // Parse optional top-level "opt_layout" metadata (backward-compatible with unmodified tile_layout_id = 1 files).
+    if (!manifest_json_.empty() && parse_opt_layout_json(manifest_json_, opt_meta_)) {
+        if (opt_meta_.tile_layout_id == 0) opt_meta_.tile_layout_id = hdr_.tile_layout_id;
+        opt_meta_.section_align_2m = opt_meta_.section_align_2m && has_2m_aligned_weights();
+    } else {
+        opt_meta_ = StrataOptMetadata{};
+        opt_meta_.tile_layout_id = hdr_.tile_layout_id;
+        opt_meta_.section_align_2m = has_2m_aligned_weights();
+        opt_meta_.sxd_is_inv = ((hdr_.sections[4].flags & STRATA_SEC4_FLAG_INV_SXD) != 0);
+        opt_meta_.strp_sorted = ((hdr_.sections[4].flags & STRATA_SEC4_FLAG_STRP_SORTED) != 0);
     }
 
     // Load Section 3 expert directory (and optional v1.1 vram_load_order priority table when section[3].flags & 1).
