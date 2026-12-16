@@ -471,7 +471,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             return false;
         }
         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
-        impl_->batch_raw_buf.resize(1024u * (size_t) PLE_N_HEADS * impl_->rb);
+        impl_->batch_raw_buf.resize(4096u * (size_t) PLE_N_HEADS * impl_->rb);
         impl_->n_rows = n_rows;
     }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {

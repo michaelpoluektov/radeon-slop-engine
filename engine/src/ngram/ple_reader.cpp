@@ -73,9 +73,9 @@ struct RowCache {
 
 constexpr uint32_t kNoUse = 0xFFFFFFFFu;
 constexpr size_t kMaxTickets = 64;
-constexpr size_t kQueueCap = 32768;
-constexpr size_t kUsePoolInit = 32768;
-constexpr size_t kDedupCap = 65536;  // power of 2; handles >16K unique pages per chunk with <25% load
+constexpr size_t kQueueCap = 65536;
+constexpr size_t kUsePoolInit = 65536;
+constexpr size_t kDedupCap = 131072;  // power of 2; covers up to --chunk 4096 (65536 rows) with <=50% load and 0 post-seal allocs
 
 struct Use {
     uint32_t row;
@@ -469,7 +469,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->dedup_stamps.assign(kDedupCap, 0);
     impl_->dedup_gen = 0;
     impl_->prefill_jobs.clear();
-    impl_->prefill_jobs.reserve(16384);
+    impl_->prefill_jobs.reserve(65536);
     impl_->stats.read_us.reserve(LATENCY_RING);
     impl_->clear_tickets();
     impl_->cache.init(cache_rows, row_bytes);
