@@ -879,4 +879,92 @@ bool read_kv_snapshot(const std::string& path, const KvSnapshotExpect& exp, int 
     return true;
 }
 
+bool write_suffix_tokens(const std::string& gdn_path, const int* toks, size_t n, int32_t pos, std::string& err) {
+    if (gdn_path.empty()) {
+        err.assign("write_suffix_tokens: empty path");
+        return false;
+    }
+    char tok_path[4096];
+    char tmp_path[4096];
+    const int n1 = std::snprintf(tok_path, sizeof(tok_path), "%s.tok", gdn_path.c_str());
+    const int n2 = std::snprintf(tmp_path, sizeof(tmp_path), "%s.tok.tmp.%ld", gdn_path.c_str(), static_cast<long>(::getpid()));
+    if (n1 <= 0 || static_cast<size_t>(n1) >= sizeof(tok_path) ||
+        n2 <= 0 || static_cast<size_t>(n2) >= sizeof(tmp_path)) {
+        err.assign("write_suffix_tokens: path too long");
+        return false;
+    }
+    const size_t cnt = (toks && n > 0) ? std::min<size_t>(n, kMaxSuffixSnapTokens) : 0u;
+    const int* tail = (cnt > 0) ? (toks + (n - cnt)) : nullptr;
+    const size_t payload_bytes = cnt * sizeof(int32_t);
+
+    SuffixTokensHeader hdr{};
+    std::memcpy(hdr.magic, kTokSnapMagic, 8);
+    hdr.version = kSnapVersion;
+    hdr.pos = pos;
+    hdr.count = static_cast<uint32_t>(cnt);
+    hdr.reserved = 0u;
+    hdr.payload_fnv1a64 = (payload_bytes > 0) ? fnv1a_64_update(kFnv1aOffsetBasis, tail, payload_bytes) : kFnv1aOffsetBasis;
+
+    int fd = ::open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        snap_io::set_sys_err(err, "open", tmp_path, errno);
+        return false;
+    }
+    bool ok = snap_io::pwrite_all(fd, &hdr, sizeof(hdr), 0, err);
+    if (ok && payload_bytes > 0) {
+        ok = snap_io::pwrite_all(fd, tail, payload_bytes, sizeof(hdr), err);
+    }
+    if (!ok) {
+        snap_io::close_fd(fd);
+        ::unlink(tmp_path);
+        return false;
+    }
+    return snap_io::commit_atomic(fd, tmp_path, tok_path, err);
+}
+
+bool read_suffix_tokens(const std::string& gdn_path, int32_t expected_pos, int* dst, size_t dst_cap,
+                        size_t& loaded_out, std::string& err) {
+    loaded_out = 0;
+    if (gdn_path.empty() || !dst || dst_cap == 0) return true;
+    char tok_path[4096];
+    const int n1 = std::snprintf(tok_path, sizeof(tok_path), "%s.tok", gdn_path.c_str());
+    if (n1 <= 0 || static_cast<size_t>(n1) >= sizeof(tok_path)) return true;
+
+    int fd = ::open(tok_path, O_RDONLY);
+    if (fd < 0) {
+        // Companion .tok sidecar is optional (legacy .gdn snapshots have none).
+        return true;
+    }
+    SuffixTokensHeader hdr{};
+    std::string rerr;
+    if (!snap_io::pread_all(fd, &hdr, sizeof(hdr), 0, rerr)) {
+        snap_io::close_fd(fd);
+        return true;
+    }
+    if (std::memcmp(hdr.magic, kTokSnapMagic, 8) != 0 ||
+        hdr.version != kSnapVersion ||
+        hdr.pos != expected_pos ||
+        hdr.count > kMaxSuffixSnapTokens ||
+        hdr.count > dst_cap) {
+        snap_io::close_fd(fd);
+        return true;
+    }
+    const size_t payload_bytes = static_cast<size_t>(hdr.count) * sizeof(int32_t);
+    if (payload_bytes > 0) {
+        if (!snap_io::pread_all(fd, dst, payload_bytes, sizeof(hdr), rerr)) {
+            snap_io::close_fd(fd);
+            return true;
+        }
+        const uint64_t ck = fnv1a_64_update(kFnv1aOffsetBasis, dst, payload_bytes);
+        if (ck != hdr.payload_fnv1a64) {
+            snap_io::close_fd(fd);
+            return true;
+        }
+    }
+    snap_io::close_fd(fd);
+    loaded_out = static_cast<size_t>(hdr.count);
+    (void)err;
+    return true;
+}
+
 }  // namespace strata::q4lite

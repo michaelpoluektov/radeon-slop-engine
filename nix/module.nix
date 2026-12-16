@@ -71,7 +71,19 @@ let
     ++ lib.optionals (cfg.mtpScreen != null) [
       (if cfg.mtpScreen then "--mtp-screen" else "--no-mtp-screen")
     ]
+    ++ lib.optionals (cfg.mtpVocab != null) [
+      "--mtp-vocab"
+      (toString cfg.mtpVocab)
+    ]
+    ++ lib.optionals (cfg.mtpVocabFile != null) [
+      "--mtp-vocab-file"
+      cfg.mtpVocabFile
+    ]
   )
+  ++ lib.optionals (cfg.tokenizerPath != null) [
+    "--tokenizer"
+    cfg.tokenizerPath
+  ]
   ++ lib.optionals (cfg.lookup != null) [
     "--lookup"
     (toString cfg.lookup)
@@ -236,6 +248,26 @@ in
       type = lib.types.nullOr lib.types.bool;
       default = null;
       description = "Optional override for the Section 2 frequency-sorted MTP screen head (`--mtp-screen` / `--no-mtp-screen`) when `mtpPath` is set; `null` uses the engine default (`false`).";
+    };
+
+    mtpVocab = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.unsigned;
+      default = null;
+      example = 24576;
+      description = "Optional override for adaptive MTP draft-head active vocabulary size (`--mtp-vocab`, 16..65536); `null` uses the engine default (`24576`).";
+    };
+
+    mtpVocabFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "/var/lib/qwen4-engine/mtp_vocab_ema.bin";
+      description = "Path to the persistent Q4AVEMA2 global EMA draft-vocabulary state (`--mtp-vocab-file`) when `mtpPath` is set; stored in `StateDirectory` (`qwen4-engine`). Set to `null` to disable.";
+    };
+
+    tokenizerPath = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/var/lib/qwen4-engine/tokenizer.json";
+      description = "Optional path to HuggingFace `tokenizer.json` (`--tokenizer`) enabling lazy JSON-escape & unified-diff ShadowSAM drafting.";
     };
 
     lookup = lib.mkOption {

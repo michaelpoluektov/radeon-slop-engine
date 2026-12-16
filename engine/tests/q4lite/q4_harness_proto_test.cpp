@@ -2,6 +2,9 @@
 #include "q4/harness_proto.hpp"
 #include "q4/mem_pool.hpp"
 #include "harness/snapshot_io.hpp"
+#include "q4_adaptive_vocab.hpp"
+#include "q4_draft.hpp"
+#include "strata/spec/suffix_drafter.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -45,6 +48,9 @@ int main() {
     CHECK(parse_harness_cmd("KV_LOAD 0 /tmp/s.kv pages=4", c, err) && c.kind == HarnessCmdKind::KvLoad && c.pages == 4);
     CHECK(parse_harness_cmd("MEM_STATS", c, err) && c.kind == HarnessCmdKind::MemStats);
     CHECK(parse_harness_cmd("VISION_STATUS", c, err) && c.kind == HarnessCmdKind::VisionStatus);
+    CHECK(parse_harness_cmd("STATS", c, err) && c.kind == HarnessCmdKind::Stats);
+    CHECK(parse_harness_cmd("SUFFIX_SEED 0 10,20,30", c, err) && c.kind == HarnessCmdKind::SuffixSeed &&
+          c.slot == 0 && c.ids.size() == 3 && c.ids[2] == 30);
     CHECK(parse_harness_cmd("STOP", c, err) && c.kind == HarnessCmdKind::Stop && c.slot == -1);
     CHECK(parse_harness_cmd("STOP 1", c, err) && c.kind == HarnessCmdKind::Stop && c.slot == 1);
     CHECK(parse_harness_cmd("QUIT", c, err) && c.kind == HarnessCmdKind::Quit);
@@ -64,6 +70,8 @@ int main() {
     CHECK(!parse_harness_cmd("DECODE 0 10 in_think=2", c, err));
     CHECK(!parse_harness_cmd("KV_SAVE 0 /x.kv from_page=-1", c, err));
     CHECK(!parse_harness_cmd("KV_LOAD 0 /x.kv pages=abc", c, err));
+    CHECK(!parse_harness_cmd("SUFFIX_SEED -1 1,2", c, err));
+    CHECK(!parse_harness_cmd("SUFFIX_SEED 0 bad", c, err));
     CHECK(!parse_harness_cmd("STOP -2", c, err));
 
     // 2b. Zero-alloc 2-state PhaseTempFsm transitions
@@ -329,8 +337,150 @@ int main() {
         CHECK(fixed_buf.data() == orig_ptr);
         CHECK(fixed_buf.capacity() == kSnapChunkBytes);
         CHECK(fixed_buf.is_fixed());
+
+        // 5b. Zero-alloc HarnessTpsTracker (mean decode/prefill TPS + live currently-running TPS) under Q4_TRAP_HOST_ALLOC=1
+        {
+            HarnessTpsTracker tps;
+            char sbuf[512] = {};
+            char lbuf[256] = {};
+            tps.format_stats(sbuf, sizeof(sbuf));
+            CHECK(std::strstr(sbuf, "STATS phase=idle slot=-1 cur_tps=0.00") != nullptr);
+
+            tps.begin_prefill(0);
+            tps.note_prefill_chunk(0, 1024, 500.0, 1024, 500.0);
+            auto sn = tps.snapshot();
+            CHECK(sn.phase == HarnessTpsTracker::Prefill && sn.slot == 0);
+            CHECK(sn.cur_prefill_tps > 2000.0 && sn.cur_decode_tps == 0.0 && sn.mean_prefill_tps > 2000.0);
+            tps.format_live(lbuf, sizeof(lbuf), 0);
+            CHECK(std::strstr(lbuf, "TPS_LIVE 0 phase=prefill") != nullptr);
+            tps.end_prefill(2048, 1000.0);
+
+            tps.begin_decode(0, 10.0);
+            tps.note_decode_progress(0, 10, 250.0, 10.25);
+            tps.note_decode_progress(0, 20, 500.0, 10.50);
+            sn = tps.snapshot();
+            CHECK(sn.phase == HarnessTpsTracker::Decode && sn.cur_decode_tps > 35.0 && sn.cur_decode_tps < 45.0);
+            CHECK(sn.cur_prefill_tps == 0.0 && sn.mean_decode_tps > 35.0 && sn.mean_prefill_tps > 2000.0);
+            tps.format_live(lbuf, sizeof(lbuf), 0);
+            CHECK(std::strstr(lbuf, "TPS_LIVE 0 phase=decode") != nullptr);
+            tps.end_decode(40, 1000.0);
+
+            sn = tps.snapshot();
+            CHECK(sn.phase == HarnessTpsTracker::Idle && sn.cur_tps == 0.0);
+            CHECK(sn.mean_decode_tps > 39.5 && sn.mean_decode_tps < 40.5 && sn.last_decode_tps > 39.5);
+            CHECK(sn.mean_prefill_tps > 2047.0 && sn.mean_prefill_tps < 2049.0 && sn.last_prefill_tps > 2047.0);
+            tps.format_stats(sbuf, sizeof(sbuf));
+            CHECK(std::strstr(sbuf, "mean_decode_tps=40.00") != nullptr);
+            CHECK(std::strstr(sbuf, "mean_prefill_tps=2048.00") != nullptr);
+        }
+
+        // 5c. Zero-alloc companion .tok suffix snapshot roundtrip (clamps >16K to trailing 16,384) under Q4_TRAP_HOST_ALLOC=1
+        {
+            static int tok_src[kMaxSuffixSnapTokens + 128];
+            static int tok_dst[kMaxSuffixSnapTokens];
+            for (size_t i = 0; i < kMaxSuffixSnapTokens + 128; ++i) tok_src[i] = static_cast<int>(100 + i);
+            size_t loaded_n = 999;
+            CHECK(read_suffix_tokens(gdn_big, 2048, tok_dst, kMaxSuffixSnapTokens, loaded_n, err) && loaded_n == 0);
+            CHECK(write_suffix_tokens(gdn_big, tok_src, kMaxSuffixSnapTokens + 128, 2048, err));
+            CHECK(read_suffix_tokens(gdn_big, 2048, tok_dst, kMaxSuffixSnapTokens, loaded_n, err));
+            CHECK(loaded_n == kMaxSuffixSnapTokens && tok_dst[0] == 228 && tok_dst[loaded_n - 1] == static_cast<int>(100 + kMaxSuffixSnapTokens + 127));
+            // Wrong pos gracefully returns 0 without error
+            CHECK(read_suffix_tokens(gdn_big, 9999, tok_dst, kMaxSuffixSnapTokens, loaded_n, err) && loaded_n == 0);
+        }
+
         CHECK(host_untracked_allocs() == 0);
         host_alloc_guard_set_sealed(false);
+
+        // 5d. Verify AdaptiveDraftVocab Q4AVEMA2 save + load triggers ZERO host_untracked_allocs under real Q4_TRAP_HOST_ALLOC=1!
+        {
+            AdaptiveVocabConfig avc{};
+            avc.active_slots = 24576;
+            const size_t sb = AdaptiveDraftVocab::required_slab_bytes(avc);
+            void* slab = ::operator new(sb, std::align_val_t{64});
+            AdaptiveDraftVocab av;
+            int32_t sp[32] = {};
+            const int nsp = qwen4_default_special_pins(avc.vocab_size, sp, 32);
+            CHECK(av.init(avc, slab, sb, &err, sp, nsp));
+            const std::string av_path = sdir + "/av_ema.bin";
+            const int32_t sample_toks[4] = {100001, 100002, 74455, 210000};
+            reset_host_untracked_allocs();
+            host_alloc_guard_set_sealed(true);
+            av.observe_tokens(sample_toks, 4);
+            CHECK(av.save_ema_file(av_path.c_str(), &err));
+            CHECK(av.load_ema_file(av_path.c_str(), nullptr, 0, nullptr, &err));
+            CHECK(host_untracked_allocs() == 0);
+            host_alloc_guard_set_sealed(false);
+            av.destroy();
+            ::operator delete(slab, std::align_val_t{64});
+        }
+
+        // 5e. HostShadowTokenizer + HostDrafter ShadowCodec JSON-escape & zero-alloc plain rebuild/propose check.
+        {
+            // Minimal valid GPT-2 byte-level HF tokenizer.json covering ASCII printable + newline + merges.
+            const std::string tok_file = sdir + "/mini_tok.json";
+            {
+                std::ofstream tf(tok_file);
+                tf << "{\"model\":{\"vocab\":{";
+                bool first = true;
+                auto emit_tok = [&](const std::string& s, int id) {
+                    if (!first) tf << ",";
+                    first = false;
+                    tf << "\"" << s << "\":" << id;
+                };
+                int nid = 0;
+                // Printable ASCII '!'.. '~' map directly to themselves; ' ' -> U+0120 (\u0120), '\n' -> U+010A (\u010a)
+                for (int b = '!'; b <= '~'; ++b) {
+                    if (b == '"') emit_tok("\\\"", nid++);
+                    else if (b == '\\') emit_tok("\\\\", nid++);
+                    else emit_tok(std::string(1, static_cast<char>(b)), nid++);
+                }
+                emit_tok("\\u0120", nid++);   // space
+                emit_tok("\\u010a", nid++);   // newline
+                emit_tok("\\u0109", nid++);   // tab
+                emit_tok("int", nid++);       // merged token
+                emit_tok("\\u0120foo", nid++);
+                tf << "},\"merges\":[\"i n\",[\"in\",\"t\"]]}}";
+            }
+            HostShadowTokenizer htok;
+            CHECK(htok.load_file(tok_file, err));
+            CHECK(htok.loaded() && htok.vocab_size() > 95);
+            auto codec = htok.make_codec();
+            std::vector<int32_t> enc;
+            const std::string raw = "int x = 1;\nint y = 2;\n";
+            CHECK(codec.encode(codec.ctx, raw.data(), raw.size(), enc) && enc.size() >= 10);
+            std::string dec;
+            CHECK(codec.decode(codec.ctx, enc.data(), enc.size(), dec) && dec == raw);
+
+            // Plain HostDrafter without ShadowCodec must do ZERO untracked allocs during rebuild/sync/propose.
+            LookupCfg lcfg;
+            lcfg.min_match = 3;
+            HostDrafter plain_hd(lcfg, 4096);
+            std::vector<int> seq(enc.begin(), enc.end());
+            seq.insert(seq.end(), enc.begin(), enc.begin() + 6);
+            int out_toks[16] = {}, src = 0, mlen = 0;
+            reset_host_untracked_allocs();
+            host_alloc_guard_set_sealed(true);
+            plain_hd.rebuild(seq);
+            const int n_prop = plain_hd.propose(8, out_toks, &src, &mlen);
+            CHECK(n_prop > 0 && src == kSrcLookup && mlen >= 3);
+            CHECK(host_untracked_allocs() == 0);
+            host_alloc_guard_set_sealed(false);
+
+            // Shadow-enabled HostDrafter activates JSON-escape ShadowSAM on JSON cue (`\"` / `\n`).
+            HostDrafter shadow_hd(lcfg, 4096);
+            shadow_hd.set_shadow_codec(codec);
+            std::vector<int> prompt_seq(enc.begin(), enc.end());
+            prompt_seq.push_back(enc[0]);
+            shadow_hd.rebuild(prompt_seq);
+            const std::string reply_json = "{\"code\": \"int x = 1;\\n";
+            std::vector<int32_t> rep_enc;
+            CHECK(codec.encode(codec.ctx, reply_json.data(), reply_json.size(), rep_enc));
+            prompt_seq.pop_back();
+            prompt_seq.insert(prompt_seq.end(), rep_enc.begin(), rep_enc.end());
+            shadow_hd.sync(prompt_seq);
+            const int n_sh = shadow_hd.propose(8, out_toks, &src, &mlen);
+            CHECK(n_sh > 0 && src == kSrcLookup);
+        }
 
         // Corrupt 1 byte in chunk 3 (>12 MiB offset) and verify streaming GDN checksum rejects it.
         {

@@ -25,7 +25,7 @@ class HarnessClient:
             ln = ln.strip()
             if ln.startswith("ERR "):
                 raise RuntimeError(f"engine error on '{line}': {ln}")
-            if ln.startswith(("OK ", "MEM ", "VISION ", "PREFILLED ")):
+            if ln.startswith(("OK ", "MEM ", "VISION ", "PREFILLED ", "STATS ")):
                 return ln
         raise RuntimeError(f"engine EOF waiting for: {line}")
 
@@ -91,6 +91,7 @@ def main() -> int:
 
         gs = eng.cmd(f"GDN_SAVE 0 {gdn_path}").split()
         ks = eng.cmd(f"KV_SAVE 0 {kv_path}").split()
+        assert Path(f"{gdn_path}.tok").exists(), "expected companion .tok suffix snapshot next to .gdn"
         gdn_b, gdn_s_ms = int(gs[3]), float(gs[4])
         kv_pw, kv_tot, kv_b, kv_s_ms = int(ks[3]), int(ks[4]), int(ks[5]), float(ks[6])
         print(f"[save] GDN {gdn_b/1e6:.2f} MB in {gdn_s_ms:.2f} ms ({gdn_b/1e3/gdn_s_ms:.1f} MB/s) | "
@@ -135,6 +136,12 @@ def main() -> int:
         eng.cmd(f"GDN_LOAD 0 {gdn_path}"); eng.cmd(f"KV_LOAD 0 {kv_path}")
         toks_rev, _ = eng.decode(0, 8, "temp=0")
         assert toks_rev == toks_a[:8], f"REV MISMATCH:\nrev={toks_rev}\nA8 ={toks_a[:8]}"
+        seed_resp = eng.cmd("SUFFIX_SEED 0 1,2,3,4")
+        assert seed_resp == "OK SUFFIX_SEED 0 4", seed_resp
+        st = kv_map(eng.cmd("STATS"))
+        assert st["phase"] == "idle", st
+        assert float(st["mean_decode_tps"]) > 0.0 and float(st["mean_prefill_tps"]) > 0.0, st
+        print(f"[tps]  mean_decode={st['mean_decode_tps']} mean_prefill={st['mean_prefill_tps']} last_decode={st['last_decode_tps']}", flush=True)
         assert eng.cmd("SLOT_RESET 0") == "OK SLOT_RESET 0"
         print("[ok]   Reverse load order (GDN_LOAD -> KV_LOAD) 100% BIT-IDENTICAL (8/8)", flush=True)
         print("harness_roundtrip_test: PASS", flush=True)

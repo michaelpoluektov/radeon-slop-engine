@@ -20,6 +20,20 @@ inline constexpr uint32_t kGdnFlagHasXlast = 1u << 1;
 
 inline constexpr char kGdnSnapMagic[8] = {'Q', '4', 'G', 'D', 'N', '0', '0', '1'};
 inline constexpr char kKvSnapMagic[8]  = {'Q', '4', 'K', 'V', '0', '0', '0', '1'};
+inline constexpr char kTokSnapMagic[8] = {'Q', '4', 'T', 'O', 'K', '0', '0', '1'};
+
+// Maximum trailing token IDs persisted alongside a GDN snapshot for SuffixDrafter restoration (64 KiB).
+inline constexpr size_t kMaxSuffixSnapTokens = 16384u;
+
+struct SuffixTokensHeader {
+    char magic[8];             // "Q4TOK001"
+    uint32_t version;          // 1
+    int32_t pos;               // Sequence position matching the paired GDN snapshot
+    uint32_t count;            // Trailing token count (<= kMaxSuffixSnapTokens)
+    uint32_t reserved;         // 0
+    uint64_t payload_fnv1a64;  // FNV-1a-64 checksum over int32_t[count]
+};
+static_assert(sizeof(SuffixTokensHeader) == 32, "SuffixTokensHeader must be 32 bytes");
 
 // Fixed 4 MiB streaming snapshot chunk size (4 KiB-aligned, zero post-READY reallocs).
 inline constexpr size_t kSnapChunkBytes = 4u * 1024u * 1024u;
@@ -199,5 +213,14 @@ bool read_kv_snapshot(const std::string& path, const KvSnapshotExpect& exp, int 
                       KvLoadBatchRef load_batch,
                       int n_threads, KvSnapshotHeader& hdr_out, uint32_t& pages_loaded_out, uint64_t& bytes_read_out,
                       std::string& err);
+
+// Zero-alloc atomic companion file (<gdn_path>.tok) persisting up to kMaxSuffixSnapTokens trailing token IDs
+// so GDN_LOAD / KV_LOAD restores do not blind SuffixDrafter.
+bool write_suffix_tokens(const std::string& gdn_path, const int* toks, size_t n, int32_t pos, std::string& err);
+
+// Zero-alloc reader for <gdn_path>.tok into a pre-reserved vector (never reallocates when sealed).
+// Gracefully sets loaded_out=0 and returns true if no .tok sidecar exists or pos/checksum mismatches.
+bool read_suffix_tokens(const std::string& gdn_path, int32_t expected_pos, int* dst, size_t dst_cap,
+                        size_t& loaded_out, std::string& err);
 
 }  // namespace strata::q4lite
