@@ -299,6 +299,8 @@ public:
         inited_ = false;
         max_cold_misses_per_window_ = 0;
         round_cold_misses_ = 0;
+        pending_la_n_ = 0;
+        defer_cold_misses_ = false;
     }
 
     // Detaches the Q4File pointer once embed_disk or h_embed covers all cold misses so Q4File can be closed before seal().
@@ -338,6 +340,27 @@ public:
     uint64_t la_cache_hits() const noexcept { return la_hits_; }
     uint64_t la_cache_misses() const noexcept { return la_misses_; }
     float local_ema_ratio() const noexcept { return ring_ ? ring_->ema_rat : 1.0f; }
+
+    // Defer cold Section 2 lookahead misses off the synchronous draft-loop critical path into the GPU-busy verify window.
+    void set_defer_cold_misses(bool on) noexcept { defer_cold_misses_ = on; }
+    bool defer_cold_misses() const noexcept { return defer_cold_misses_; }
+    int pending_la_count() const noexcept { return pending_la_n_; }
+    void clear_pending_la() noexcept { pending_la_n_ = 0; }
+    int flush_pending_la(int max_compute = 8) const noexcept {
+        if (!has_sec2_la_ || !la_cache_ || pending_la_n_ <= 0 || max_compute <= 0) return 0;
+        const bool prev_defer = defer_cold_misses_;
+        defer_cold_misses_ = false;
+        const int take = (pending_la_n_ < max_compute) ? pending_la_n_ : max_compute;
+        int done = 0;
+        for (int i = 0; i < take; ++i) {
+            if (lookup_or_compute_la(pending_la_toks_[i], /*ignore_cap=*/true) != nullptr) ++done;
+        }
+        const int rem = pending_la_n_ - take;
+        for (int i = 0; i < rem; ++i) pending_la_toks_[i] = pending_la_toks_[take + i];
+        pending_la_n_ = rem;
+        defer_cold_misses_ = prev_defer;
+        return done;
+    }
 
     // -------------------------------------------------------------------------
     // Online GPU routing feedback hook (Phase 2b; optional — zero-cost skip in Phase 2a).
@@ -882,7 +905,7 @@ private:
         return nullptr;
     }
 
-    const LaCacheSlot* lookup_or_compute_la(int32_t tok_id) const noexcept {
+    const LaCacheSlot* lookup_or_compute_la(int32_t tok_id, bool ignore_cap = false) const noexcept {
         if (!has_sec2_la_ || !la_cache_ || !la_mat_ || !scratch_ || tok_id < 0 || tok_id >= vocab_) return nullptr;
         const int base = static_cast<int>(hash_tok(tok_id) & (kLaCacheSets - 1)) * kLaCacheWays;
         int victim = 0;
@@ -898,8 +921,18 @@ private:
             else if (sl.stamp < min_stamp) { min_stamp = sl.stamp; victim = w; }
         }
 
+        if (defer_cold_misses_) {
+            // Queue unique cold-miss token for deferred compute while GPU runs 40-layer verify (zero draft-loop stall!).
+            bool dup = false;
+            for (int i = 0; i < pending_la_n_; ++i) {
+                if (pending_la_toks_[i] == tok_id) { dup = true; break; }
+            }
+            if (!dup && pending_la_n_ < kPendingLaCap) pending_la_toks_[pending_la_n_++] = tok_id;
+            return nullptr;
+        }
+
         // Optional cold-miss cap per verify round (0 = unlimited; bounds cold-start warmup spikes).
-        if (max_cold_misses_per_window_ > 0 && round_cold_misses_ >= max_cold_misses_per_window_) {
+        if (!ignore_cap && max_cold_misses_per_window_ > 0 && round_cold_misses_ >= max_cold_misses_per_window_) {
             return nullptr;
         }
 
@@ -980,11 +1013,15 @@ private:
     uint64_t embed_file_off_ = 0;
     bool has_embed_file_off_ = false;
 
+    static constexpr int kPendingLaCap = 64;
     mutable uint32_t la_stamp_ = 0;
     mutable uint32_t tok_stamp_ = 0;
     mutable uint64_t la_hits_ = 0;
     mutable uint64_t la_misses_ = 0;
     mutable int round_cold_misses_ = 0;
+    mutable int32_t pending_la_toks_[kPendingLaCap] = {};
+    mutable int pending_la_n_ = 0;
+    mutable bool defer_cold_misses_ = false;
 };
 
 }  // namespace strata::q4lite

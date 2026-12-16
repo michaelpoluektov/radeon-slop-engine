@@ -99,6 +99,9 @@ public:
     bool warm_seed_vocab(const int* ids, int n, int extra_tok, int max_evict, std::string& err);
     bool refresh_vocab_idle(int max_evict, std::string& err);
     bool save_vocab_file(const std::string& path, std::string& err) const;
+    bool maybe_save_vocab_file(const std::string& path, bool on_exit, std::string& err) const;
+    void on_slot_reset();
+    bool last_graph_was_cold() const;
     void set_head_rows(int n);          // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
     void set_pos_offset(int off);       // logical -> MTP KV offset for bounded prompt-tail catch-up (keeps MTP KV cells contiguous at 0..)
     int pos_offset() const;
@@ -123,6 +126,13 @@ public:
                                  DraftTopK& next_root_out, std::string& err);
     bool refresh_and_sync_tree(const Q4Engine::SpecDev& sd, const Q4Engine::TreeDev& td, int N, int& keep_out,
                                int win_slots_out[16], int& next_tok_out, DraftTopK& next_root_out, std::string& err);
+    // Graphed single-token MTP step + root top-4 seed for N=1 fallback (reads d_tok_in on device; 1 graph launch + 1 sync).
+    bool step_single_and_seed_dev(const float* d_R, const int* d_tok_in, int pos0,
+                                  int& next_tok_out, DraftTopK& next_root_out, std::string& err);
+    // Capture-only pre-capture of hot MTP frontier & refresh graphs under KFD (zero GPU execution, zero KV mutation).
+    bool precapture_graphs(const Q4Engine::SpecDev& sd, const int* ns, int count, bool include_tree_batch, std::string& err);
+    // Built-in MTP drafting micro-benchmark (seed_root, frontier b=1..4, refresh_linear N=2,4,6,8, refresh_tree N=4,6,8).
+    bool bench_draft(Q4Engine& eng, int reps, std::string& report_out, std::string& err);
 
     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
     std::string report() const;
@@ -201,6 +211,8 @@ public:
     ~SpecDecoder();
     bool force_host = false;               // the host-accept cycle even for greedy requests (tests)
     void reset();                          // the engine was reset: the drafter starts empty
+    void on_slot_reset();                  // hard slot reset: resets MTP KV, calibrator/lambda priors, and adaptive slot state
+    void reseed_suffix(const int* ids, int n);  // rebuilds HostDrafter suffix history & observes vocab tokens after snapshot restore / SUFFIX_SEED
     void resume_at(int start);             // a request resumes at position `start` of the resident state: keeps the drafter when it covers exactly that, else resets it
     bool chunk(const int* ids, int n, int done, int next_tok, std::string& err);
     bool start(const int* ids, int n, int done, int first_tok, std::string& err);
@@ -222,6 +234,7 @@ private:
     DynamicMtpPolicy policy_;
     DraftTopK root_draft_;
     bool have_root_draft_ = false;
+    bool precaptured_ = false;
     std::unique_ptr<HostDrafter> hd_;
     std::unique_ptr<Scratch> sc_;                             // pre-allocated reusable decode/prefill host scratch
 };

@@ -477,12 +477,14 @@ static __global__ void __launch_bounds__(256) k_spec_block_topk_radix(
     }
 }
 
-// Stage 2: 1 CTA of 64 threads (2 warps, 1 thread per Stage-1 block b=0..63) performs a zero-spill
-// k-way merge of the 64 sorted candidate lists and exact Leviathan-Kalman-Matias rejection sampling.
-static __global__ void __launch_bounds__(64) k_spec_merge_and_reject(const float* __restrict__ blk_v, const int32_t* __restrict__ blk_i,
-                                                               int N, int nb, int K, float temp, float top_p, float min_p,
-                                                               const int32_t* __restrict__ win, const double* __restrict__ u_rand,
-                                                               int32_t* __restrict__ d_keep, int32_t* __restrict__ d_argmax) {
+// Stage 2 (unified linear + tree): 1 CTA of 64 threads (2 warps, 1 thread per Stage-1 block b=0..63) performs a
+// zero-spill k-way merge of the 64 sorted candidate lists and exact Leviathan-Kalman-Matias / tree rejection sampling.
+template <bool IS_TREE>
+static __global__ void __launch_bounds__(64) k_spec_merge_and_reject_impl(
+    const float* __restrict__ blk_v, const int32_t* __restrict__ blk_i,
+    int N, int nb, int K, float temp, float top_p, float min_p,
+    const int32_t* __restrict__ win, const int32_t* __restrict__ d_parent, const double* __restrict__ u_rand,
+    int32_t* __restrict__ d_win_slots, int32_t* __restrict__ d_keep, int32_t* __restrict__ d_argmax, int32_t* __restrict__ d_bonus_tok) {
     static_assert(SpecGpuSamplerWs::kNb == 64, "64-thread 2-warp k-way merge assumes kNb == 64");
     __shared__ float s_wv[2][2];
     __shared__ int32_t s_wi[2][2];
@@ -490,6 +492,7 @@ static __global__ void __launch_bounds__(64) k_spec_merge_and_reject(const float
     __shared__ float top_val[SpecGpuSamplerWs::kMaxK];
     __shared__ int32_t top_idx[SpecGpuSamplerWs::kMaxK];
     __shared__ double s_pr[SpecGpuSamplerWs::kMaxK];
+    __shared__ int s_cur;
     __shared__ int s_done;
     __shared__ int s_keep;
     __shared__ int s_next;
@@ -499,13 +502,20 @@ static __global__ void __launch_bounds__(64) k_spec_merge_and_reject(const float
     const int lane = tid & 31;
     const float kNegInf = spec_neg_inf();
 
-    if (tid == 0) { s_done = 0; s_keep = 1; s_next = -1; }
+    if (tid == 0) {
+        s_cur = 0;
+        s_done = 0;
+        s_keep = 1;
+        s_next = -1;
+        if constexpr (IS_TREE) d_win_slots[0] = 0;
+    }
     __syncthreads();
 
     const int total_cand = nb * SpecGpuSamplerWs::kMaxK;
     const int nd = N - 1;
-    for (int row = 0; row < N; ++row) {
+    for (int step = 0; step < N; ++step) {
         if (s_done) break;
+        const int row = IS_TREE ? s_cur : step;
         const size_t rbase = static_cast<size_t>(row) * total_cand;
         int pos = 0;
         float cur_v = (tid < nb && K > 0) ? blk_v[rbase + tid * SpecGpuSamplerWs::kMaxK] : kNegInf;
@@ -553,6 +563,7 @@ static __global__ void __launch_bounds__(64) k_spec_merge_and_reject(const float
             int n = 0;
             while (n < K && top_idx[n] >= 0 && top_idx[n] < 0x7fffffff) ++n;
             int cut = 1;
+            double zc = 1.0;
             if (temp <= 0.0f || n <= 1) {
                 s_pr[0] = 1.0;
                 cut = 1;
@@ -576,161 +587,51 @@ static __global__ void __launch_bounds__(64) k_spec_merge_and_reject(const float
                         if (acc >= static_cast<double>(top_p)) { cut = i + 1; break; }
                     }
                 }
-                double zc = 0.0;
+                zc = 0.0;
                 for (int i = 0; i < cut; ++i) zc += s_pr[i];
-                if (zc > 0.0) for (int i = 0; i < cut; ++i) s_pr[i] /= zc;
+                if constexpr (!IS_TREE) {
+                    if (zc > 0.0) for (int i = 0; i < cut; ++i) s_pr[i] /= zc;
+                }
             }
 
-            auto draw_residual = [&](double u_unit, int skip_tok) -> int32_t {
-                double z = 0.0;
-                for (int i = 0; i < cut; ++i) if (top_idx[i] != skip_tok) z += s_pr[i];
-                if (z <= 0.0) return top_idx[0];
-                double r = u_unit * z;
-                int32_t last = top_idx[0];
-                for (int i = 0; i < cut; ++i) {
-                    if (top_idx[i] == skip_tok) continue;
-                    last = top_idx[i];
-                    r -= s_pr[i];
-                    if (r <= 0.0) return top_idx[i];
-                }
-                return last;
-            };
+            if constexpr (!IS_TREE) {
+                auto draw_residual = [&](double u_unit, int skip_tok) -> int32_t {
+                    double z = 0.0;
+                    for (int i = 0; i < cut; ++i) if (top_idx[i] != skip_tok) z += s_pr[i];
+                    if (z <= 0.0) return top_idx[0];
+                    double r = u_unit * z;
+                    int32_t last = top_idx[0];
+                    for (int i = 0; i < cut; ++i) {
+                        if (top_idx[i] == skip_tok) continue;
+                        last = top_idx[i];
+                        r -= s_pr[i];
+                        if (r <= 0.0) return top_idx[i];
+                    }
+                    return last;
+                };
 
-            if (row < nd) {
-                const int32_t draft_d = win[1 + row];
-                double pd = 0.0;
-                for (int i = 0; i < cut; ++i) if (top_idx[i] == draft_d) { pd = s_pr[i]; break; }
-                if (u_rand[row] < pd) {
-                    d_argmax[row] = draft_d;
-                    ++s_keep;
+                if (row < nd) {
+                    const int32_t draft_d = win[1 + row];
+                    double pd = 0.0;
+                    for (int i = 0; i < cut; ++i) if (top_idx[i] == draft_d) { pd = s_pr[i]; break; }
+                    if (u_rand[row] < pd) {
+                        d_argmax[row] = draft_d;
+                        ++s_keep;
+                    } else {
+                        const int32_t drawn = draw_residual(u_rand[SpecGpuSamplerWs::kMaxN + row], draft_d);
+                        d_argmax[row] = drawn;
+                        s_next = drawn;
+                        s_done = 1;
+                    }
                 } else {
-                    const int32_t drawn = draw_residual(u_rand[SpecGpuSamplerWs::kMaxN + row], draft_d);
-                    d_argmax[row] = drawn;
-                    s_next = drawn;
+                    const int32_t bonus = draw_residual(u_rand[SpecGpuSamplerWs::kMaxN + nd], -1);
+                    d_argmax[nd] = bonus;
+                    s_next = bonus;
                     s_done = 1;
                 }
             } else {
-                const int32_t bonus = draw_residual(u_rand[SpecGpuSamplerWs::kMaxN + nd], -1);
-                d_argmax[nd] = bonus;
-                s_next = bonus;
-                s_done = 1;
-            }
-        }
-        __syncthreads();
-    }
-
-    if (tid == 0) {
-        *d_keep = s_keep;
-        d_argmax[s_keep - 1] = s_next;
-    }
-}
-
-// Stage 2 Tree: 64-thread 2-warp zero-spill k-way merge on ONLY visited rows along the accepted path from root 0.
-static __global__ void __launch_bounds__(64) k_spec_merge_and_reject_tree(
-    const float* __restrict__ blk_v, const int32_t* __restrict__ blk_i,
-    int N, int nb, int K, float temp, float top_p, float min_p,
-    const int32_t* __restrict__ win, const int32_t* __restrict__ d_parent, const double* __restrict__ u_rand,
-    int32_t* __restrict__ d_win_slots, int32_t* __restrict__ d_keep, int32_t* __restrict__ d_argmax, int32_t* __restrict__ d_bonus_tok) {
-    static_assert(SpecGpuSamplerWs::kNb == 64, "64-thread 2-warp k-way merge assumes kNb == 64");
-    __shared__ float s_wv[2][2];
-    __shared__ int32_t s_wi[2][2];
-    __shared__ int32_t s_wb[2][2];
-    __shared__ float top_val[SpecGpuSamplerWs::kMaxK];
-    __shared__ int32_t top_idx[SpecGpuSamplerWs::kMaxK];
-    __shared__ double s_pr[SpecGpuSamplerWs::kMaxK];
-    __shared__ int s_cur;
-    __shared__ int s_done;
-    __shared__ int s_keep;
-    __shared__ int s_next;
-
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const float kNegInf = spec_neg_inf();
-
-    if (tid == 0) {
-        s_cur = 0;
-        s_done = 0;
-        s_keep = 1;
-        s_next = -1;
-        d_win_slots[0] = 0;
-    }
-    __syncthreads();
-
-    const int total_cand = nb * SpecGpuSamplerWs::kMaxK;
-    for (int step = 0; step < N; ++step) {
-        if (s_done) break;
-        const int row = s_cur;
-        const size_t rbase = static_cast<size_t>(row) * total_cand;
-        int pos = 0;
-        float cur_v = (tid < nb && K > 0) ? blk_v[rbase + tid * SpecGpuSamplerWs::kMaxK] : kNegInf;
-        int32_t cur_i = (tid < nb && K > 0) ? blk_i[rbase + tid * SpecGpuSamplerWs::kMaxK] : 0x7fffffff;
-
-        for (int k = 0; k < K; ++k) {
-            float wv = cur_v;
-            int32_t wi = cur_i;
-            int32_t wb = tid;
-#pragma unroll
-            for (int off = 16; off >= 1; off >>= 1) {
-                const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
-                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
-                const int32_t ob = __shfl_xor_sync(0xFFFFFFFFu, wb, off);
-                if (spec_better(ov, oi, wv, wi)) { wv = ov; wi = oi; wb = ob; }
-            }
-            const int buf = k & 1;
-            if (lane == 0) {
-                s_wv[buf][warp] = wv;
-                s_wi[buf][warp] = wi;
-                s_wb[buf][warp] = wb;
-            }
-            __syncthreads();
-            const bool pick0 = !spec_better(s_wv[buf][1], s_wi[buf][1], s_wv[buf][0], s_wi[buf][0]);
-            const float gv = pick0 ? s_wv[buf][0] : s_wv[buf][1];
-            const int32_t gi = pick0 ? s_wi[buf][0] : s_wi[buf][1];
-            const int32_t gb = pick0 ? s_wb[buf][0] : s_wb[buf][1];
-            if (tid == 0) {
-                top_val[k] = gv;
-                top_idx[k] = gi;
-            }
-            if (tid == gb) {
-                ++pos;
-                if (pos < K) {
-                    cur_v = blk_v[rbase + tid * SpecGpuSamplerWs::kMaxK + pos];
-                    cur_i = blk_i[rbase + tid * SpecGpuSamplerWs::kMaxK + pos];
-                } else {
-                    cur_v = kNegInf;
-                    cur_i = 0x7fffffff;
-                }
-            }
-        }
-
-        if (tid == 0) {
-            int n = 0;
-            while (n < K && top_idx[n] >= 0 && top_idx[n] < 0x7fffffff) ++n;
-            int32_t drawn = (n > 0) ? top_idx[0] : 0;
-            if (temp > 0.0f && n > 1) {
-                double z = 0.0;
-                const double inv_t = 1.0 / static_cast<double>(temp);
-                for (int i = 0; i < n; ++i) {
-                    s_pr[i] = exp((static_cast<double>(top_val[i]) - static_cast<double>(top_val[0])) * inv_t);
-                    z += s_pr[i];
-                }
-                int cut = n;
-                if (min_p > 0.0f) {
-                    int c2 = 1;
-                    while (c2 < n && s_pr[c2] >= static_cast<double>(min_p)) ++c2;
-                    if (c2 < cut) cut = c2;
-                }
-                if (top_p < 1.0f && z > 0.0) {
-                    double acc = 0.0;
-                    for (int i = 0; i < cut; ++i) {
-                        acc += s_pr[i] / z;
-                        if (acc >= static_cast<double>(top_p)) { cut = i + 1; break; }
-                    }
-                }
-                double zc = 0.0;
-                for (int i = 0; i < cut; ++i) zc += s_pr[i];
-                if (zc > 0.0) {
+                int32_t drawn = (n > 0) ? top_idx[0] : 0;
+                if (temp > 0.0f && n > 1 && zc > 0.0) {
                     double u = u_rand[step];
                     if (u < 0.0) u = 0.0;
                     if (u > 0.9999999999999999) u = 0.9999999999999999;
@@ -741,19 +642,19 @@ static __global__ void __launch_bounds__(64) k_spec_merge_and_reject_tree(
                         if (r <= 0.0) { drawn = top_idx[i]; break; }
                     }
                 }
-            }
-            if (d_argmax) d_argmax[row] = drawn;
-            int matched = -1;
-            for (int v = row + 1; v < N; ++v) {
-                if (d_parent[v] == row && win[v] == drawn) { matched = v; break; }
-            }
-            if (matched >= 0 && s_keep < N) {
-                d_win_slots[s_keep] = matched;
-                ++s_keep;
-                s_cur = matched;
-            } else {
-                s_next = drawn;
-                s_done = 1;
+                if (d_argmax) d_argmax[row] = drawn;
+                int matched = -1;
+                for (int v = row + 1; v < N; ++v) {
+                    if (d_parent[v] == row && win[v] == drawn) { matched = v; break; }
+                }
+                if (matched >= 0 && s_keep < N) {
+                    d_win_slots[s_keep] = matched;
+                    ++s_keep;
+                    s_cur = matched;
+                } else {
+                    s_next = drawn;
+                    s_done = 1;
+                }
             }
         }
         __syncthreads();
@@ -761,8 +662,12 @@ static __global__ void __launch_bounds__(64) k_spec_merge_and_reject_tree(
 
     if (tid == 0) {
         *d_keep = s_keep;
-        if (d_bonus_tok) *d_bonus_tok = s_next;
-        if (d_argmax) d_argmax[s_keep - 1] = s_next;
+        if constexpr (IS_TREE) {
+            if (d_bonus_tok) *d_bonus_tok = s_next;
+            if (d_argmax) d_argmax[s_keep - 1] = s_next;
+        } else {
+            d_argmax[s_keep - 1] = s_next;
+        }
     }
 }
 
@@ -820,8 +725,9 @@ inline bool spec_sample_window_gpu(SpecGpuSamplerWs& ws, const float* d_logits, 
             d_logits, V, K, per_blk, nullptr, 0,
             ws.d_win, nullptr, nullptr, 0, 1.0f, 0.0f, 0.0f, ws.blk_val, ws.blk_idx);
     }
-    detail::k_spec_merge_and_reject<<<1, 64, 0, s>>>(
-        ws.blk_val, ws.blk_idx, N, nb, K, temperature, top_p, min_p, ws.d_win, ws.d_u, d_keep, d_argmax);
+    detail::k_spec_merge_and_reject_impl<false><<<1, 64, 0, s>>>(
+        ws.blk_val, ws.blk_idx, N, nb, K, temperature, top_p, min_p, ws.d_win, nullptr, ws.d_u,
+        nullptr, d_keep, d_argmax, nullptr);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -878,7 +784,7 @@ inline bool spec_sample_tree_gpu(SpecGpuSamplerWs& ws, const float* d_logits, in
             d_logits, V, K, per_blk, nullptr, 0,
             ws.d_win, d_anc, d_depth, 0, 1.0f, 0.0f, 0.0f, ws.blk_val, ws.blk_idx);
     }
-    detail::k_spec_merge_and_reject_tree<<<1, 64, 0, s>>>(
+    detail::k_spec_merge_and_reject_impl<true><<<1, 64, 0, s>>>(
         ws.blk_val, ws.blk_idx, N, nb, K, temperature, top_p, min_p, ws.d_win, d_parent, ws.d_u,
         d_win_slots, d_keep, d_argmax, d_bonus_tok);
     return cudaGetLastError() == cudaSuccess;

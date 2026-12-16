@@ -124,6 +124,15 @@ public:
     // P4 incremental O_DIRECT PLE prefetch during MTP drafting (non-blocking, zero alloc)
     void prefetch_ple_node(const int32_t* tree_toks, const int32_t* tree_parent, int slot_idx);
     void wait_ple_prefetches();
+    // True iff the last speculative window launch/commit executed ungraphed or performed a cold graph capture.
+    bool spec_last_was_cold() const;
+    // Capture-only (zero GPU execution, zero KV/GDN/PLE mutation) pre-capture of hot window/commit graphs under KFD.
+    bool precapture_window_graphs(const int* ns, int count, bool include_sampled, bool include_tree, std::string& err);
+    // Built-in roofline window benchmarks (with context pos0 and greedy/sampled modes, matching CLI --bench-window / --bench-tree-window).
+    bool bench_window(const int* prompt, int prompt_len, const int* ns, int n_count,
+                      int pos0, int reps, bool sample, std::string& report_out, std::string& err);
+    bool bench_tree_window(const int* prompt, int prompt_len, const int* ns, int n_count,
+                           int pos0, int reps, bool sample, std::string& report_out, std::string& err);
     const float* logits_dev() const;                                       // device [N][V] logits of the open window
     int* keep_dev();
     int* argmax_dev();
