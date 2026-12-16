@@ -1,8 +1,8 @@
 # Current Benchmark, Trace-Driven MTP Study & Verification (`qwen4-engine`)
 
-**Commit:** `54c4397` (`-DQ4_USE_KFD=ON` default, zero-ROCm direct `/dev/kfd` + HSA AQL runtime with barrier-free concurrent AQL dispatch, zero-cliff cached prefill, and `N >= 5` BF16 WMMA MoE)  
-**Hardware:** ThinkPad P14s AMD Gen 5 — Ryzen 7 PRO 8840HS + Radeon 780M (`gfx1103`, 12 CUs / 6 WGPs, Wave32, 64 KiB LDS/CU, 2 MiB L2, 80.0 GB/s DDR5-5600 UMA, 40 W Performance PPT / ~31 W long-session STAPM, 27.05 GiB OS RAM, Linux 7.3.8, plugged in, KDE `Performance` power profile)  
-**Model:** `Qwen4-35B-A3B-Compact-v3.strata` (15.26 GB) + `PLE-Q4.gguf` (11.52 GB, `--ple-io direct`) + `MTP.strata` (358 MiB) + `--embed-io disk` (4096-row LRU) + Vision offloaded (`vision_mib=0` idle), `--kv int8 --chunk 1024 --pool-mib 24576`.
+**Commit:** `c8e9f8a` (Commits 1–10: zero-ROCm direct `/dev/kfd` + HSA AQL runtime, GTT expert load + async blit, `M=1..16` hybrid MoE verify, dynamic cost-benefit MTP + opt-in tree + `TierC` `ExpertCostModel`, RecoverSSM Cached-`u_t` GDN, `F1–F8`/`T1–T5` scratch & transient peak reduction, post-`READY` host-alloc guard, engine-dictated defaults, adaptive `16K` sparse `S8_K` draft vocab + `lm_head` `N=5..7` GEMV + zero-spill radix GPU sampler, `672`-kernel spill/dead-code cleanup, and phase-dependent temperature switching + temp-adaptive MTP)  
+**Hardware:** ThinkPad P14s AMD Gen 5 — Ryzen 7 PRO 8840HS + Radeon 780M (`gfx1103`, 12 CUs / 6 WGPs, Wave32, 64 KiB LDS/CU, 2 MiB L2, 80.0 GB/s DDR5-5600 UMA, 40 W Performance PPT / ~28–31 W long-session STAPM, 27.05 GiB OS RAM, Linux 7.3.8, plugged in, KDE `Performance` power profile)  
+**Model:** `Qwen4-35B-A3B-Compact-v3.strata` (15.26 GB) + `PLE-Q4.gguf` (11.52 GB, `--ple-io auto -> direct`) + `MTP.strata` (358 MiB) + `--embed-io auto -> disk` (4096-row LRU) + Vision offloaded (`vision_mib=0` idle), built-in engine defaults (`--kv int8 --chunk 1024 --max-ctx 32768 --pool-mib 18432`, bare `--mtp` enables dynamic linear `M<=16` + `--lookup 4` + adaptive `16K` sparse `S8_K` draft vocab).
 
 ---
 
@@ -10,24 +10,29 @@
 
 | Check | Result |
 | --- | --- |
-| Release binary size (`qwen4-engine`) | **`4.6 MB`** (`.hip_fatbin`: `1,567,727 B`) |
+| Release binary size (`qwen4-engine`) | **`3.97 MiB`** (`4,163,264 B`; `.hip_fatbin`: **`1,075.0 KiB`** / `1,100,783 B`; **`672`** GPU kernels; `3,140 KiB` GPU `.text`) |
 | Dynamic linkage (`readelf -d`) | Strictly **5 `DT_NEEDED` libs**: `libzstd.so.1`, `libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6` (**0 ROCm**) |
-| `ctest --test-dir build/engine` | **7/7 PASS** (`0.31 s`, incl. `q4_mem_pool_test` & `q4_kfd_replay_test` with eager+graph `ConcurrentScope`) |
-| `--mtp-q4-selftest` | **16/16 PASS** (`float-act rms rel err <= 1.03e-7`) |
-| `engine/tests/harness_roundtrip_test.py` | **PASS** — `32/32` KV+GDN roundtrip, `16/16` CoW fork/reset/truncate, `8/8` reverse load bit-identical (`used_mib=14382`, `vision_mib=0`, `untracked_allocs=0`) |
-| ELF VGPR / spill audit (`llvm-readobj --notes`) | **0 spills** across all active hot kernels (`q4_hc`, `q4_attn`, `q4_gdn`, `q4_engine`, `q4_glue`, `q4_gemv`, `q4_router`, `q4_spec`, incl. `k_moe_merge_inject_bf16_v4`: 21 VGPRs, 24 SGPRs, 0 spills) |
+| `ctest --test-dir build/engine` | **9/9 PASS** (`0.28–0.35 s`: `7` CPU unit tests incl. `q4_harness_proto_test`, `q4_spec_policy_test`, `q4_adaptive_vocab_test` + `2` GPU tests `q4_mem_pool_test` & `q4_kfd_replay_test`) |
+| `--mtp-q4-selftest` | **16/16 PASS** (`float-act rms rel err <= 1.03e-7`, `Q4_TRAP_HOST_ALLOC=1`) |
+| `--tree-selftest` (fast & `STRATA_HALO_Q4_EXACT=1`) | **PASS** — `12/12` linear-tree + 3 tree arms + non-primary sibling commit + replay (`max_logit_diff=0.000000`, `cos=1.000000`, `det_diff=0.000000`, `untracked_allocs=0 host_untracked_allocs=0`) |
+| `engine/tests/harness_roundtrip_test.py --snap-dir /tmp` | **PASS** — `32/32` KV+GDN roundtrip, `16/16` CoW fork/reset/truncate, `8/8` reverse load bit-identical (`used_mib=14257`, `scratch_mib=193`, `vision_mib=0`, `untracked_allocs=0 host_untracked_allocs=0` under `Q4_TRAP_HOST_ALLOC=1`) |
+| ELF VGPR / spill audit (`llvm-readobj --notes`) | **`4` spilling kernels engine-wide** (**0 spills** across all active hot kernels: `q4_moe`, `q4_hc`, `q4_gemv`, `q4_attn`, `q4_gdn`, `q4_engine`, `q4_glue`, `q4_router`, `qsa_decode_attn`, `block_topk_lds_kernel`, `k_s8f_q8_halo_idx`, and the Commit 8 radix GPU sampler `k_spec_block_topk_radix` / `k_spec_merge_and_reject[_tree]`) |
 
 ---
 
-## 2. Per-Process Memory Footprint & Quiet `Performance` Telemetry (`untracked_allocs=0`)
+## 2. Per-Process Memory Footprint, Cold Load & `Performance` Telemetry (`Q4_TRAP_HOST_ALLOC=1`)
 
-Measured per-process true OS RAM = `/proc/<pid>/smaps_rollup` (`Pss + SwapPss`) + deduplicated `/proc/<pid>/fdinfo/*` (`drm-resident-vram + drm-resident-gtt`), unified across `Q4Engine`, `Q4Mixers`, and `Q4Mtp` single-stream `StaticPool` scratch:
+Measured per-process true OS RAM = `/proc/<pid>/smaps_rollup` (`Pss + SwapPss`) + deduplicated `/proc/<pid>/fdinfo/*` (`drm-resident-vram + drm-resident-gtt`), with `F1–F8` scratch aliasing (`-130 MiB`), adaptive `16K` sparse `S8_K` draft vocab (`-65 MiB`, `0 MiB` head copy), RecoverSSM Cached-`u_t` (`-3.8 MiB`), non-coherent GTT expert allocation + `2×32 MiB` async GPU blit + persistent `DirectIoThreadPool`, and post-`READY` `operator new` guard (`untracked_allocs=0 host_untracked_allocs=0` everywhere):
 
-| Mode | Cold Load | True OS RAM (Ready / Peak) | Breakdown (`PSS / VRAM / GTT`) | `StaticPool` (`used`: `weights / gdn / scratch`) |
+| Mode | Cold Load to `READY` | Peak True OS RAM | `StaticPool` (`used / cap`: `weights / scratch`) | Notes |
 | --- | ---: | ---: | --- | --- |
-| **`plain` (`1×20K`)** | `8.78 s` | **`14.30 GiB`** (`14,635.1` / `14,647.9 MiB`) | `14,025.4 / 3.7 / 606.0 MiB` | `14,500 MiB` (`13,898 / 66 / 322`) |
-| **`parallel2` (`2×8K`)** | `8.64 s` | **`14.28 GiB`** (`14,618.5` / `14,629.2 MiB`) | `14,029.7 / 3.5 / 585.3 MiB` | `14,479 MiB` (`13,898 / 92 / 319`) |
-| **`mtp` (`1×8K`, `K=3, τ=0.50, l=4, M=6`)** | `9.34 s` | **`14.61 GiB`** (`14,955.5` / `14,961.2 MiB`) | `14,035.5 / 4.0 / 916.0 MiB` | `14,805 MiB` (`13,898 / 78 / 331`; MTP scratch+KV `11 MiB`) |
+| **`plain` (`1×8K`)** | **`5.20–5.56 s`** | **`14.04 GiB`** (`14,373 MiB`) | `14,225 / 18,432 MiB` (`13,898 / 193`) | `-126 MiB` pool vs pre-C5; `gpu_u=0 host_u=0` |
+| **`parallel2` (`2×8K`)** | `~5.4 s` | **`14.16 GiB`** (`14,500 MiB`) | `14,354 / 18,432 MiB` (`13,898 / 193`) | `-125 MiB` pool vs pre-C5; `agg=36.08 tok/s` |
+| **`mtp` (`1×8K`, bare `--mtp`)** | `~6.0 s` | **`14.41 GiB`** (`~14,756 MiB`) | `14,607–14,611 / 18,432 MiB` (`13,898 / 203`) | **`-198 MiB`** pool vs old `14,805 MiB` static baseline (`-130M` scratch, `-65M` adaptive S8_K vocab, `-3.8M` Cached-`u_t`) |
+| **`mtp` (`1×32K`, engine default)** | **`6.07–6.13 s`** | **`14.75–14.76 GiB`** (`15,109–15,115 MiB`) | `14,932 / 18,432 MiB` (`13,898 / 203`) | Zero tuning flags (`--max-ctx 32768 --kv int8`); `gpu_u=0 host_u=0` |
+
+- **Cold-load stall elimination (Commit 1, `d551870`):** Moving the `11.34 GiB` Section 4 routed-expert allocation from `USERPTR` + synchronous `madvise(MADV_POPULATE_WRITE)` to non-coherent TTM GTT (`cudaMalloc` -> `KFD_IOC_ALLOC_MEM_FLAGS_GTT | NO_SUBSTITUTE`) + `2×32 MiB` double-buffered `cudaMemcpyAsync` GPU blit + persistent 3-worker `DirectIoThreadPool` cut the `16.1%` stall from **`6.4–12.5 s` → `0.52 s`** and total cold load from **`12.4–20.4 s` → `5.2–6.1 s`** (`94` monotonic `LOAD_PROGRESS` ticks, zero decode bandwidth regression).
+- **Transient peak reductions (`T1–T5`, `480e983`):** Vision Sec1 `32 MiB` chunked streaming drops host peak RSS **`882.9 → 41.1 MiB` (`-841.7 MiB`**, GPU vs CPU `cos=1.000000`); intra-aliased `vision_act` (`225 → 103 MiB`) reuses engine `vision_transient_buf()` (`0 MiB` extra GPU scratch for `S<=4096`); MTP Sec4 `<=16 MiB` chunked streaming saves **`-492 MiB`** load peak; RAII `SnapGuard` frees `33–44 MiB` immediately after KV/GDN save/load.
 
 ### Live 100 ms `hwmon` Sustained Power & SCLK (`Performance` Profile)
 
@@ -35,10 +40,10 @@ Sampled at 100 ms from `/sys/class/drm/card1/device/hwmon/hwmon1/{power1_average
 
 | Workload | Steady Power | Mean SCLK (Median) | Thermal Regime | Sustained Compute / Efficiency |
 | --- | ---: | ---: | --- | --- |
-| **Decode `B=1`** (`short_code`, 300 tok) | **`38.2 W`** | **`2,663 MHz`** (`2,700 MHz`) | Fresh `40 W` PPT | `21.77 tok/s` (`0.57 tok/J`; `21.20 tok/s` at `32.3 W / 2532 MHz` STAPM) |
+| **Decode `B=1`** (`short_code`, 300 tok) | **`38.2 W`** | **`2,663 MHz`** (`2,700 MHz`) | Fresh `40 W` PPT | `22.5–22.7 tok/s` (`~0.59 tok/J`; `21.2–22.0 tok/s` at `28–32 W` STAPM) |
 | **Decode `B=2`** (real `3K×2K`, 98% busy) | **`36.1 W`** | **`2,470 MHz`** (`2,479 MHz`) | Fresh `40 W` PPT | `35.08 tok/s agg` (`0.97 tok/J`; `39.0 W / 2611 MHz` on short `72×71` @ `36.63 tok/s`) |
-| **Decode `MTP`** (`K=3, τ=0.50, l=4, M=6`, `T=1.0`) | **`30.8 W`** | **`2,258 MHz`** (`2,246 MHz`) | Long-run STAPM (`~31 W`) | `35.93 tok/s` `short_code` / `43.03 tok/s` `3K` (**`1.17–1.45 tok/J`**, `~1.8×` vs plain) |
-| **Prefill `4K`** (`4,096` tok, `chunk=1024`) | **`40.2 W`** | **`2,326 MHz`** (`2,320 MHz`) | `40 W` PPT cap | **`13.86 TFLOPS`** sustained WMMA ceiling (`ridge = 173 FLOPs/B`); `815–821 tok/s` (`20.3 tok/J`) |
+| **Decode `MTP`** (bare `--mtp`, `32K` ctx, `T=1.0`) | **`28.3–29.0 W`** | **`~2,200–2,373 MHz`** | Steady STAPM | **`45.9–46.9 tok/s` agg** (**`~1.5–1.65 tok/J`**, `>2×` vs plain; `36.2 W` cool PPT reaches `49.2` greedy / `46.3` `T=1.0`) |
+| **Prefill `4K`** (`4,096` tok, `chunk=1024`) | **`40.2 W`** | **`2,326 MHz`** (`2,320 MHz`) | `40 W` PPT cap | **`13.86 TFLOPS`** sustained WMMA ceiling (`ridge = 173 FLOPs/B`); `815–826 tok/s` (`20.3 tok/J`) |
 | **Prefill `16K`** (`16,384` tok, `chunk=1024`) | **`36.5 W`** | **`2,178 MHz`** (`2,240 MHz`) | `40 W → STAPM` | **`13.35 TFLOPS`** median WMMA ceiling; `727.2 tok/s` cold (`22.53 s`), `625.5 tok/s` back-to-back |
 
 ---
@@ -88,9 +93,9 @@ Using teacher-forced forward passes over the complete Task 1 + Task 2 sequences 
 
 ---
 
-### 3.2 Empirical MTP Acceptance Curves (`K=8`, Default Sampling `T=1.0, top_p=0.95, top_k=20`)
+### 3.2 Empirical MTP Acceptance Curves (`K=8` Historical Trace Study, `T=1.0, top_p=0.95, top_k=20`)
 
-We ran `K=8` (`--spec 8`, `seed=42`) over 9 real multi-turn prompts spanning `1.1K` to `33.0K` context (`task1_t0, t1, t2, t7` + `task2_t0..t4`) for both **pure MTP (`--lookup 0`: 1,236 rounds, 2,829 tok)** and **MTP + suffix lookup (`--lookup 4`: 1,231 rounds, 3,063 tok, 147 lookup hits = 11.9%)**, logging exact per-round `dconf[0..7]`, draft source, and accepted count:
+In the original `54c4397` trace study, we ran fixed 8-step MTP drafting (`seed=42`) over 9 real multi-turn prompts spanning `1.1K` to `33.0K` context (`task1_t0, t1, t2, t7` + `task2_t0..t4`) for both **pure MTP (`--lookup 0`: 1,236 rounds, 2,829 tok)** and **MTP + suffix lookup (`--lookup 4`: 1,231 rounds, 3,063 tok, 147 lookup hits = 11.9%)**, logging exact per-round draft confidence, draft source, and accepted count:
 
 | Trace | $p_1$ | $p_2$ | $p_3$ | $p_4$ | $p_5$ | $p_6$ | $p_7$ | $p_8$ | Survival $S_1 / S_2 / S_3 / S_4$ | $\mathbb{E}[A \mid K=8]$ |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |
@@ -101,42 +106,69 @@ We ran `K=8` (`--spec 8`, `seed=42`) over 9 real multi-turn prompts spanning `1.
   - **`<tool_call>`** (`186` rounds, `720` tok): `28.0%` suffix-lookup hit rate averaging **`5.29` tok/round**; MTP rounds average **`3.32` tok/round** (`p1=0.657, p2=0.852, p3=0.680`).
   - **`<think>`** (`51` rounds, `121` tok): MTP rounds average **`2.27` tok/round** (`p1=0.571`).
   - **Assistant prose/markdown** (`994` rounds, `2,222` tok): `9.4%` suffix-lookup hit rate averaging **`3.89` tok/round**; MTP rounds average **`2.06` tok/round** (`p1=0.486, p2=0.578`).
-- **Draft-head confidence calibration (`dconf` top-1 softmax prob over 32K Q4 head vs actual acceptance at `T=1.0`):**
+- **Draft-head confidence calibration (`dconf` top-1 softmax prob vs actual acceptance at `T=1.0`):**
   - `[0.00, 0.20)`: `4.1%` · `[0.20, 0.40)`: `12.5%` · `[0.40, 0.60)`: `24.2%` · `[0.60, 0.75)`: `32.3%` · `[0.75, 0.85)`: `42.2%` · `[0.85, 0.92)`: `43.5%` · `[0.92, 0.97)`: `59.5%` · **`[0.97, 1.00]`: `89.0%`** (`41.9%` of all drafts!).
-  - Because `dconf` is sharper than `temp=1.0` target entropy yet strongly monotonic, cumulative confidence gating (`--mtp-conf 0.40–0.50`) cleanly isolates low-entropy deterministic runs (`~89%` acceptance) from high-entropy branches without wasting wide verify windows.
+  - This empirical calibration now feeds `DraftCalibrator` (smooth `T^1.5` Platt interpolation across `T ∈ [0, 1.5]` + continuous rank-0 tail cap) and `DynamicMtpPolicy` (Dinkelbach cost-benefit frontier expansion + `TierC` `ExpertCostModel` over `M <= 16`), which superseded the legacy static `K=3` confidence cutoff in Commits 3, 7, and 10.
 
 ---
 
-### 3.3 Quiet `Performance` Verify Window & MTP Kernel Scaling (`3,094`-Token Real Context)
+### 3.3 Verify Window & MTP Kernel Scaling (`M = 1..16`, Commits 2, 4, 8, 9)
 
-Measured on the `54c4397` production binary (`--bench-window 2..9,12,16 --reps 20` on `3,094`-token context) joined with empirical `B_exp(N)`:
+Measured via `--bench-window` (`--reps 10`, `--ple-io direct`, `untracked_allocs=0`) after Commit 2 (`9982c20`: `STRATA_Q4_WMMA_MIN_N=5`, hybrid persistent routed MoE `k_moe_v3_i8_dot4` + `k_moe_v3_64xsmall`, `xr_i8` reuse, `k_halo_gdn_verify_bf16x2_c64`, `verify_union_wmma` `N>=5`, `ConcurrentScope` overlap) and Commit 4 (`fd80538`: RecoverSSM Cached-`u_t` single-pass GDN commit):
 
-| Window $N$ | `1` (plain) | `2` | `3` | `4` | `5` | `6` (`M=6`) | `7` | `8` (`M=8`) | `9` | `12` | `16` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Verify latency $T_{\text{verify}}(N)$ (ms)** | **`45.66`** | `53.94` | `59.97` | `65.90` | `71.52` | **`76.71`** | `81.48` | **`90.44`** | **`97.76`** | `107.19` | `118.70` |
-| **Total active bytes $B_{\text{tot}}(N)$ (GB)** | `2.979` | `3.233` | `3.442` | `3.624` | `3.787` | `3.934` | `4.069` | `4.194` | `4.31` | `4.62` | `4.96` |
-| **Effective DDR5 bandwidth (GB/s)** | **`65.24`** | `59.94` | `57.40` | `54.99` | `52.95` | **`51.28`** | `49.94` | **`46.37`** | `44.1` | `43.1` | `41.8` |
-| **Active compute (GFLOP/s @ 6.0 GF/tok)** | `131.4` | `222.5` | `300.2` | `364.2` | `419.5` | **`469.3`** | `515.5` | **`530.7`** | `552.4` | `671.7` | `808.8` |
-| **Lookup-round throughput at `--lookup-max-t N`** | `—` | `—` | `36.28` | `40.37` | `43.46` | **`45.14`** | **`46.40`** | **`44.59`** | `44.01` | `—` | `—` |
+| Window $N$ | `1` (plain) | `2` | `4` | `5` | `6` | `7` | `8` | `9` | `12` | `16` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`short_code` verify (ms)** | **`43.83`** | `50.86` | `61.25` | `64.43` | **`68.39`** | `71.63` | **`74.12`** | `78.30` | `84.91` | **`93.93`** |
+| **`code_edit` verify (ms)** | `44.25` | — | — | — | `74.58` | `78.74` | **`82.27`** | `86.50` | — | **`106.43`** |
+| **`prefill_4k` (`4K` ctx) verify (ms)** | `45.13` | **`53.13`** | `68.08` | — | **`73.39`** | — | **`81.65`** | — | `96.74` | `108.15` |
+| **vs pre-Commit-2 (`54c4397`)** | `-4.0%` | `-5.7%` | `-7.1%` | `-9.9%` | **`-10.8%`** | `-12.1%` | **`-18.0%`** *(4K: **`-24.5%`**, `+32.4%` speed)* | `-19.9%` | `-20.8%` | **`-20.9%`** |
 
-- **Why `N = 5..16` scales cleanly now:** Lowering `tc8_v3_moe_bf16` (fused Gate+Up SwiGLU → BF16 + fused `moe_merge_inject_bf16`) to `N >= 5`, aligning `d_gemv_nmax` at `8` (using WMMA dense GEMM reuse for `N >= 9`), and dispatching independent MoE codecs/buckets, GDN/QSA projections, and 30× GDN window commits with `BARRIER=0` on the KFD AQL queue cut `N=6` verify by **`-8.9%`** (`84.18 → 76.71 ms`, `64%` BW SOL), `N=8` verify by **`-15.5%`** (`107.04 → 90.44 ms`, `58%` BW SOL), and completely eliminated the `N=9` dispatch cliff (`144.42 → 97.76 ms`, **`-32.3%`**).
-- **MTP round overhead fit (residuals `<= 1.9 ms` across `K = 1..8`):** $T_{\text{round}}(K, N) = T_{\text{verify}}(N) + T_{\text{refresh}}(\min(N, 4)) + (K - 1)\,T_{\text{draft}} + T_{\text{ovh}}$, with $T_{\text{refresh}}(1..4) = 2.60 / 3.00 / 3.30 / 3.60\text{ ms}$, $T_{\text{draft}} = 2.25\text{ ms/step}$ (32K Q4 draft head), and $T_{\text{ovh}} = 0.65\text{ ms}$ (pooled GPU sampler + sync).
-- **Engine implementation nuance:** `Q4Mtp::spec_enqueue_wait` runs all $K - 1$ draft steps unconditionally inside a single fused AQL graph (`--mtp-conf` prunes the target verify window $N = \text{use} + 1$, not the draft chain). Stopping the draft chain on-GPU once $\prod c_j < \tau$ is projected to unlock an additional **`+0.6–1.3 tok/s`** at `K = 4..6, τ = 0.80–0.85`.
+- **Additional Commit 8 & 9 per-round wins:**
+  - **Adaptive `16K` sparse `S8_K` draft head (`k_s8f_q8_halo_idx`, Commit 8):** Reads `tgt->head[d_head_ids[r]]` directly (`0 MiB` head copy, `32.75 MiB` read/step): **`0.491 ms` (`69.9 GB/s`)** at `b=1`, **`0.535 ms` (`64.2 GB/s`)** at `b=4`, eliminating the old `36 MiB` `head_q4` copy (`-65 MiB` total pool RAM with shrunken `emb_dev`).
+  - **Target `lm_head` `N=5..7` GEMV (`STRATA_HALO_Q4_HEAD_GEMV_NMAX=7`, Commit 8):** Saves **`-0.64 ms`** at `N=5`, **`-0.50 ms`** at `N=6`, **`-0.32 ms`** at `N=7` (`7.02 / 7.18 / 7.40 ms` vs WMMA `7.66–7.72 ms`), while keeping `N>=8` on WMMA.
+  - **Zero-spill exact radix GPU sampler (`k_spec_block_topk_radix` + 2-warp k-way merge, Commit 8):** **`0.115 ms`** (`K=1`), **`0.254 ms`** (`K=20`), **`0.260 ms`** (`K=64`) at `V=248,320, N=6` — **O(1) in `top_k`**, `~11×` faster at `top_k=64`, `priv=0 spill=0` (down from `592 B / 528 B` VGPR spills).
+  - **Commit 9 occupancy & QSA LDS wins:** Non-persistent 2D `k_moe_v3_64xsmall` (`+25%` occupancy `8->10 w/S` on `C=5,6 NQ=2`, `+1.6–2.6%` prefill); single-read LDS-cached `block_topk_lds_kernel` (`<=33.8K` ctx, `31 VGPR`, `0` spills: **`-1.62%`** `4K->8K` prefill / **`-2.15%`** `8K` decode).
+  - **`TierC` `ExpertCostModel` (Commit 3):** LODO-CV across 6 held-out domains achieves **`24.5` MAE (`R²=0.616`)** sequential and **`24.3` MAE (`R²=0.590`)** on 50/50 splits (vs `148.2` uniform coupon-collector), leveraging Section 2 `embed_lookahead_L0_L5_s8k` (`50.8%` L0 top-8 recall) + `5 KiB` committed `ridx` feedback.
 
 ---
 
-### 3.4 Realistic-Routing `M=6` vs `M=8` Decode (`B=1`, `T=1.0, top_p=0.95, top_k=20`)
+### 3.4 Default Dynamic MTP, Multilingual Adaptive Vocab & Phase-Dependent Sampling
 
-Re-evaluating the empirical 7,026-token coding-agent model (`§3.1`–`§3.2`) with `54c4397`'s faster `N = 5..8` verify windows and validating live on 256-token default-sampling (`T=1.0, top_p=0.95, top_k=20, seed=42`) fixture completions:
+#### A. Bare `--mtp` (`32K` Default Ctx, Zero Tuning Flags, `Q4_TRAP_HOST_ALLOC=1`, `gpu_u=0 host_u=0`)
 
-| Config (`T=1.0, top_p=0.95, top_k=20`) | Real Agent Model (`1K–8K`) | Live Suite Agg (`6` cases, `744–987` tok) | `short_code` | `short_math` | `code_edit` | `prefill_4k` | `cached_turn2` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Plain `B=1`** (no MTP) | `21.9 tok/s` | `21.84 tok/s` | `21.25` | `22.42` | `22.09` | `21.62` | `21.76` |
-| **`M=6` (`K=3, τ=0.50, l=4, M=6`)** | **`36.83 tok/s`** | `35.43 tok/s` | `33.06` | `35.95` | `49.12` | `27.88` | `28.65` |
-| **`M=8` (`K=3, τ=0.50, l=4, M=8`)** | **`36.99 tok/s`** | **`36.79 tok/s`** | `32.38` | `37.30` | **`61.81`** | `30.79` | `23.39` |
-| `M=8` (`K=2, τ=0.00, l=4, M=8`) | `33.8 tok/s` | **`38.99 tok/s`** *(edit-heavy)* | `34.23` | `35.59` | **`67.55`** | `26.54` | `27.25` |
+4-prompt suite (`short_code`, `short_math`, `code_edit`, `prefill_4k`, `gen=128/32`) on Commits 8–9 (`14,932 / 18,432 MiB` pool, `14.75–14.76 GiB` peak true OS RAM):
 
-- **Key shift from `7f35f3c` → `54c4397`:** Before the `N >= 5` BF16 WMMA MoE + AQL concurrent-dispatch optimizations, `M=8` suffered a `+22.9 ms` penalty over `M=6` (`107.0` vs `84.2 ms`), making `M=6` strictly faster on lookup rounds (`41.3` vs `37.9 tok/s`). Now the `M=8` gap is only `+13.7 ms` (`90.4` vs `76.7 ms`), lifting lookup-round throughput to `45.1 tok/s` (`M=6`) and `44.6 tok/s` (`M=8`) — virtually tied on general prose (`36.8` vs `37.0 tok/s`) while **`M=8` delivers `+25.8%` on realistic `T=1.0` `code_edit`** (`61.81` vs `49.12 tok/s`).
+| Mode / Thermal Envelope | `short_code` | `short_math` | `code_edit` | `prefill_4k` | **Agg / Geomean** |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Greedy (`T=0`)** — C8 (`36.2 W` PPT) / C9 (`28.9 W` STAPM) | `36.00` *(C8 `40.43`)* | `40.44` | **`115.48–122.47`** | **`53.57`** | **`49.17 / 54.78`** *(C9 STAPM: **`46.84 / 50.56`**)* |
+| **`T=1.0, top_p=0.95, top_k=20`** — C8 PPT / C9 STAPM | **`42.08`** | `35.60` | **`101.05`** | `27.29` | **`45.89 / 45.08`** *(C9 STAPM: `44.47 / 43.85`)* |
+| **`T=1.0, top_p=0.95, top_k=64`** — C8 PPT / C9 STAPM | `39.49` | `36.92` | **`100.74`** | **`31.58`** | **`46.30–46.85 / 46.41–46.51`** *(O(1) in `K`!)* |
+
+*(Compared against the pre-Commit-8 dynamic baseline on the identical 4-prompt suite: Commit 8's adaptive `16K` S8_K draft vocab + `lm_head` `N=5..7` GEMV + zero-spill radix sampler lifted `T=1.0 K=20` by **`+19.6%` agg / `+27.1%` gm** and `T=1.0 K=64` by **`+24.0%` agg / `+34.9%` gm** while saving `-65 MiB` pool RAM. Opt-in `--mtp-tree` at `8K` ctx hits `14,611 MiB` pool / `14.41 GiB` true OS RAM and up to `119.59 tok/s` greedy `code_edit`.)*
+
+#### B. Multilingual Adaptive `16K` S8_K Draft Vocab (`--mtp-vocab-file` 64 KiB Snapshot, Commit 8)
+
+Tokens `>= 32,768` were completely blind to the old naive `0..32767` Q4 draft head (`78%` of Chinese tokens, `35%` of Norwegian tokens). With Commit 8's sparse `16K` adaptive `S8_K` vocab (Turn-1 post-prefill warm-seed + committed-LRU OOV promotion + optional `64 KiB` snapshot):
+
+| Workload | Pre-Commit-8 (32K Q4) | Commit 8 Adaptive 16K S8_K | Delta |
+| --- | ---: | ---: | ---: |
+| **Chinese `T=0`** (Turn 1 → Turn 2 → Snapshot Turn 1) | `21.68` / `28.05` / `21.68` | **`23.85`** / **`29.29`** / **`28.94`** | **`+10.0%`** / `+4.4%` / **`+33.5%`** |
+| **Chinese `T=1.0, K=64`** (Turn 1 → Turn 2) | `20.52` / `24.33` | **`23.70`** / **`32.42`** | **`+15.5%`** / **`+33.3%`** |
+| **Norwegian `T=0`** (Turn 2) | `24.78` | **`29.66`** | **`+19.7%`** |
+| **Norwegian `T=1.0, K=64`** (Turn 1 → Turn 2) | `20.98` / `24.38` | **`21.69`** / **`27.48`** | `+3.4%` / **`+12.7%`** |
+
+#### C. Phase-Dependent Temperature Switching (`T=1.0 / 0.3 / 0.7`, Commit 10)
+
+Empirical 156-run study (`29.0 W / 72–73°C` steady STAPM) establishing why `<think>` stays at `T=1.0` (only `T=1.0` passed `4/4` math logic without arithmetic traps or `8×–10×` overthinking blowups, and `presence_penalty=1.5` incurred a `-11.4% to -15.7%` MTP draft-target rejection tax) while dropping to `T=0.3` outside `<think>` accelerates every post-`</think>` phase with `100%` pass rate and `0` loops/CJK drift:
+
+| Phase / Mode | Active Sampling (`DECODE`) | Measured Throughput (`29 W` STAPM ABBA) | Gain vs Uniform `T=1.0` |
+| --- | --- | ---: | ---: |
+| **`<think>...</think>`** | `temp=1.0, top_p=0.95, top_k=20` | Baseline (`4/4` exact math, `0` overthinking) | Preserves CoT quality |
+| **`<tool_call>` (`edit` / `write`)** | `post_temp=0.3` | `49.62 → 52.36` *(edit)* · `45.30 → 52.00` *(p=0.80)* · `37.81 → 39.14` *(write)* | **`+3.5%` to `+14.8%`** (`12/12` valid) |
+| **Post-`</think>` Final Code** | `post_temp=0.3` | `70.85 → 90.91` *(sketch)* · `62.56 → 68.90` *(600-tok, `12/12` unit PASS)* | **`+10.1%` to `+28.3%`** |
+| **Post-`</think>` Final Prose** | `post_temp=0.3` | `27.04 → 29.16` (`E[acc] 1.79 → 2.01`, `rep8=0.000`) | **`+7.8%`** |
+| **Weighted 13-Turn `chardx` Mix** | `1.0` in-think / `0.3` post-think | `35.16 →` **`37.74 tok/s`** *(post-`</think>` only: `+8.4–8.8%`)* | **`+7.4%` E2E** |
+| **Non-Thinking (`effort=off`)** | `temp=0.7, top_p=0.80, top_k=20` | Matches official Qwen4 non-thinking card; `DynamicMtpPolicy` auto-adapts | Zero manual flags |
 
 ---
 
@@ -184,45 +216,44 @@ All non-power-of-2 cliffs present prior to `eff266f`/`54c4397` (such as `N=15` a
 
 ---
 
-## 4. Quiet `Performance` Fixture Scorecard (`bench_qwen4.py`, `54c4397`)
+## 4. Quiet `Performance` Fixture Scorecard (`bench_qwen4.py`)
 
-### `plain` (`1×20K`, AQL graph replay)
+### `plain` (`1×8K`/`1×20K`, AQL graph replay)
 
 | Case | Prompt Tokens | Prefill (tok/s) | TTFT | Decode (tok/s) |
 | --- | ---: | ---: | ---: | ---: |
-| `short_code` | 72 | **`325.5`** | **`0.22 s`** | **`21.94`** |
-| `short_math` | 71 | **`334.1`** | **`0.22 s`** | **`21.76`** |
-| `code_edit` | 1,172 | **`732.5`** | **`1.60 s`** | **`22.35`** |
-| `prefill_1k` | 1,024 | **`821.2`** | **`1.25 s`** | **`22.08`** |
-| `prefill_4k` | 4,096 | **`826.1`** | **`4.96 s`** | `21.64` |
-| `cached_turn2` | `231` (+`4,108` reused) | **`485.1`** | **`0.48 s`** | `21.42` |
-| `prefill_16k` | 16,384 | **`720.6`** | **`22.74 s`** | `21.31` |
+| `short_code` | 72 | **`325.5`** | **`0.22 s`** | **`22.5–22.6`** |
+| `short_math` | 71 | **`334.1`** | **`0.22 s`** | **`22.5–22.6`** |
+| `code_edit` | 1,172 | **`732.5`** | **`1.60 s`** | **`22.5–22.7`** |
+| `prefill_1k` | 1,024 | **`821.2`** | **`1.25 s`** | **`22.1`** |
+| `prefill_4k` | 4,096 | **`826.1–866.9`** | **`4.7–4.96 s`** | `21.7` |
+| `cached_turn2` | `231` (+`4,108` reused) | **`485.1`** | **`0.48 s`** | `21.6` |
+| `prefill_16k` | 16,384 | **`720.6`** | **`22.74 s`** | `21.3` |
 
-### `mtp` Greedy Fixtures (`1×8K`, `N >= 5` BF16 WMMA MoE + barrier-free AQL dispatch + 32K Q4 head + pooled GPU sampler, opt-in Sec 2 head via `--mtp-screen`)
+### `mtp` Controlled 4-Arm A/B (`1×8K`, Commit 3) & Current Bare `--mtp` (`1×32K`, Commits 8–9)
 
-| Case | `M=6` (`--spec 3 --mtp-conf 0.50 --lookup 4 --lookup-max-t 6`) | `M=8` (`--spec 3 --mtp-conf 0.50 --lookup 4 --lookup-max-t 8`) | `M=8` (`--spec 2 --lookup 4 --lookup-max-t 8`) |
-| --- | ---: | ---: | ---: |
-| `short_code` | `29.39 tok/s` *(T=1.0: `33.06`)* | `27.71 tok/s` *(T=1.0: `32.38`)* | **`36.13 tok/s`** |
-| `short_math` | **`41.88 tok/s`** | `34.91 tok/s` | `36.50 tok/s` |
-| `code_edit` | **`64.41 tok/s`** | **`73.25 tok/s`** | **`72.04 tok/s`** |
-| `prefill_1k` | **`34.19 tok/s`** | `32.18 tok/s` | `32.19 tok/s` |
-| `prefill_4k` | **`38.38 tok/s`** | `36.46 tok/s` | `36.75 tok/s` |
-| `cached_turn2` | **`24.66 tok/s`** (`pp=486 tok/s`, `0.48 s`) | `22.18 tok/s` | `24.22 tok/s` (`pp=481 tok/s`) |
+| Configuration | `short_code` | `short_math` | `code_edit` | `prefill_4k` | **Agg / Geomean** | Pool / Peak OS RAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Historical static MTP3 (`1×8K`, `T=0`, Commit 2) | `37.93` | `41.82` | `78.73` | `35.97` | `41.98 / 40.71` | `14,806M / 14.63 GiB` |
+| Dynamic linear (`1×8K`, `T=0`, Commit 3) | `39.79` | `44.53` | `116.98` | `44.13` | `45.51 / 46.61` | `14,809M / 14.64 GiB` |
+| Opt-in `--mtp-tree` (`1×8K`, `T=0`, Commit 8) | **`41.34`** | `43.03` | **`119.59`** | `44.71` | `46.19 / 47.46` | **`14,611M / 14.41 GiB`** |
+| **Current bare `--mtp` (`1×32K`, `T=0`, C8 PPT / C9 STAPM)** | `36.00–40.43` | `40.44` | **`115.48–122.47`** | **`53.57`** | **`46.84–49.17 / 50.56–54.78`** | **`14,932M / 14.75 GiB`** |
+| **Current bare `--mtp` (`1×32K`, `T=1.0 K=20/64`, C8/C9)** | **`39.49–42.08`** | `35.60–36.92` | **`100.74–101.05`** | `27.29–31.58` | **`45.89–46.85 / 45.08–46.51`** | **`14,932M / 14.75 GiB`** |
 
-*(Note: in default fast-form `STRATA_HALO_Q4=2` mode, `N >= 2` grouped Q8_1 / BF16 WMMA MoE uses a slightly different reduction order than `N=1`, causing occasional 1-ULP tie breaks on near-tied greedy logits; lossless speculative rejection sampling holds under all temperatures, and `STRATA_EXACT=1` enforces strict bit-identity.)*
+*(Note: in default fast-form `STRATA_HALO_Q4=2` mode, `N >= 2` grouped Q8_1 / BF16 WMMA MoE uses a slightly different reduction order than `N=1`, causing occasional 1-ULP tie breaks on near-tied greedy logits; lossless zero-spill GPU radix rejection sampling holds under all temperatures, and `STRATA_HALO_Q4_EXACT=1` / `STRATA_EXACT=1` enforces strict bit-identity across plain, linear MTP, and `--mtp-tree`.)*
 
 ---
 
 ## 5. Accuracy & Live `chardx` E2E Verification
 
 - **Teacher-forced logits (`bench/e2e/tf_jobs.jsonl`, 192 positions across `code_edit`, `prefill_1k`, `prefill_4k`, `--chunk 1024 --kv int8`):**
-  - `avg_nll = 3.7541`, perplexity `42.70`, **`mean_kl = 0.1879`** (`-23.4%` vs `37f701f`), `max_kl = 8.085`, **`top1_match = 88.02%`**, `any_nan = false`.
-  - Non-power-of-2 chunk check (`--chunk 263`): `avg_nll = 3.6593`, `mean_kl = 0.2487`, `top1_match = 89.58%`, `any_nan = false`.
-  - `STRATA_KFD_CONCURRENT=1` vs `STRATA_KFD_CONCURRENT=0`: **100% bit-identical** across all 192 teacher-forced positions.
-- **Live `chardx`-on-KFD E2E (`chardx daemon` + `qwen4-engine --serve`):**
-  - Idle daemon footprint: `12.5–13.2 MiB` RSS / `8.1–9.4 MiB` PSS (`1.84 MiB` anon PSS, lazy tokenizer).
-  - Lease load + `/v1/engine/progress` SSE: `10.2–10.3 s` wall, 100% monotonic `0 -> 14,947,901,440 B` (peak `1.70 GiB/s`, stages `idle → init → trunk → engine → experts → mtp → ready`), live engine RAM `14.60 GiB`.
-  - Multi-turn coding-agent tasks (`Task 1`: 8-turn 37K-context repo summary, `Task 2`: 5-turn Nix file read/edit/verify at `T=1.0, top_p=0.95, top_k=20`) completed cleanly end-to-end with `POST /v1/engine/unload` immediately reclaiming `+14.77 GiB`.
+  - `avg_nll = 3.7541–3.7556`, perplexity `42.70–42.76`, **`mean_kl = 0.1879–0.2025`**, **`top1_match = 88.02–88.54%`**, `any_nan = false`.
+  - **Bit-exact refactor parity:** Commit 5 (`ALIAS=1` vs `ALIAS=0`) and Commit 9 (`d8a2f7b` vs `480e983`) are **192/192 top-1 bit-identical** (`mean_kl = 0.0`, `max_kl = 0.0`, `R39 max_abs_diff = 0.00000000`, `any_nan = false`).
+  - `STRATA_KFD_CONCURRENT=1` vs `STRATA_KFD_CONCURRENT=0` and `MOE_HYB=1` vs `0` (`chunk=8`): **100% bit-identical** (`mean_kl = 0.0`).
+- **Live phase-dependent `--serve` & `chardx` E2E (`Q4_TRAP_HOST_ALLOC=1`, `gpu_u=0 host_u=0`):**
+  - Idle `chardx` daemon footprint: `12.5–13.2 MiB` RSS / `8.1–9.4 MiB` PSS (`1.84 MiB` anon PSS, lazy tokenizer).
+  - Cold load + `/v1/engine/progress` SSE: **`~6.1 s`** wall (zero 16.1% stall; `94` monotonic updates across `idle → init → trunk → engine → experts → mtp → ready`), live engine RAM **`14.75 GiB`** at 32K default ctx, with `POST /v1/engine/unload` immediately reclaiming **`~14.75 GiB`**.
+  - Commit 10 live `--mtp --serve` smoke: `T=1.0 → 0.3` phase transition (`</think>` mid-run, `41.92 tok/s`), `T=1.0 → 0.0` `32/32` bit-identical to greedy post-window, non-MTP `spec=0` `28/28` exact in-think + `20/20` bit-identical greedy post-`</think>`, and non-thinking `T=0.7 / top_p=0.80` (`28.17 tok/s`), all with `untracked_allocs=0 host_untracked_allocs=0`.
 
 ---
 
@@ -230,8 +261,9 @@ All non-power-of-2 cliffs present prior to `eff266f`/`54c4397` (such as `N=15` a
 
 ```bash
 ctest --test-dir build/engine --output-on-failure
-./build/engine/qwen4-engine --mtp-q4-selftest
-python3 engine/tests/harness_roundtrip_test.py --pool-mib 24576
+Q4_TRAP_HOST_ALLOC=1 ./build/engine/qwen4-engine --mtp-q4-selftest
+Q4_TRAP_HOST_ALLOC=1 ./build/engine/qwen4-engine --model /path/to/Compact-v3.strata --ple-gguf /path/to/PLE-Q4.gguf --tree-selftest
+Q4_TRAP_HOST_ALLOC=1 python3 engine/tests/harness_roundtrip_test.py --snap-dir /tmp
 python3 bench/e2e/bench_qwen4.py --help
 ```
 
@@ -247,9 +279,19 @@ Prior phase measurements and pre-KFD ROCm baselines are not retained in the work
 | `923b452` | Per-process `smaps_rollup`, `fdinfo` DRM, and `MEM_STATS` benchmark profiler |
 | `6b46835` | `LOAD_PROGRESS` IPC and R1/R2 zero-perf-loss `StaticPool` RAM reduction |
 | `f94bd3a` / `68607fa` / `3e39aff` | Direct `/dev/kfd` + HSA AQL zero-ROCm runtime, `Q4_USE_KFD=ON` default + IRQ wait + zero-ROCm Nix closure, lazy queues + `B=2..16` parameterized AQL replay |
-| `b3ecea5` | `N=7..8` verify cliff fix, opt-in Section 2 screen head + LUT (`--mtp-screen` / `STRATA_HALO_Q4_SCREEN=1`), sampled `win_ple_split`, pooled GPU spec sampler, `B=2` grouped MoE & `batch_ple_split` |
+| `b3ecea5` | `N=7..8` verify cliff fix, opt-in Section 2 screen head + LUT (`--mtp-screen`), sampled `win_ple_split`, pooled GPU spec sampler, `B=2` grouped MoE & `batch_ple_split` |
 | `898c6b8` | C1/C2 dead-code/spill-kernel pruning (`-3,761` LOC, `-49.4%` fatbin), `Q4RuntimeConfig` consolidation, and R3 cross-module unified transient scratch |
 | `37f701f` | Zero-ROCm Nix HIP compiler ID probe (`-no-hip-rt`) |
-| `7f35f3c` | Trace-driven empirical MTP & `B=1`/`B=2` study and quiet `Performance` plots (pre-cached-prefill & pre-concurrent-AQL baseline) |
+| `7f35f3c` | Trace-driven empirical MTP & `B=1`/`B=2` study and quiet `Performance` plots |
 | `eff266f` | Small/non-power-of-2 cached prefill cliff elimination (`2.0×` at `N=15/63`), `N >= 5` BF16 WMMA MoE + fused `moe_merge_inject_bf16`, `N >= 9` partial-chunk `y16` GDN & head+tail dense slicing, `N = 2..16` union attention |
-| `54c4397` | Barrier-free KFD AQL concurrent dispatch (`BARRIER=0`, `q4kfd::ConcurrentScope`) for MoE codecs/buckets, GDN/QSA projections, and 30× GDN verify commits, plus `N = 9..16` verify dense reuse |
+| `54c4397` | Barrier-free KFD AQL concurrent dispatch (`BARRIER=0`, `q4kfd::ConcurrentScope`) for MoE codecs/buckets, GDN/QSA projections, and 30× GDN verify commits |
+| `d551870` *(C1)* | Eliminate 16.1% load stall (`6.4–12.5 s → 0.52 s`; cold load `5.2–6.1 s`) via non-coherent GTT experts, `2×32 MiB` async GPU blit, and persistent `DirectIoThreadPool` |
+| `9982c20` *(C2)* | `M=1..16` verify bandwidth optimization (P1–P3, P5–P7): `STRATA_Q4_WMMA_MIN_N=5`, hybrid persistent routed MoE, small-N HC & `xr_i8` reuse, `c64` GDN verify (`N=8` `74.8 ms`, `4K N=8` `81.7 ms`) |
+| `eb59d66` *(C3)* | Dynamic cost-benefit MTP (`M<=16`), opt-in branching tree verify (`--mtp-tree`), `TierC` `ExpertCostModel` (Section 2 `embed_lookahead_L0_L5_s8k`), P4 PLE prefetch, `--tree-selftest` |
+| `fd80538` *(C4)* | RecoverSSM Cached-`u_t` single-pass GDN commit (`-3.8 MiB`, `N=6/8/16`: `68.4 / 74.1 / 93.9 ms`) |
+| `480e983` *(C5)* | Zero-perf-cost scratch aliasing (`F1–F8`, `-126..130 MiB` pool) & transient peak streaming (`T1–T5`: Vision host peak `883 → 41 MiB`, MTP Sec4 `-492 MiB`, `SnapGuard`) |
+| `58da849` *(C6)* | Zero post-`READY` host heap allocs (`FixedVec`/`FixedRing`, zero-copy IPC, persistent snapshot workers) + global `operator new` guard (`host_untracked_allocs=0`, `Q4_TRAP_HOST_ALLOC=1`) |
+| `fa95556` *(C7)* | Engine-dictated defaults (`--kv int8`, `--pool-mib 18432`, `--max-ctx 32768`, `--chunk 1024`, bare `--mtp` -> dynamic linear + `--lookup 4`) & removal of legacy `--spec`/`--mtp-conf`/`--lookup-max-t`/18 stub flags (`-905` LOC) |
+| `ee02367` *(C8)* | Adaptive `16K` sparse `S8_K` draft vocab (`0 MiB` head copy, `-65 MiB` pool, `--mtp-vocab-file`, Chinese `+33.5%` / Norwegian `+19.7%`), target `lm_head` `N=5..7` GEMV, zero-spill O(1)-in-`K` radix GPU sampler |
+| `d8a2f7b` *(C9)* | Lossless occupancy/spill fixes & dead/EXACT-only kernel pruning (`-1,358` LOC, `3.97 MiB` binary, `1,075 KiB` `.hip_fatbin`, `672` kernels, `4` spills engine-wide, LDS-cached `block_topk_lds_kernel`) |
+| `c8e9f8a` *(C10)* | Phase-dependent `DECODE` temperature FSM (`post_temp`, `think_start_id`, `think_end_id`, `in_think`) & automatic temperature-optimal `DynamicMtpPolicy` (`VerifyCostModel` C8 terms, smooth `T^1.5` `DraftCalibrator`) |

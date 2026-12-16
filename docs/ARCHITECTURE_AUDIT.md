@@ -1,6 +1,6 @@
 # Qwen4-Engine Architecture, Optimization & Custom-Checkpoint Audit
 
-> **Status:** The dead-code cleanups, `Q4RuntimeConfig` consolidation, zero-untracked `StaticPool` unified scratch, Section 2 screen head, `B=2` parameterized AQL replay, and zero-ROCm direct `/dev/kfd` runtime identified below have landed (commits `6b46835`..`898c6b8`). See [BENCHMARK.md](BENCHMARK.md) for current measurements and historical commit pointers; Section 3 below remains the live specification for building ~18–21 GiB custom checkpoints.
+> **Status:** The dead-code/kernel cleanups (`3.97 MiB` binary, `672` kernels, `4` spills), `Q4RuntimeConfig` consolidation, zero-untracked `StaticPool` aliased scratch + post-`READY` host `operator new` guard (`Q4_TRAP_HOST_ALLOC=1`, `untracked_allocs=0 host_untracked_allocs=0`), GTT expert load, dynamic cost-benefit MTP (`M<=16`, opt-in `--mtp-tree`, `TierC` `ExpertCostModel`, adaptive `16K` sparse `S8_K` draft vocab replacing `build_head_q4`, zero-spill radix sampler, phase-dependent temperature), `B=2` parameterized AQL replay, and zero-ROCm direct `/dev/kfd` runtime have all landed (commits `6b46835`..`c8e9f8a`). See [BENCHMARK.md](BENCHMARK.md) for current measurements and historical commit pointers; Section 3 below remains the live specification for building ~18–21 GiB custom checkpoints.
 
 Target hardware: **ThinkPad P14s AMD Gen 5** — Ryzen 7 PRO 8840HS / Radeon 780M (`gfx1103`, 12 CUs / 6 WGPs, Wave32, 64 KiB LDS/CU, 2 MiB L2, 80.0 GB/s DDR5-5600 UMA, 24 GiB hard `StaticPool`, `untracked_allocs=0`).
 Baseline model: `Qwen4-35B-A3B-Compact-v3.strata` (15.26 GB, 40 layers: 30 GDN + 10 QSA, 256 experts top-8, PLE at layer 2 / `il=1`).
@@ -81,10 +81,10 @@ These files/blocks are 100% dead on `gfx1103` HIP but still referenced by `#incl
 |---|---:|---|
 | Dense trunk (`embed_tokens` on disk, BF16 gates) | ~2.19 | Offloading 520 MiB `embed_tokens` via O_DIRECT LRU is mandatory |
 | Routed experts (Section 4, ~4.35 bpw avg) | ~17.76 | 100% in `WeightsNonCoherent` (79.3 GB/s) |
-| Engine activation & MoE scratch (`--chunk 1024`) | ~0.45 | Do **not** auto-bump to `CHUNK4K` on 18–21 GiB packs |
-| Mixers (1 slot, 8K INT8 KV + 30 BF16 GDN states) | ~0.35 | Paged KV sized via `compute_kv_budget_bytes()` |
-| MTP drafter (Q8 trunk + 256M exp + 18M screen + scratch) | ~0.75 | Sized via `q4_mtp_reserve_mib_uma()` |
-| **Total Resident Peak** | **~21.50** | **~2.50 GiB headroom** for longer KV or 1.0 GiB transient Vision |
+| Engine activation & MoE scratch (`--chunk 1024`) | ~0.20 | Aliased `StaticPool` transient scratch (`193–203 MiB`); do **not** auto-bump to `CHUNK4K` on 18–21 GiB packs |
+| Mixers (1 slot, 8K INT8 KV + 30 BF16 GDN states) | ~0.20 | Paged KV sized via `compute_kv_budget_bytes()` + Cached-`u_t` GDN |
+| MTP drafter (Q8 trunk + 256M exp + adaptive 16K S8_K vocab + scratch) | ~0.38 | `0 MiB` head copy (`k_s8f_q8_halo_idx`); sized via `q4_mtp_reserve_mib_uma()` |
+| **Total Resident Peak** | **~20.73** | **~3.27 GiB headroom** for longer KV (32K+) or transient Vision (`0 MiB` extra GPU scratch for `S<=4096`) |
 
 ### 3.2 Critical Pool Fixes (Landed / Coordinated in Phase 5)
 
@@ -108,7 +108,7 @@ When authoring or loading a custom `.strata` checkpoint (~4.0–4.5 bpw), verify
   - [ ] **Trap**: If using a custom E8P codebook in Section 1 `sq.e8p_tables`, ensure `q4_model.cu` loads it via `gpu::moe_set_e8p_table()` (otherwise `q4_moe.cu:1434` falls back to default `build_e8p_codebook()`).
 - **Dense Trunk Codecs (`q4_model.{hpp,cu}`, `q4_engine.cu`, `q4_mtp.cu`)**:
   - [ ] `embed_tokens` must remain `S8_K` (262 B/sb hardcoded in `q4_model.cu:253,285`, `q4_engine.cu:377`, `q4_mtp.cu:1097`).
-  - [ ] `lm_head`: keep `S8_K` for MTP `build_head_q4` (`q4_mtp.cu:1356`), or provide Section 2 `dfly_screen_head_s4k`.
+  - [ ] `lm_head`: keep `S8_K` for default adaptive `16K` sparse-indexed `k_s8f_q8_halo_idx` MTP drafting (`0 MiB` head copy), or provide Section 2 `dfly_screen_head_s4k` for opt-in `--mtp-screen`.
   - [ ] Other dense matrices (`q/k/v/o`, `ix_qk`, `qkv/z/out`, `sh_gate/up/down`): `S4_K`/`S5_K`/`S6_K`/`S8_K` supported via `dense_gemm` (prefill) and `gemv_skf_q8_halo` (decode/verify). Ensure `q4_engine.cu:794` guards `sh_gate.code == 8 && sh_up.code == 8` before calling `gemv2_swiglu_s8` (prevents silent corruption on non-`S8_K` shared experts).
   - [ ] HC weights (`hc_attn`, `hc_mlp`, `mixer`): keep `S8_K` to stay on fused `hc_read_fused_fn_q8` / `hc_read_prefill_halo` / `k_halo_s8_rows_tok` (non-`S8_K` falls back safely to unfused 9-kernel path).
 - **Section 1 Telemetry & Section 2 Auxiliaries (`q4_tier.cpp`, `q4_main.cpp`)**:

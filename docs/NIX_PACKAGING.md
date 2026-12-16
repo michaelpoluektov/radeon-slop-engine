@@ -7,8 +7,8 @@ This repository provides a standalone Nix flake targeting `x86_64-linux` on `nix
 - [`flake.nix`](../flake.nix): Exposes `packages.x86_64-linux.{qwen4-engine, default}`, `devShells.x86_64-linux.default`, `overlays.default`, `nixosModules.{qwen4-engine, default}`, and `formatter.x86_64-linux` (`nixfmt`).
 - [`nix/package.nix`](../nix/package.nix): `callPackage`-compatible derivation for `qwen4-engine`.
   - Uses `lib.fileset.toSource` scoped strictly to `engine/{CMakeLists.txt,include,src,tests,third_party}` so multi-GB `models/`, `refs/`, `build/`, and benchmark outputs are never copied into `/nix/store`.
-  - **Zero-ROCm runtime closure (`useKfd = true`, default):** Assembles a build-time-only AOT HIP toolchain (`hipHeaders` copying only `include/hip` + `share/hip/version`, `rocmPackages.rocm-device-libs` bitcode, `rocmPackages.llvm.{clang,lld,llvm}`). The runtime closure contains **only** `zstd`, `glibc`, `libstdc++`, and `libgcc_s` (strictly 5 `DT_NEEDED` libraries: `libzstd.so.1`, `libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6`; zero `libamdhip64`, `libhsa-runtime64`, `libamd_comgr`, `libLLVM`, `libX11`, or `libGL`).
-  - Runs the CPU unit-test suite via `ctestCheckHook` (excluding `q4_mem_pool_test` and `q4_kfd_replay_test`, which require `/dev/kfd` unavailable inside the pure Nix sandbox), plus an `installCheckPhase` verifying `--version`, `--features`, and `readelf -d` absence of ROCm/X11/GL runtime libraries.
+  - **Zero-ROCm runtime closure (`useKfd = true`, default):** Assembles a build-time-only AOT HIP toolchain (`hipHeaders` copying only `include/hip` + `share/hip/version`, `rocmPackages.rocm-device-libs` bitcode, `rocmPackages.llvm.{clang,lld,llvm}`). The resulting `3.97 MiB` binary (`672` GPU kernels, `1,075 KiB` `.hip_fatbin`) contains **only** `zstd`, `glibc`, `libstdc++`, and `libgcc_s` in its runtime closure (strictly 5 `DT_NEEDED` libraries: `libzstd.so.1`, `libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6`; zero `libamdhip64`, `libhsa-runtime64`, `libamd_comgr`, `libLLVM`, `libX11`, or `libGL`).
+  - Runs the 7 CPU unit tests via `ctestCheckHook` (out of 9 total `ctest` tests, excluding the 2 `gpu`-labeled tests `q4_mem_pool_test` and `q4_kfd_replay_test`, which require `/dev/kfd` unavailable inside the pure Nix sandbox), plus an `installCheckPhase` verifying `--version`, `--features`, and `readelf -d` absence of ROCm/X11/GL runtime libraries.
   - Optional legacy ROCm fallback remains available via `.override { useKfd = false; }`.
 - [`nix/module.nix`](../nix/module.nix): Optional NixOS module (`services.qwen4-engine`, disabled by default) with systemd slice/memory-policy hooks (`memoryMax`, `memoryHigh`, `memoryLow`, `limitMemlock`, `oomScoreAdjust`) and `render`/`video` supplementary groups.
 - [`nix/devshell.nix`](../nix/devshell.nix): Development shell with `cmake`, `ninja`, `ccache`, build-time AOT HIP toolchain (`hipHeaders` + `rocm-device-libs` + Clang/LLD), `zstd`, `python3`, `amdgpu_top`, `fio`, `gdb`, and `nixfmt`.
@@ -124,11 +124,13 @@ Host prerequisites for ThinkPad P14s AMD Gen 5:
     visionPath = "/var/lib/qwen4-engine/Qwen4-35B-A3B-Vision.strata";
 
     # Runtime flags (poolMib, kvFormat, maxContext, chunkSize, pleIo, embedIo,
-    # mtpTree, mtpMaxN, mtpExpertModel, mtpScreen, lookup) all default to `null`,
-    # letting `qwen4-engine` dictate its own defaults (18432 MiB pool, int8 KV,
-    # 32768 ctx, 1024 chunk, direct PLE, disk embed_tokens, dynamic linear MTP +
-    # lookup=4 when mtpPath is set). Only set them if you want to override a default,
-    # e.g. `poolMib = 22528;` if lowering BIOS UMA carveout to 512 MiB or using a larger checkpoint.
+    # parallelSlots, mtpTree, mtpMaxN, mtpExpertModel, mtpScreen, lookup) all default
+    # to `null`, letting `qwen4-engine` dictate its own defaults (18432 MiB pool,
+    # int8 KV, 32768 ctx, 1024 chunk, direct PLE, disk embed_tokens, dynamic linear
+    # MTP M<=16 + adaptive 16K sparse S8_K draft vocab + TierC ExpertCostModel +
+    # lookup=4 when mtpPath is set). Legacy static flags (--spec, --mtp-conf,
+    # --lookup-max-t) have been removed. Only set overrides when needed, e.g.
+    # `poolMib = 22528;` or `extraArgs = [ "--mtp-vocab-file" "/var/cache/qwen4-engine/mtp_vocab.bin" ];`.
 
     # Run as dedicated system user (automatically added to render & video),
     # or reuse an existing account with `user = "michael"; group = "users"; createUser = false;`.

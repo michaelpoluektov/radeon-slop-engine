@@ -12,7 +12,7 @@ The C++ inference engine (`qwen4-engine --serve`) owns **no HTTP server, no toke
    * QSA KV cache is managed in **64-token macro-pages** (10 sparse-attention layers × 64 tokens ≈ **660 KiB/page** in INT8, **510 KiB** in K8V4, **360 KiB** in Q4_0) plus QSA indexer pooled keys (`80 KiB/page`).
    * Earlier KV macro-pages are immutable -> multi-turn persistence only **appends** new pages `[from_page, cur_page)`.
    * GDN recurrent state (30 linear layers) + conv1d history + PLE conv history is **~33 MiB** (BF16) or **~63 MiB** (FP32) per snapshot -> **~10–18 ms** via 4-thread `O_DIRECT` on NVMe (see [HARDWARE.md](HARDWARE.md)).
-4. **Zero untracked allocations:** Every command executes strictly within the sealed `StaticPool` (`untracked_allocs=0`); if a slot needs more KV pages than are free, the engine returns `ERR OOM_KV_PAGES ...` cleanly so the harness can evict another slot or compact — never crash or trigger OS OOM.
+4. **Zero untracked GPU & host allocations:** Every post-`READY` command executes strictly within the sealed `StaticPool` and pre-reserved host buffers (`untracked_allocs=0 host_untracked_allocs=0`; a global `operator new`/`delete` guard is armed right before `READY` and can abort/log on any unexpected host heap allocation via `Q4_TRAP_HOST_ALLOC=1|log`). If a slot needs more KV pages than are free, the engine returns `ERR OOM_KV_PAGES ...` cleanly so the harness can evict another slot or compact — never crash or trigger OS OOM.
 
 ---
 
@@ -29,9 +29,9 @@ LOAD_PROGRESS <stage> <done_bytes> <total_bytes>
   1. `init` (`0`) — startup before trunk load
   2. `trunk` (`0 .. trunk_bytes`) — streamed updates during Section 1 dense trunk load
   3. `engine` (`trunk_bytes`) — `Q4Engine::init` (KV/mixers/scratch pool allocation & optional Vision metadata)
-  4. `experts` (`trunk_bytes .. trunk_bytes + expert_bytes`) — streamed updates during 4T `O_DIRECT` Section 4 routed expert load into `WeightsNonCoherent`
+  4. `experts` (`trunk_bytes .. trunk_bytes + expert_bytes`) — emitted immediately on entry; streamed in `128 MiB` progress ticks via persistent `DirectIoThreadPool` + `2×32 MiB` double-buffered `cudaMemcpyAsync` GPU blit into non-coherent GTT (`WeightsNonCoherent`, eliminating the historical `6–12 s` `USERPTR` compaction stall)
   5. `pack` *(optional, only if host S8 packing is enabled)*
-  6. `mtp` (`trunk_bytes + expert_bytes .. total_bytes`) — MTP drafter & Section 2 frequency-sorted screen head load (when `--mtp` is passed)
+  6. `mtp` (`trunk_bytes + expert_bytes .. total_bytes`) — MTP drafter (`<=16 MiB` chunked Sec4 streaming) & adaptive `16K` sparse `S8_K` draft vocab (`0 MiB` head copy; optional Section 2 screen head when `--mtp-screen` is passed)
 
 Once all weights and arenas are initialized and sealed, the engine emits its capability banner and ready marker on stdout:
 
@@ -66,7 +66,7 @@ READY <max_ctx> stop
 ### C. Memory Pool Telemetry & Control
 | Command (Harness → Engine) | Responses (Engine → Harness) | Semantics |
 | --- | --- | --- |
-| `MEM_STATS` | `MEM total_mib=... used_mib=... weights_mib=... kv_used_pages=... kv_free_pages=... gdn_mib=... scratch_mib=... vision_mib=0 untracked_allocs=0` | Exact byte-level accounting of every sub-arena inside the bounded pool. |
+| `MEM_STATS` | `MEM total_mib=... used_mib=... weights_mib=... kv_used_pages=... kv_free_pages=... gdn_mib=... scratch_mib=... vision_mib=0 untracked_allocs=0 host_untracked_allocs=0` | Exact byte-level accounting of every sub-arena inside the bounded pool, plus post-`READY` GPU (`untracked_allocs`) and host (`host_untracked_allocs`) allocation counters. |
 | `VISION_STATUS` | `VISION loaded=0|1 bytes=...` | Confirms Vision weights occupy 0 bytes while idle. |
 
 ---
@@ -81,7 +81,7 @@ READY <max_ctx> stop
    Harness -> PREFILL 0 <new_user_turn_tokens>     (only new tokens!)
    Harness -> GDN_SAVE 0 /cache/threadA.turn5.gdn  (~10-18 ms, user-turn checkpoint)
    Harness -> KV_SAVE 0 /cache/threadA.kv from_page=512  (append only new pages!)
-   Harness -> DECODE 0 2048 temp=1.0 top_p=0.95 top_k=20 spec=1
+   Harness -> DECODE 0 2048 temp=1.0 top_p=0.95 top_k=20 spec=1 post_temp=0.3 think_start_id=248068 think_end_id=248069 in_think=1
 
 2. Thread A goes idle while Thread B + C run:
    Harness -> KV_SAVE 0 /cache/threadA.kv from_page=...
