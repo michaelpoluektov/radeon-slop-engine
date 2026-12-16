@@ -132,7 +132,8 @@ public:
     bool step_single_and_seed_dev(const float* d_R, const int* d_tok_in, int pos0,
                                   int& next_tok_out, DraftTopK& next_root_out, std::string& err);
     // Capture-only pre-capture of hot MTP frontier & refresh graphs under KFD (zero GPU execution, zero KV mutation).
-    bool precapture_graphs(const Q4Engine::SpecDev& sd, const int* ns, int count, bool include_tree_batch, std::string& err);
+    bool precapture_graphs(const Q4Engine::SpecDev& sd, const int* ns, int count, bool include_tree_batch, std::string& err,
+                           const Q4Engine::TreeDev* td = nullptr);
     // Built-in MTP drafting micro-benchmark (seed_root, frontier b=1..4, refresh_linear N=2,4,6,8, refresh_tree N=4,6,8).
     bool bench_draft(Q4Engine& eng, int reps, std::string& report_out, std::string& err);
 

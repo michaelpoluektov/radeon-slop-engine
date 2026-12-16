@@ -90,7 +90,8 @@ k_gemv_sk_q8_engine(const uint8_t* __restrict__ W, const int32_t* __restrict__ r
     if (row < rows) {
         const int src_row = INDEXED ? row_ids[row] : row;
         const uint8_t* wr = W + static_cast<size_t>(src_row) * nsb * kSbBytes;
-#pragma unroll 1
+        constexpr int kUnr = (NT_TILE == 1) ? 2 : 1;
+#pragma unroll kUnr
         for (int sb = part; sb < nsb; sb += WPR) {
             const uint8_t* sbp = wr + static_cast<size_t>(sb) * kSbBytes;
             const float eff = ld_sb_eff_nt<NT_LOAD>(sbp, g);
@@ -330,7 +331,8 @@ k_gemv2_swiglu_s8_q8_engine(const uint8_t* __restrict__ Wg, const uint8_t* __res
 #pragma unroll
     for (int t = 0; t < NT_TILE; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
 
-#pragma unroll 1
+    constexpr int kUnr = (NT_TILE == 1) ? 2 : 1;
+#pragma unroll kUnr
     for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* bg = wg_r + static_cast<size_t>(sb) * 262;
         const uint8_t* bu = wu_r + static_cast<size_t>(sb) * 262;
@@ -386,7 +388,8 @@ k_gemv2_swiglu_s8_f32_engine(const uint8_t* __restrict__ Wg, const uint8_t* __re
 #pragma unroll
     for (int t = 0; t < NT_TILE; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
 
-#pragma unroll 1
+    constexpr int kUnr = (NT_TILE == 1) ? 2 : 1;
+#pragma unroll kUnr
     for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* bg = wg_r + static_cast<size_t>(sb) * 262;
         const uint8_t* bu = wu_r + static_cast<size_t>(sb) * 262;
@@ -442,6 +445,7 @@ k_moe_dot4_engine(const uint8_t* __restrict__ sec4, const ExpertDescT* __restric
     if (static_cast<int>(blockIdx.x) >= total_work) return;
 
     __shared__ __align__(16) uint32_t s_tab[(C == 1 || C == 7) ? 512 : 1];
+    __shared__ uint16_t s_lo[4][4];
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const uint32_t* tab = nullptr;
     if constexpr (C == 7) {
@@ -473,16 +477,112 @@ k_moe_dot4_engine(const uint8_t* __restrict__ sec4, const ExpertDescT* __restric
 
         const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
 
-        // Process tokens in strips of up to 4: zero SGPR/VGPR spills (<= 58 VGPR -> 16 waves/SIMD!),
-        // single weight pass for cnt <= 4, and L0-resident 2nd pass for cnt in 5..8!
+        // Fast path for single-hit experts (cnt == 1, ~55-75% of verify experts at N=4..8):
+        // scalar accumulators, zero token loop, simultaneous Gate+Up / Row0+Row1 global loads for 2x MLP.
+        if (cnt == 1) {
+            const int p0 = readfirstlane_i32(perm[first]);
+            const int a0_row = readfirstlane_i32(DN ? p0 : (p0 / top_k));
+            const int8_t* x1_row = x1 + static_cast<size_t>(a0_row) * K + l8;
+            const float* xs_row = xs + static_cast<size_t>(a0_row) * ngr + g;
+            if constexpr (FUSED_GU) {
+                const int r_base = rb * 16 + warp * 4;
+                const __half* sxd = reinterpret_cast<const __half*>(slab) + r_base;
+#pragma unroll 1
+                for (int pair = 0; pair < 2; ++pair) {
+                    uint32_t opack = 0;
+#pragma unroll 1
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int ch = pair * 2 + sub;
+                        const int r = r_base + ch;
+                        const uint8_t* wg_p = wbase + static_cast<size_t>(r) * nsb * SBB;
+                        const uint8_t* wu_p = wbase + static_cast<size_t>(I + r) * nsb * SBB;
+                        float g_acc = 0.0f, u_acc = 0.0f;
+                        constexpr int kUnr1 = (C == 4 || C == 8) ? 2 : 1;
+#pragma unroll kUnr1
+                        for (int sb = 0; sb < nsb; ++sb) {
+                            const uint8_t* bg = wg_p + static_cast<size_t>(sb) * SBB;
+                            const uint8_t* bu = wu_p + static_cast<size_t>(sb) * SBB;
+                            const uint64_t hg = ld_u64_a2<false>(bg);
+                            const uint64_t hu = ld_u64_a2<false>(bu);
+                            const float eg = sb_hdr_eff(hg, g, kHsDiv255);
+                            const float eu = sb_hdr_eff(hu, g, kHsDiv255);
+                            uint32_t gw0, gw1, uw0, uw1;
+                            unpack8<C, false>(bg, lane, tab, gw0, gw1);
+                            unpack8<C, false>(bu, lane, tab, uw0, uw1);
+                            const uint2 gwi = i8_decode8<C>(gw0, gw1);
+                            const uint2 uwi = i8_decode8<C>(uw0, uw1);
+                            const int2 x01 = *reinterpret_cast<const int2*>(x1_row + static_cast<size_t>(sb) * 256);
+                            const float isq = xs_row[sb * 4];
+                            int ig = dp4a_i8(static_cast<int>(gwi.x), x01.x, 0);
+                            ig = dp4a_i8(static_cast<int>(gwi.y), x01.y, ig);
+                            int iu = dp4a_i8(static_cast<int>(uwi.x), x01.x, 0);
+                            iu = dp4a_i8(static_cast<int>(uwi.y), x01.y, iu);
+                            g_acc = fmaf(eg * isq, static_cast<float>(ig), g_acc);
+                            u_acc = fmaf(eu * isq, static_cast<float>(iu), u_acc);
+                        }
+                        const float gv = warp_sum_dpp(g_acc);
+                        const float uv = warp_sum_dpp(u_acc);
+                        if (lane == 0) {
+                            const float sv = __half2float(sxd[ch]);
+                            const float inv_sxd = sxd_is_inv ? sv : (1.0f / sv);
+                            const uint32_t bv = static_cast<uint32_t>(f32_to_bf16_rn(pm_silu_fast(gv) * uv * inv_sxd));
+                            if (sub == 0) opack = bv;
+                            else *reinterpret_cast<uint32_t*>(out_b + static_cast<size_t>(p0) * I + r_base + pair * 2) = opack | (bv << 16);
+                        }
+                    }
+                }
+            } else {
+                const int r_base = rb * 32 + warp * 8;
+#pragma unroll 1
+                for (int ch = 0; ch < 4; ++ch) {
+                    const int r0 = r_base + ch * 2;
+                    if (r0 >= rows) break;
+                    const uint8_t* w0_p = wbase + static_cast<size_t>(r0) * nsb * SBB;
+                    const uint8_t* w1_p = wbase + static_cast<size_t>(min(r0 + 1, rows - 1)) * nsb * SBB;
+                    float a0 = 0.0f, a1 = 0.0f;
+                    constexpr int kUnr1 = (C == 4 || C == 8) ? 2 : 1;
+#pragma unroll kUnr1
+                    for (int sb = 0; sb < nsb; ++sb) {
+                        const uint8_t* b0 = w0_p + static_cast<size_t>(sb) * SBB;
+                        const uint8_t* b1 = w1_p + static_cast<size_t>(sb) * SBB;
+                        const uint64_t h0 = ld_u64_a2<false>(b0);
+                        const uint64_t h1 = ld_u64_a2<false>(b1);
+                        const float e0 = sb_hdr_eff(h0, g, kHsDiv255);
+                        const float e1 = sb_hdr_eff(h1, g, kHsDiv255);
+                        uint32_t w00, w01, w10, w11;
+                        unpack8<C, false>(b0, lane, tab, w00, w01);
+                        unpack8<C, false>(b1, lane, tab, w10, w11);
+                        const uint2 wi0 = i8_decode8<C>(w00, w01);
+                        const uint2 wi1 = i8_decode8<C>(w10, w11);
+                        const int2 x01 = *reinterpret_cast<const int2*>(x1_row + static_cast<size_t>(sb) * 256);
+                        const float isq = xs_row[sb * 4];
+                        int i0 = dp4a_i8(static_cast<int>(wi0.x), x01.x, 0);
+                        i0 = dp4a_i8(static_cast<int>(wi0.y), x01.y, i0);
+                        int i1 = dp4a_i8(static_cast<int>(wi1.x), x01.x, 0);
+                        i1 = dp4a_i8(static_cast<int>(wi1.y), x01.y, i1);
+                        a0 = fmaf(e0 * isq, static_cast<float>(i0), a0);
+                        a1 = fmaf(e1 * isq, static_cast<float>(i1), a1);
+                    }
+                    const float v0 = warp_sum_dpp(a0);
+                    const float v1 = warp_sum_dpp(a1);
+                    if (lane == 0) {
+                        *reinterpret_cast<uint32_t*>(out_b + static_cast<size_t>(p0) * rows + r0) = f32x2_to_bf16x2_rn(v0, v1);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Multi-token path (cnt >= 2, strip-mined by 4):
+        // SGPR arow[4] via readfirstlane, LDS s_lo[warp][4], simultaneous Gate+Up / Row0+Row1 loads (1x x1/xs read).
         for (int t0 = 0; t0 < cnt; t0 += 4) {
             const int nt = min(4, cnt - t0);
-            int op[4], arow[4];
+            const int p_first = readfirstlane_i32(perm[first + t0]);
+            int arow[4];
 #pragma unroll
             for (int t = 0; t < 4; ++t) {
-                const int p = (t < nt) ? perm[first + t0 + t] : perm[first + t0];
-                op[t] = p;
-                arow[t] = DN ? p : (p / top_k);
+                const int p = (t < nt) ? readfirstlane_i32(perm[first + t0 + t]) : p_first;
+                arow[t] = readfirstlane_i32(DN ? p : (p / top_k));
             }
 
             if constexpr (FUSED_GU) {
@@ -490,7 +590,6 @@ k_moe_dot4_engine(const uint8_t* __restrict__ sec4, const ExpertDescT* __restric
                 const __half* sxd = reinterpret_cast<const __half*>(slab) + r_base;
 #pragma unroll 1
                 for (int pair = 0; pair < 2; ++pair) {
-                    uint32_t opack[4] = {};
 #pragma unroll 1
                     for (int sub = 0; sub < 2; ++sub) {
                         const int ch = pair * 2 + sub;
@@ -537,17 +636,15 @@ k_moe_dot4_engine(const uint8_t* __restrict__ sec4, const ExpertDescT* __restric
                             const float gv = warp_sum_dpp(g_acc[t]);
                             const float uv = warp_sum_dpp(u_acc[t]);
                             if (lane == 0) {
-                                const uint32_t bv = static_cast<uint32_t>(f32_to_bf16_rn(pm_silu_fast(gv) * uv * inv_sxd));
-                                if (sub == 0) opack[t] = bv;
-                                else opack[t] |= (bv << 16);
+                                const uint16_t bv = f32_to_bf16_rn(pm_silu_fast(gv) * uv * inv_sxd);
+                                if (sub == 0) {
+                                    s_lo[warp][t] = bv;
+                                } else {
+                                    const uint32_t packed = static_cast<uint32_t>(s_lo[warp][t]) | (static_cast<uint32_t>(bv) << 16);
+                                    const int op_t = perm[first + t0 + t];
+                                    *reinterpret_cast<uint32_t*>(out_b + static_cast<size_t>(op_t) * I + r_base + pair * 2) = packed;
+                                }
                             }
-                        }
-                    }
-                    if (lane == 0) {
-#pragma unroll
-                        for (int t = 0; t < 4; ++t) {
-                            if (t >= nt) break;
-                            *reinterpret_cast<uint32_t*>(out_b + static_cast<size_t>(op[t]) * I + r_base + pair * 2) = opack[t];
                         }
                     }
                 }
@@ -594,8 +691,8 @@ k_moe_dot4_engine(const uint8_t* __restrict__ sec4, const ExpertDescT* __restric
                         const float v0 = warp_sum_dpp(a0[t]);
                         const float v1 = warp_sum_dpp(a1[t]);
                         if (lane == 0) {
-                            const uint32_t o1 = f32x2_to_bf16x2_rn(v0, v1);
-                            *reinterpret_cast<uint32_t*>(out_b + static_cast<size_t>(op[t]) * rows + r0) = o1;
+                            const int op_t = perm[first + t0 + t];
+                            *reinterpret_cast<uint32_t*>(out_b + static_cast<size_t>(op_t) * rows + r0) = f32x2_to_bf16x2_rn(v0, v1);
                         }
                     }
                 }

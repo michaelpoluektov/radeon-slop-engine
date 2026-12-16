@@ -95,6 +95,9 @@ int main() {
         // keeps 4096 (it passes the "model + 1.5 GiB" rule too).  The lazy term matters on a card where the stock plan just fits the 4096 chunk: the model size is unknown there (0), the plan steps down.
         const Q4MtpPlan u = q4_mtp_plan(32768, kUltra, 4096, false, 131072, 1, 1000, false, kHaloLazyPerTokenMib);
         CHECK(u.chunk == 4096 && !u.drop_mtp);
+        // 18 GiB UMA StaticPool with Compact-v3 (~14.05 GiB resident excluding disk embed_tokens) keeps default --chunk 2048
+        const Q4MtpPlan p2k = q4_mtp_plan(18432, 14050, 2048, false, 32768, 1, 640, false, 0.0);
+        CHECK(p2k.chunk == 2048 && !p2k.drop_mtp);
         const uint64_t need0 = q4_mtp_resident_mib(4096, 131072, 1), need1 = q4_mtp_resident_mib(4096, 131072, 1, kHaloLazyPerTokenMib);
         CHECK(need1 > need0);
         const uint64_t between = (need0 + need1) / 2;

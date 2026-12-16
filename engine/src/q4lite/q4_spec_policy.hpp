@@ -429,8 +429,11 @@ struct VerifyCostModel {
     float sp_ctx_per_1k_ms = 2.41f;
     float sp_direct_ple_ms = 0.00f;
 
-    // Extra one-time overhead for non-linear tree verify+commit (128-blk GDN + union-KV build + KV scatter commit)
-    float tree_overhead_ms = 2.60f;
+    // Extra overhead for non-linear tree verify+commit (30L 2x-CTA GDN Cached-u_t + 10L QSA k/v save + 2nd kv_append_fmt):
+    // Calibrated against #61 Burst 1 & post-fix bench_tree_window (+4.4/5.2/5.9 ms greedy, +4.9/5.6/6.4 ms sampled at N=4/6/8).
+    float tree_overhead_ms = 2.90f;
+    float tree_overhead_per_tok_ms = 0.38f;
+    float tree_sampled_extra_ms = 0.45f;
 
     // Commit 8 zero-spill GPU radix sampler delta for N>=2 when T>0 (~0.25 ms O(1) in top_k) vs greedy argmax (~0.05 ms)
     float sampled_radix_extra_ms = 0.20f;
@@ -445,7 +448,7 @@ struct VerifyCostModel {
     // Default = Q4_G64 trunk (STRATA_HALO_Q4_MTP_BITS=4) + 24K adaptive S8_K vocab (1.70 ms);
     // call set_adaptive_vocab(M, mtp_bits) or set_screen_head(use_screen, mtp_bits) to specialize.
     float draft_base_ms = 1.70f;          // 1 batched MTP draft call with b = 1 (#61 Q4_G64 + 24K S8_K: 1.702 ms)
-    float draft_extra_branch_ms = 0.38f;  // marginal cost per extra parallel branch in batched MTP(b=2..4)
+    float draft_extra_branch_ms = 0.51f;  // marginal cost per extra parallel branch in batched MTP(b=2..4) (#61: +0.512 ms Q4)
     float refresh_base_ms = 1.70f;        // T_refresh(k) = refresh_base + refresh_per_tok * max(1, k)
     float refresh_per_tok_ms = 0.28f;     // matches #61 Q4 refresh_linear 2.14 / 2.68 / 3.22 / 3.56 ms (N=2..8)
     float round_overhead_ms = 0.65f;      // host scheduling + graph launch + sync
@@ -528,7 +531,7 @@ struct VerifyCostModel {
         const float m_ratio = static_cast<float>(active_rows) / 16384.0f;
         // #61 24K S8_K (m_ratio=1.5): Q8_G64 = 2.011 ms (1.28 + 0.491*1.5 = 2.017), Q4_G64 = 1.702 ms (0.97 + 0.491*1.5 = 1.707).
         draft_base_ms = std::clamp(1.28f + trunk_delta_ms(mtp_bits) + 0.491f * m_ratio, 1.10f, 6.00f);
-        draft_extra_branch_ms = std::clamp(0.24f + 0.09f * m_ratio, 0.25f, 0.70f);
+        draft_extra_branch_ms = std::clamp(0.36f + 0.10f * m_ratio, 0.38f, 0.85f);
         // With n>=2 grouped MTP MoE + dead-row masking, refresh(k) runs 1 active-path body + 1 head_top4(1).
         refresh_base_ms = draft_base_ms;
         refresh_per_tok_ms = 0.28f;
@@ -540,6 +543,12 @@ struct VerifyCostModel {
         n1_sampled_d2h_ms = on ? sampled_radix_extra_ms : 2.50f;
     }
 
+    float predict_tree_overhead_ms(int N, bool is_sampled = false) const noexcept {
+        const int n_clamp = N < 2 ? 2 : (N > 16 ? 16 : N);
+        return tree_overhead_ms + tree_overhead_per_tok_ms * static_cast<float>(n_clamp) +
+               (is_sampled ? tree_sampled_extra_ms : 0.0f);
+    }
+
     float predict_verify_ms_unscaled(int N, float E_unique_total, int ctx_pos,
                                      bool is_branching = false, bool is_sampled = false) const noexcept {
         const float L_k = std::min(static_cast<float>(std::max(0, ctx_pos)), ctx_cap_tokens) * 0.001f;
@@ -549,7 +558,7 @@ struct VerifyCostModel {
         const int n_clamp = N > 16 ? 16 : N;
         const float E = std::max(0.0f, E_unique_total);
         const float ple_extra = direct_ple ? static_cast<float>(std::max(0, n_clamp - 2)) : 0.0f;
-        const float branch_extra = is_branching ? tree_overhead_ms : 0.0f;
+        const float branch_extra = is_branching ? predict_tree_overhead_ms(n_clamp, is_sampled) : 0.0f;
         const float sample_extra = is_sampled ? sampled_radix_extra_ms : 0.0f;
 
         if (mode == Mode::SixParam) {
@@ -623,7 +632,7 @@ struct DraftCalibrator {
     //   - At T = 0 (greedy), target is a point mass at argmax so non-primary ranks accept less often unless near-tied.
     //   - At T = 1.0 (stochastic), target genuinely samples rank-1/rank-2 mass proportional to draft softmax.
     float sib_rank_scale_greedy[DraftTopK::kMaxK] = {1.00f, 0.72f, 0.55f, 0.40f};
-    float sib_rank_scale[DraftTopK::kMaxK] = {1.00f, 0.95f, 0.90f, 0.85f};
+    float sib_rank_scale[DraftTopK::kMaxK] = {1.00f, 0.72f, 0.58f, 0.45f};
     float entropy_damp = 0.06f;      // mild damping when H > 2.0 nats
     float tail_cap_stoch = 0.95f;    // max p_hat / p_raw for stochastic or sibling ranks
     float tail_cap_greedy_r0 = 1.15f;// greedy rank-1 can accept slightly above raw draft softmax
@@ -1337,6 +1346,42 @@ public:
             cur_obj = objective_of(cur_cnt, cur_e, cur_acc, cur_br);
         }
 
+        // Exact zero-overhead linear-fallback check: single-subtree pruning cannot jump directly
+        // from a >=2-split tree to a linear chain (reclaiming the full +4.4..6.4 ms tree verify tax).
+        // Evaluate every root-to-node linear chain (<=15 candidates, <2 us CPU) with br = false and
+        // collapse to the best linear chain unless branching strictly wins!
+        if (cur_br) {
+            uint16_t best_lin_mask = 0;
+            float best_lin_obj = -1e30f;
+            const int start_u = (round_min_n_ <= 1) ? 0 : 1;
+            for (int u = start_u; u < tree_.n; ++u) {
+                if (!((alive >> u) & 1u)) continue;
+                uint16_t lin_mask = 0;
+                int cur = u;
+                while (cur >= 0) {
+                    lin_mask = static_cast<uint16_t>(lin_mask | (1u << cur));
+                    cur = tree_.parent[cur];
+                }
+                const int lin_cnt = popcount16(lin_mask);
+                if (lin_cnt < round_min_n_) continue;
+                float lin_e = 0.0f, lin_acc = 0.0f;
+                bool lin_br = false;
+                int dummy_cnt = 0;
+                eval_alive_state(lin_mask, lin_e, lin_acc, lin_br, dummy_cnt);
+                const float lin_obj = objective_of(lin_cnt, lin_e, lin_acc, false);
+                if (lin_obj > best_lin_obj) {
+                    best_lin_obj = lin_obj;
+                    best_lin_mask = lin_mask;
+                }
+            }
+            if (best_lin_mask != 0 && best_lin_obj >= cur_obj) {
+                alive = best_lin_mask;
+                eval_alive_state(alive, cur_e, cur_acc, cur_br, cur_cnt);
+                n_alive = cur_cnt;
+                cur_obj = best_lin_obj;
+            }
+        }
+
         // Compact surviving nodes in topological order before HLD-DFS relabeling.
         if (n_alive < n_before) {
             int8_t remap[kMaxNodes];
@@ -1452,7 +1497,8 @@ public:
         if (n_verified >= 2 && summary_.expected_acc >= 0.25f) {
             cal_.update_eta(keep - 1, summary_.expected_acc);
         }
-        if (n_verified >= 2 && tree_.max_depth >= 1) {
+        const bool pure_suffix_round = (summary_.mtp_rows_drafted == 0 && summary_.suffix_nodes_admitted > 0);
+        if (n_verified >= 2 && tree_.max_depth >= 1 && !pure_suffix_round) {
             const int denom = std::max(1, std::min(keep, tree_.max_depth));
             const float obs_alpha = std::clamp(static_cast<float>(keep - 1) / static_cast<float>(denom), 0.20f, 0.96f);
             alpha_prior_ = std::clamp(0.92f * alpha_prior_ + 0.08f * obs_alpha, 0.35f, 0.92f);
@@ -1684,12 +1730,28 @@ private:
 
                 // Continuation lookahead (1..2 steps) for admitting a promising branch/node across
                 // a verify step (e.g. N=1->2, N=4->5, N=7->8), accounting for batched draft cost!
+                // Never grant free piggybacked sibling lookahead when the primary arm is a 0-ms SAM
+                // suffix chain (which runs 0 MTP rows, so a sibling would pay full draft + tree tax).
+                bool allow_lookahead = (tree_.n + 2 <= round_budget_ && c.depth + 1 < round_budget_);
+                if (allow_lookahead && is_sib) {
+                    if (c.parent == 0 && summary_.suffix_nodes_admitted >= 3) {
+                        allow_lookahead = false;
+                    } else {
+                        for (int j = c.parent + 1; j < tree_.n; ++j) {
+                            if (tree_.parent[j] == c.parent && tree_.sib_rank[j] == 0) {
+                                if (tree_.src[j] != 0) allow_lookahead = false;
+                                break;
+                            }
+                        }
+                    }
+                }
                 float best_total = imm_surplus;
-                if (tree_.n + 2 <= round_budget_ && c.depth + 1 < round_budget_) {
+                if (allow_lookahead) {
                     // Opening a sibling arm amortizes into batched MTP(2) at +draft_extra_branch_ms!
                     const float step_draft_ms = is_sib
                                                     ? (cost_.draft_extra_branch_ms * cost_.latency_scale)
                                                     : cost_.predict_draft_batch_ms(1);
+                    const float step_alpha = is_sib ? std::min(alpha_prior_, 0.65f) : alpha_prior_;
                     float cum_gain = effective_gain(c.reach_prob);
                     float cum_draft = 0.0f;
                     float sim_e = est_e_tot_ + dE;
@@ -1697,7 +1759,7 @@ private:
                     int sim_n = tree_.n + 1;
                     const int max_h = std::min(2, std::min(round_budget_ - sim_n, round_budget_ - 1 - c.depth));
                     for (int h = 1; h <= max_h; ++h) {
-                        sim_r *= alpha_prior_;
+                        sim_r *= step_alpha;
                         cum_gain += effective_gain(sim_r);
                         cum_draft += step_draft_ms;
                         sim_e += eval_unseen_delta_experts(em, sim_n, false, is_sib, 0.0f);

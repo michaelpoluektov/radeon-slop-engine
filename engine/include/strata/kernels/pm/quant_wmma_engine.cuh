@@ -316,7 +316,8 @@ k_quant_wmma_engine(
                         for (int n = 0; n < kNT; ++n) acc[m][n] = acc[m][n] * 254;
                 }
             }
-#pragma unroll 1
+            constexpr int kUnrJ = (BN == 16) ? 4 : 1;
+#pragma unroll kUnrJ
             for (int j = 0; j < 4; ++j) {
                 iu8frag_t af[kMT];
                 iu8frag_t bf[kNT];

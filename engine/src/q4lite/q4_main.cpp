@@ -12,7 +12,7 @@
 //   --mtp MTP.strata [--lookup N (4, 0=off)] [--mtp-tree] [--mtp-max-n N (16)] [--mtp-vocab N (24576 adaptive S8_K, 0=all)] [--mtp-vocab-file PATH]
 //                                       dynamic cost-benefit speculative decoding (greedy output matches plain greedy)
 //   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and acceptance per step
-// Defaults: --kv int8 --chunk 1024 --max-ctx 32768 --pool-mib 18432 --ple-io auto(direct) --embed-io auto(disk) --device 0 --top 256
+// Defaults: --kv int8 --chunk 2048 --max-ctx 32768 --pool-mib 18432 --ple-io auto(direct) --embed-io auto(disk) --device 0 --top 256
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
@@ -83,7 +83,7 @@ struct Opts {
     double vision_idle = 0.0;           // --vision-idle S: free the card's copy after S idle seconds (0: keep)
     long long vision_reserve_mib = -1;  // --vision-reserve-mib N: VRAM kept free of experts for the picture reader
     bool features = false;              // --features: one line of what this build can do
-    int gen = 0, max_tokens = 1024, max_ctx = 32768, device = 0, top = 256, kv_format = 1;
+    int gen = 0, max_tokens = 2048, max_ctx = 32768, device = 0, top = 256, kv_format = 1;
     bool chunk_set = false;
     bool spec_host = false, info = false, version = false, capture = false, nan_check = true, profile = false, qsa_lsa = false;
     bool serve = false;
@@ -291,8 +291,8 @@ int main(int argc, char** argv) {
     if (halo == 2 && !o.chunk_set) {
         if (halo_q4_env_sub("STRATA_HALO_Q4_CHUNK4K", true)) {
             o.max_tokens = 4096;
-        } else if (halo_q4_is_gfx1103(o.device) && halo_q4_env_sub("STRATA_HALO_Q4_CHUNK2K", false)) {
-            o.max_tokens = 2048;
+        } else if (halo_q4_is_gfx1103(o.device) && !halo_q4_env_sub("STRATA_HALO_Q4_CHUNK2K", true)) {
+            o.max_tokens = 1024;
         }
     }
     constexpr int kMaxChunk = 4096;
@@ -318,11 +318,23 @@ int main(int argc, char** argv) {
         if (!global_pool().init(popt, err)) { std::fprintf(stderr, "pool init: %s\n", err.c_str()); return 1; }
         pool_guard.owned = true;
         // Keep chunk sizing pool-safe for larger custom checkpoints (~18-21 GiB) when --chunk was not explicitly specified.
+        // Disk-offloaded embed_tokens (~496 MiB) does not occupy the StaticPool.
         if (!o.chunk_set && o.max_tokens > 1024) {
-            const uint64_t resident_est = f.section_bytes(1) + f.section_bytes(4);
+            uint64_t resident_est = f.section_bytes(1) + f.section_bytes(4);
+            const bool will_embed_disk = (o.embed_io == "disk") || (o.embed_io == "auto" && o.pool_mib > 0);
+            if (will_embed_disk) {
+                if (const TensorInfo* et = f.man().find("model.language_model.embed_tokens.weight")) {
+                    resident_est = resident_est > et->bytes ? (resident_est - et->bytes) : 0;
+                }
+            }
             const uint64_t cap_b = static_cast<uint64_t>(o.pool_mib) << 20;
-            if (cap_b < resident_est + (4ull << 30)) {
-                std::fprintf(stderr, "qwen4-engine: note: default prefill chunk %d -> 1024 (keeps headroom in %lld MiB pool for %.2f GiB checkpoint)\n",
+            if (o.max_tokens > 2048 && cap_b < resident_est + (4ull << 30)) {
+                std::fprintf(stderr, "qwen4-engine: note: default prefill chunk %d -> 2048 (keeps headroom in %lld MiB pool for %.2f GiB resident weights)\n",
+                             o.max_tokens, o.pool_mib, resident_est / 1073741824.0);
+                o.max_tokens = 2048;
+            }
+            if (o.max_tokens > 1024 && cap_b < resident_est + (2ull << 30)) {
+                std::fprintf(stderr, "qwen4-engine: note: default prefill chunk %d -> 1024 (keeps headroom in %lld MiB pool for %.2f GiB resident weights)\n",
                              o.max_tokens, o.pool_mib, resident_est / 1073741824.0);
                 o.max_tokens = 1024;
             }

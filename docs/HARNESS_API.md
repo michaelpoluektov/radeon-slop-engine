@@ -37,7 +37,7 @@ LOAD_PROGRESS <stage> <done_bytes> <total_bytes>
 Once all weights and arenas are initialized and sealed, the engine emits its capability banner and ready marker on stdout:
 
 ```text
-INFO engine=qwen4-engine-serve-0 arch=qwen4exp_q4_lite backend=hip model=<name> layers=40 vocab=248320 chunk=1024 session_reuse=1 tier=A vram_ranks=... host_ranks=... spec=<mtp|off> images=<0|1> [image_solo=1 loop=0 batch_slots=<S>] kv_pages=<N> ...
+INFO engine=qwen4-engine-serve-0 arch=qwen4exp_q4_lite backend=hip model=<name> layers=40 vocab=248320 chunk=2048 session_reuse=1 tier=A vram_ranks=... host_ranks=... spec=<mtp|off> images=<0|1> [image_solo=1 loop=0 batch_slots=<S>] kv_pages=<N> ...
 READY <max_ctx> stop
 ```
 

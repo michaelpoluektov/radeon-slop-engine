@@ -126,7 +126,7 @@ Host prerequisites for ThinkPad P14s AMD Gen 5 (`29.02 GiB` OS RAM, `2.00 GiB` B
     # Runtime flags (poolMib, kvFormat, maxContext, chunkSize, pleIo, embedIo,
     # parallelSlots, mtpTree, mtpMaxN, mtpExpertModel, mtpScreen, mtpVocab, lookup)
     # default to `null`, letting `qwen4-engine` dictate its own defaults (18432 MiB
-    # pool, int8 KV, 32768 ctx, 1024 chunk, direct PLE, disk embed_tokens, dynamic
+    # pool, int8 KV, 32768 ctx, 2048 chunk, direct PLE, disk embed_tokens, dynamic
     # linear MTP M<=16 + adaptive 24K sparse S8_K draft vocab + TierC ExpertCostModel
     # + lookup=4 when mtpPath is set). When `mtpPath` is set, `nix/module.nix`
     # configures `StateDirectory = "qwen4-engine"` and defaults `mtpVocabFile` to

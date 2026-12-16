@@ -138,6 +138,48 @@ int main() {
         const Tree16Host& t_flat = pol.build_tree(42, flat_root, em, 256, 16, 1.0f, high_cont);
         CHK(t_flat.n == 1, "flat distribution should fall back to N=1");
 
+        // 3c2. Weak sibling or multi-split tree at T=1.0 must collapse to zero-overhead linear chain (is_linear == true)
+        pol.reset_sequence();
+        DraftTopK weak_sib{};
+        weak_sib.count = 2;
+        weak_sib.ids[0] = 900; weak_sib.probs[0] = 0.55f;
+        weak_sib.ids[1] = 901; weak_sib.probs[1] = 0.20f;
+        weak_sib.entropy = 1.6f;
+        auto mod_sib_cont = [](const Tree16Host& t, const int parents[4], int b, DraftTopK out[4]) noexcept {
+            for (int i = 0; i < b; ++i) {
+                out[i] = DraftTopK{};
+                out[i].count = 2;
+                out[i].ids[0] = t.token_id[parents[i]] + 10; out[i].probs[0] = 0.65f;
+                out[i].ids[1] = t.token_id[parents[i]] + 20; out[i].probs[1] = 0.18f;
+                out[i].entropy = 1.4f;
+            }
+        };
+        const Tree16Host& t_weak_lin = pol.build_tree(42, weak_sib, em, 256, 16, 1.0f, mod_sib_cont);
+        CHK(t_weak_lin.is_linear && !t_weak_lin.has_branch, "weak T=1.0 sibling must collapse to linear (0 ms tree tax)");
+
+        // 3c3. Root suffix chain (>=3 SAM tokens) must not graft a junk MTP sibling
+        pol.reset_sequence();
+        SuffixProposal root_sfx{};
+        root_sfx.count = 6;
+        root_sfx.match_len = 8;
+        for (int k = 0; k < 6; ++k) root_sfx.toks[k] = 1200 + k;
+        DraftTopK sfx_root_dk{};
+        sfx_root_dk.count = 2;
+        sfx_root_dk.ids[0] = 1200; sfx_root_dk.probs[0] = 0.52f;
+        sfx_root_dk.ids[1] = 1299; sfx_root_dk.probs[1] = 0.30f;
+        sfx_root_dk.entropy = 1.2f;
+        pol.begin_round(42, sfx_root_dk, em, 256, 16, 1.0f, &root_sfx);
+        const Tree16Host& t_sfx = pol.finalize_and_prune(em, 256);
+        CHK(t_sfx.is_linear && !t_sfx.has_branch && t_sfx.n >= 5, "root SAM suffix chain must stay linear without junk sibling");
+
+        // 3c4. Tree overhead scales with N and adds sampled delta
+        const VerifyCostModel cm_tr = VerifyCostModel::post_opt_v2();
+        const float ovh4_g = cm_tr.predict_tree_overhead_ms(4, false);
+        const float ovh8_g = cm_tr.predict_tree_overhead_ms(8, false);
+        const float ovh8_s = cm_tr.predict_tree_overhead_ms(8, true);
+        CHK(ovh4_g > 4.0f && ovh8_g > ovh4_g + 1.0f && ovh8_s > ovh8_g,
+            "tree overhead must scale with N and include sampled delta");
+
         // 3d. Online ridx update (Tier C0) zero-alloc check
         uint8_t fake_ridx[320] = {};
         for (int i = 0; i < 320; ++i) fake_ridx[i] = static_cast<uint8_t>((i * 13) & 255);

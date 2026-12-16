@@ -141,7 +141,7 @@ k_gemv_ch4(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc
                 wbase + static_cast<size_t>(min(row0 + 1, rows - 1)) * nsb * pm::CodecTraits<C>::kSbBytes
             };
             float acc[2][1];
-            row_dot_moe<C, Q8, 2, 1, true, 1>(rp, nsb, ap, 1, lane, tab, acc);
+            row_dot_moe<C, Q8, 2, 1, false, 2>(rp, nsb, ap, 1, lane, tab, acc);
             if (lane == 0) {
                 out[static_cast<size_t>(p) * rows + row0] = acc[0][0];
                 if (row0 + 1 < rows) out[static_cast<size_t>(p) * rows + row0 + 1] = acc[1][0];
@@ -230,7 +230,7 @@ k_grouped(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc,
     });
 }
 
-// Unified LPT-ordered Q8_1 grouped verify MoE kernel (single strip-mined loop <= 8 toks, zero spills, <= 64 VGPR).
+// Unified LPT-ordered Q8_1 grouped verify MoE kernel (cnt==1 2-row ILP fast path + strip-mined 4-tok loop, <= 60 VGPR).
 template <int C, bool DN>
 __device__ __forceinline__ void grp_q8_ch4_unified(const uint8_t* wbase, int base_row, int rows, int nsb, int ngr,
                                                    const Q8Blk* __restrict__ act_q8, const int* __restrict__ perm,
@@ -239,51 +239,77 @@ __device__ __forceinline__ void grp_q8_ch4_unified(const uint8_t* wbase, int bas
     constexpr int SB = pm::CodecTraits<C>::kSbBytes;
     constexpr bool kSigned = pm::CodecTraits<C>::kSigned;
     constexpr float kHalfDiv8 = pm::CodecTraits<C>::kHalfOffset * 0.125f;
-    const int g = lane >> 3, qs_off = (lane & 7) * 8;
-    int arow[8], prow[8];
-#pragma unroll
-    for (int t = 0; t < 8; ++t) {
-        const int p = (t < cnt) ? perm[start + t] : perm[start];
-        prow[t] = p;
-        arow[t] = DN ? p : (p / top_k);
+
+    if (cnt == 1) {
+        const int p0 = pm::readfirstlane_i32(perm[start]);
+        const int a0 = pm::readfirstlane_i32(DN ? p0 : (p0 / top_k));
+        const void* ap[1] = {static_cast<const void*>(act_q8 + static_cast<size_t>(a0) * ngr)};
+#pragma unroll 1
+        for (int ch = 0; ch < 4; ++ch) {
+            const int row0 = base_row + ch * 8;
+            if (row0 >= rows) break;
+            const uint8_t* rp[2] = {
+                wbase + static_cast<size_t>(row0) * nsb * SB,
+                wbase + static_cast<size_t>(min(row0 + 1, rows - 1)) * nsb * SB
+            };
+            float acc[2][1];
+            row_dot_moe<C, true, 2, 1, false, 2>(rp, nsb, ap, 1, lane, tab, acc);
+            if (lane == 0) {
+                out[static_cast<size_t>(p0) * rows + row0] = acc[0][0];
+                if (row0 + 1 < rows) out[static_cast<size_t>(p0) * rows + row0 + 1] = acc[1][0];
+            }
+        }
+        return;
     }
-#pragma unroll 1
-    for (int ch = 0; ch < 4; ++ch) {
-        const int row0 = base_row + ch * 8;
-        if (row0 >= rows) break;
-#pragma unroll 1
-        for (int r = 0; r < 2; ++r) {
-            const int rr = row0 + r;
-            if (rr >= rows) break;
-            const uint8_t* wp = wbase + static_cast<size_t>(rr) * nsb * SB;
-            float acc[8] = {};
-#pragma unroll 1
-            for (int sb = 0; sb < nsb; ++sb) {
-                const uint8_t* blk = wp + static_cast<size_t>(sb) * SB;
-                const float eff = pm::ld_sb_eff_nt<true>(blk, g);
-                uint32_t w0, w1;
-                pm::unpack8<C, true>(blk, lane, tab, w0, w1);
-                const int grp_off = sb * 4 + g;
+
+    const int g = lane >> 3, qs_off = (lane & 7) * 8;
+    for (int t0 = 0; t0 < cnt; t0 += 4) {
+        const int nt = min(4, cnt - t0);
+        const int p_first = pm::readfirstlane_i32(perm[start + t0]);
+        int arow[4];
 #pragma unroll
-                for (int t = 0; t < 8; ++t) {
-                    if (t >= cnt) break;
-                    const Q8Blk& xb = act_q8[static_cast<size_t>(arow[t]) * ngr + grp_off];
-                    const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + qs_off);
-                    int is0 = pm::dp4a_i8(static_cast<int>(w0), x01.x, 0);
-                    is0 = pm::dp4a_i8(static_cast<int>(w1), x01.y, is0);
-                    if constexpr (kSigned) {
-                        acc[t] = fmaf(eff * xb.d, static_cast<float>(is0), acc[t]);
-                    } else {
-                        const float2 ds = *reinterpret_cast<const float2*>(&xb.d);
-                        acc[t] = fmaf(eff, fmaf(ds.x, static_cast<float>(is0), -kHalfDiv8 * ds.y), acc[t]);
+        for (int t = 0; t < 4; ++t) {
+            const int p = (t < nt) ? pm::readfirstlane_i32(perm[start + t0 + t]) : p_first;
+            arow[t] = pm::readfirstlane_i32(DN ? p : (p / top_k));
+        }
+#pragma unroll 1
+        for (int ch = 0; ch < 4; ++ch) {
+            const int row0 = base_row + ch * 8;
+            if (row0 >= rows) break;
+#pragma unroll 1
+            for (int r = 0; r < 2; ++r) {
+                const int rr = row0 + r;
+                if (rr >= rows) break;
+                const uint8_t* wp = wbase + static_cast<size_t>(rr) * nsb * SB;
+                float acc[4] = {};
+#pragma unroll 1
+                for (int sb = 0; sb < nsb; ++sb) {
+                    const uint8_t* blk = wp + static_cast<size_t>(sb) * SB;
+                    const float eff = pm::ld_sb_eff_nt<false>(blk, g);
+                    uint32_t w0, w1;
+                    pm::unpack8<C, false>(blk, lane, tab, w0, w1);
+                    const int grp_off = sb * 4 + g;
+#pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        if (t >= nt) break;
+                        const Q8Blk& xb = act_q8[static_cast<size_t>(arow[t]) * ngr + grp_off];
+                        const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + qs_off);
+                        int is0 = pm::dp4a_i8(static_cast<int>(w0), x01.x, 0);
+                        is0 = pm::dp4a_i8(static_cast<int>(w1), x01.y, is0);
+                        if constexpr (kSigned) {
+                            acc[t] = fmaf(eff * xb.d, static_cast<float>(is0), acc[t]);
+                        } else {
+                            const float2 ds = *reinterpret_cast<const float2*>(&xb.d);
+                            acc[t] = fmaf(eff, fmaf(ds.x, static_cast<float>(is0), -kHalfDiv8 * ds.y), acc[t]);
+                        }
                     }
                 }
-            }
 #pragma unroll
-            for (int t = 0; t < 8; ++t) {
-                if (t >= cnt) break;
-                const float v = pm::warp_sum_dpp(acc[t]);
-                if (lane == 0) out[static_cast<size_t>(prow[t]) * rows + rr] = v;
+                for (int t = 0; t < 4; ++t) {
+                    if (t >= nt) break;
+                    const float v = pm::warp_sum_dpp(acc[t]);
+                    if (lane == 0) out[static_cast<size_t>(perm[start + t0 + t]) * rows + rr] = v;
+                }
             }
         }
     }
@@ -368,11 +394,10 @@ template <int C>
 void launch_dense_dot4_code(const uint8_t* W, int rows, int K,
                             const int8_t* x1, const float* xs, int N,
                             float* out, int out_stride, bool nt_loads, cudaStream_t s) {
+    (void)nt_loads;
     const unsigned gx = static_cast<unsigned>((rows + 3) / 4);
     if (N <= 4) {
-        pm::k_gemv_sk_i8_engine<C, 4, true><<<dim3(gx, 1u), 128, 0, s>>>(W, rows, K, x1, xs, N, out, out_stride);
-    } else if (nt_loads) {
-        pm::k_gemv_sk_i8_engine<C, 8, true><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 128, 0, s>>>(W, rows, K, x1, xs, N, out, out_stride);
+        pm::k_gemv_sk_i8_engine<C, 4, false><<<dim3(gx, 1u), 128, 0, s>>>(W, rows, K, x1, xs, N, out, out_stride);
     } else {
         pm::k_gemv_sk_i8_engine<C, 8, false><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 128, 0, s>>>(W, rows, K, x1, xs, N, out, out_stride);
     }

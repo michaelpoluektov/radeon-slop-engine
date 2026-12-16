@@ -22,13 +22,13 @@ enum class DenseConfigId : uint8_t {
 };
 
 inline constexpr KernelConfigDesc kDensePareto[] = {
-    {static_cast<uint8_t>(DenseConfigId::Dot4Nt1),    KernelFamily::DenseGemvDot4, 4,   1, 256, 128,  40,    0, 1, true,  false},
-    {static_cast<uint8_t>(DenseConfigId::Dot4Nt2),    KernelFamily::DenseGemvDot4, 4,   2, 256, 128,  46,    0, 1, true,  false},
-    {static_cast<uint8_t>(DenseConfigId::Dot4Nt4),    KernelFamily::DenseGemvDot4, 4,   4, 256, 128,  54,     0, 1, false, false},
-    {static_cast<uint8_t>(DenseConfigId::Wmma64x16),  KernelFamily::DenseWmma,    64,  16,  64, 128, 112, 10880, 1, false, true},
-    {static_cast<uint8_t>(DenseConfigId::Wmma64x32),  KernelFamily::DenseWmma,    64,  32,  64, 128, 120, 13056, 1, false, true},
-    {static_cast<uint8_t>(DenseConfigId::Wmma64x64),  KernelFamily::DenseWmma,    64,  64,  64, 256, 118, 17408, 1, false, true},
-    {static_cast<uint8_t>(DenseConfigId::Wmma64x128), KernelFamily::DenseWmma,    64, 128,  64, 256, 116, 26112, 1, false, true},
+    {static_cast<uint8_t>(DenseConfigId::Dot4Nt1),    KernelFamily::DenseGemvDot4, 4,   1, 256, 128,  40,    0, 1, false, false},
+    {static_cast<uint8_t>(DenseConfigId::Dot4Nt2),    KernelFamily::DenseGemvDot4, 4,   2, 256, 128,  46,    0, 1, false, false},
+    {static_cast<uint8_t>(DenseConfigId::Dot4Nt4),    KernelFamily::DenseGemvDot4, 4,   4, 256, 128,  54,    0, 1, false, false},
+    {static_cast<uint8_t>(DenseConfigId::Wmma64x16),  KernelFamily::DenseWmma,    64,  16,  64, 128,  74, 10880, 1, false, true},
+    {static_cast<uint8_t>(DenseConfigId::Wmma64x32),  KernelFamily::DenseWmma,    64,  32,  64, 128,  91, 13056, 1, false, true},
+    {static_cast<uint8_t>(DenseConfigId::Wmma64x64),  KernelFamily::DenseWmma,    64,  64,  64, 256,  78, 17408, 1, false, true},
+    {static_cast<uint8_t>(DenseConfigId::Wmma64x128), KernelFamily::DenseWmma,    64, 128,  64, 256, 123, 26112, 1, false, true},
 };
 
 struct DenseDispatchPlan {

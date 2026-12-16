@@ -86,7 +86,7 @@ k_router_unified(const WtT* __restrict__ gate, const float* __restrict__ x, cons
         for (int s0 = 0; s0 < nv; s0 += kStrip) {
             const int sv = min(kStrip, nv - s0);
             float v[kStrip];
-            row_dot_strip<WtT, kStrip, (NT_MAX == 1)>(wrow, x + static_cast<size_t>(s0) * D, D, sv, lane, v);
+            row_dot_strip<WtT, kStrip, false>(wrow, x + static_cast<size_t>(s0) * D, D, sv, lane, v);
             if (lane == 0) {
 #pragma unroll
                 for (int t = 0; t < kStrip; ++t)
@@ -136,7 +136,7 @@ k_gemv_dense_wt(const WtT* __restrict__ A, const WtT* __restrict__ B, int rows_e
     const int row = isb ? (r - rows_each) : r;
     const WtT* wrow = (isb ? B : A) + static_cast<size_t>(row) * D;
     float v[NT_TILE];
-    row_dot_strip<WtT, NT_TILE, (NT_TILE == 1)>(wrow, x + static_cast<size_t>(tok0) * D, D, nv, lane, v);
+    row_dot_strip<WtT, NT_TILE, false>(wrow, x + static_cast<size_t>(tok0) * D, D, nv, lane, v);
     if (lane == 0) {
         float* dst = (isb ? out_b : out_a) + static_cast<size_t>(tok0) * rows_each + row;
 #pragma unroll

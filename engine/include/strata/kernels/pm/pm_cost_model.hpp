@@ -68,11 +68,14 @@ constexpr double predict_gemm_time_s(const GemmShape& s, const KernelConfigDesc&
 
     const int w_simd = Gfx1103::waves_per_simd(c.est_vgpr);
     const int ctas_cu = Gfx1103::ctas_per_cu(c.est_vgpr, c.est_lds, c.threads);
-    const double eta_wave = Gfx1103::wave_efficiency(total_ctas, c.est_vgpr, c.est_lds, c.threads);
+    // Tail wave quantization across 12 CUs: CTAs dispatch in CU-wide rounds (not requiring max ctas_cu resident).
+    const int cu_rounds = ceil_div(total_ctas, Gfx1103::kCuCount);
+    const double eta_wave = static_cast<double>(total_ctas) / static_cast<double>(cu_rounds * Gfx1103::kCuCount);
 
-    // Occupancy latency-hiding factor (penalize <6 w/SIMD for WMMA or <8 w/SIMD for DRAM-bound GEMV)
+    // Occupancy latency-hiding factor (bounded by both static residency and launched CTAs/CU)
     const double w_sat = c.is_wmma ? 6.0 : 8.0;
-    const double active_w_simd = static_cast<double>(ctas_cu * (c.threads / 32)) * 0.5;
+    const int eff_ctas_cu = (cu_rounds < ctas_cu) ? cu_rounds : ctas_cu;
+    const double active_w_simd = static_cast<double>(eff_ctas_cu * (c.threads / 32)) * 0.5;
     const double occ_factor = active_w_simd >= w_sat ? 1.0 : (0.55 + 0.45 * (active_w_simd / w_sat));
     (void) w_simd;
 

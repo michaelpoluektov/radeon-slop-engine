@@ -277,6 +277,14 @@ __device__ __forceinline__ int warp_sum_i32(int v) {
     return v;
 }
 
+__device__ __forceinline__ int readfirstlane_i32(int v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_readfirstlane(v);
+#else
+    return __shfl_sync(kFullMask, v, 0);
+#endif
+}
+
 // WMMA types & wrappers (gfx11 / gfx12 Wave32)
 #if defined(STRATA_USE_HIP)
 #if defined(__GFX12__)

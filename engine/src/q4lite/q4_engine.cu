@@ -1226,7 +1226,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         int eff_grp_min = (I.win_mode && N <= 16) ? 0 : opt.moe_tc_min_n;
         static const int halo_win_grp = halo_q4_env_sub_int("STRATA_HALO_Q4_WIN_GRP", 2);
         if (I.halo && N <= 16 && halo_win_grp > 0) eff_grp_min = halo_win_grp;
-        const bool try_moe_v3 = halo_moe_v3 && I.halo == 2 && !no_fuse && !opt.capture && N >= 4 &&
+        static const int moe_v3_min_n = halo_q4_env_sub_int("STRATA_HALO_Q4_MOE_V3_MIN_N", 4);
+        const bool try_moe_v3 = halo_moe_v3 && I.halo == 2 && !no_fuse && !opt.capture && N >= moe_v3_min_n &&
                                 eff_grp_min > 0 && I.moe.tc && I.moe.gw.perm && tc_codes_ok(*m_, I.moe);
         const bool defer_sh_dn = sh_tc && !two && try_moe_v3;
         if (!defer_sh_dn) {

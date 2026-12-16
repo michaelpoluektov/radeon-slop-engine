@@ -206,8 +206,8 @@ in
     chunkSize = lib.mkOption {
       type = lib.types.nullOr lib.types.ints.positive;
       default = null;
-      example = 1024;
-      description = "Optional prefill chunk size override in tokens (`--chunk`); `null` lets the engine choose its default (`1024`).";
+      example = 2048;
+      description = "Optional prefill chunk size override in tokens (`--chunk`); `null` lets the engine choose its default (`2048`).";
     };
 
     parallelSlots = lib.mkOption {

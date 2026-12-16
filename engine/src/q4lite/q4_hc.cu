@@ -309,9 +309,9 @@ k_hc_up_mix_mf(const float* __restrict__ t_all, const uint8_t* __restrict__ wu, 
         const int d = static_cast<int>(blockIdx.x) * DPB + it * 2 + pj;
         const int row = c * D + d;
         const uint8_t* sbp = wu + static_cast<size_t>(row) * 262;
-        const float eff = pm::ld_sb_eff_nt<true>(sbp, g);
+        const float eff = pm::ld_sb_eff_nt<false>(sbp, g);
         uint32_t w0, w1;
-        pm::unpack8<8, true>(sbp, lane, nullptr, w0, w1);
+        pm::unpack8<8, false>(sbp, lane, nullptr, w0, w1);
         const uint32_t ww[2] = {w0, w1};
         float s = 0.0f;
 #pragma unroll
@@ -359,9 +359,9 @@ k_hc_up_mix_exact_n(const float* __restrict__ t_all, const uint8_t* __restrict__
 #pragma unroll 1
         for (int c = 0; c < 4; ++c) {
             const uint8_t* sbp = wu + static_cast<size_t>(c * D + d) * 262;
-            const float eff = pm::ld_sb_eff_nt<true>(sbp, g);
+            const float eff = pm::ld_sb_eff_nt<false>(sbp, g);
             uint32_t w0, w1;
-            pm::unpack8<8, true>(sbp, lane, nullptr, w0, w1);
+            pm::unpack8<8, false>(sbp, lane, nullptr, w0, w1);
             const uint32_t ww[2] = {w0, w1};
 #pragma unroll
             for (int tk = 0; tk < NT; ++tk) {
@@ -421,6 +421,7 @@ k_hc_up_mix_q8_n(const float* __restrict__ t_all, const uint8_t* __restrict__ wu
     float xd_reg[NT];
 #pragma unroll
     for (int tk = 0; tk < NT; ++tk) {
+        if (NT > 1 && tk >= nt) break;
         const strata::ling32::gpu::Q8Blk& xb = trot_q8[tk][g];
         xq_reg[tk] = *reinterpret_cast<const int2*>(xb.qs + l8);
         xd_reg[tk] = xb.d;
@@ -440,9 +441,9 @@ k_hc_up_mix_q8_n(const float* __restrict__ t_all, const uint8_t* __restrict__ wu
 #pragma unroll 1
         for (int c = 0; c < 4; ++c) {
             const uint8_t* sbp = wu + static_cast<size_t>(c * D + d) * 262;
-            const float eff = pm::ld_sb_eff_nt<true>(sbp, g);
+            const float eff = pm::ld_sb_eff_nt<false>(sbp, g);
             uint32_t w0, w1;
-            pm::unpack8<8, true>(sbp, lane, nullptr, w0, w1);
+            pm::unpack8<8, false>(sbp, lane, nullptr, w0, w1);
             float my_u = 0.0f;
 #pragma unroll
             for (int tk = 0; tk < NT; ++tk) {
@@ -472,6 +473,7 @@ void launch_hc_up_q8(const float* t, const uint8_t* w_up, const float* hn, int h
     if (halo_q4_is_gfx1103() && (D & 31) == 0 && hc == 4) {
         constexpr int kDpb = 32;
         if (N == 1) { k_hc_up_mix_q8_n<kDpb, 1><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 1, inv_hc, x); return; }
+        if (N == 2) { k_hc_up_mix_q8_n<kDpb, 2><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, 2, inv_hc, x); return; }
         if (N <= 4) { k_hc_up_mix_q8_n<kDpb, 4><<<dim3(D / kDpb, 1), 256, 0, s>>>(t, w_up, hn, hc, D, N, inv_hc, x); return; }
         k_hc_up_mix_q8_n<kDpb, 8><<<dim3(D / kDpb, (N + 7) / 8), 256, 0, s>>>(t, w_up, hn, hc, D, N, inv_hc, x);
         return;
@@ -1147,8 +1149,8 @@ k_s8f_q8_inreg(const uint8_t* __restrict__ W, int rows, int K, const float* __re
         for (int r = 0; r < RB; ++r) {
             const int rr = min(row0 + r, rows - 1);
             const uint8_t* sbp = W + (static_cast<size_t>(rr) * nsb + sb) * 262;
-            eff[r] = pm::ld_sb_eff_nt<true>(sbp, g);
-            pm::unpack8<8, true>(sbp, lane, nullptr, ww[r][0], ww[r][1]);
+            eff[r] = pm::ld_sb_eff_nt<false>(sbp, g);
+            pm::unpack8<8, false>(sbp, lane, nullptr, ww[r][0], ww[r][1]);
         }
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
@@ -1192,11 +1194,9 @@ void dispatch_skf_q8(const uint8_t* W, int rows, int K, const strata::ling32::gp
     const auto* xq = reinterpret_cast<const pm::Q8Block64*>(q8x);
     const unsigned gx = static_cast<unsigned>((rows + 3) / 4);
     if (N == 1) {
-        pm::k_gemv_sk_q8_engine<CODE, 1, 1, false, true><<<dim3(gx, 1u), 128, 0, s>>>(W, nullptr, rows, K, xq, 1, out, out_stride, 0);
-    } else if (N <= 4) {
-        pm::k_gemv_sk_q8_engine<CODE, 1, 4, false, true><<<dim3(gx, 1u), 128, 0, s>>>(W, nullptr, rows, K, xq, N, out, out_stride, 0);
+        pm::k_gemv_sk_q8_engine<CODE, 1, 1, false, false><<<dim3(gx, 1u), 128, 0, s>>>(W, nullptr, rows, K, xq, 1, out, out_stride, 0);
     } else {
-        pm::k_gemv_sk_q8_engine<CODE, 1, 8, false, true><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 128, 0, s>>>(W, nullptr, rows, K, xq, N, out, out_stride, 0);
+        pm::k_gemv_sk_q8_engine<CODE, 1, 4, false, false><<<dim3(gx, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(W, nullptr, rows, K, xq, N, out, out_stride, 0);
     }
 }
 
@@ -1249,7 +1249,7 @@ void hc_inject_read_fused_fn_halo(float* h, const float* y_prev, const float* ra
     }
     const unsigned gx = static_cast<unsigned>(rank + (w_inj ? hc : 0));
     if (N == 1) {
-        k_s8_split2f_tile<1, true><<<dim3(gx, 1u), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, hc, hc * D, 1, rot, t, raw);
+        k_s8_split2f_tile<1, false><<<dim3(gx, 1u), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, hc, hc * D, 1, rot, t, raw);
     } else {
         k_s8_split2f_tile<4, false><<<dim3(gx, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, hc, hc * D, N, rot, t, raw);
     }
@@ -1277,11 +1277,13 @@ void hc_inject_read_fused_fn_q8(float* h, const float* y_prev, const float* raw_
     const unsigned gx = static_cast<unsigned>((rank + rows_b + 3) / 4);
     const auto* xq64 = reinterpret_cast<const pm::Q8Block64*>(xq);
     if (N == 1) {
-        k_s8_split2f_q8_tile<1, true><<<dim3(gx, 1u), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, rows_b, hc * D, 1, xq64, t, raw);
+        k_s8_split2f_q8_tile<1, false><<<dim3(gx, 1u), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, rows_b, hc * D, 1, xq64, t, raw);
+    } else if (N == 2) {
+        k_s8_split2f_q8_tile<2, false><<<dim3(gx, 1u), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, rows_b, hc * D, 2, xq64, t, raw);
     } else if (N <= 4) {
-        k_s8_split2f_q8_tile<4, true><<<dim3(gx, 1u), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, rows_b, hc * D, N, xq64, t, raw);
+        k_s8_split2f_q8_tile<4, false><<<dim3(gx, 1u), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, rows_b, hc * D, N, xq64, t, raw);
     } else {
-        k_s8_split2f_q8_tile<8, true><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, rows_b, hc * D, N, xq64, t, raw);
+        k_s8_split2f_q8_tile<8, false><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, rows_b, hc * D, N, xq64, t, raw);
     }
     launch_hc_up_q8(t, w_up, hn, hc, D, N, 1.0f / static_cast<float>(hc), x, s);
 }
@@ -1421,21 +1423,19 @@ void gemv_s8f_q8_pre_halo(const uint8_t* W, int rows, int K, const strata::ling3
     const int nsb = K >> 8;
     if (rows < 192 && nsb >= 16) {
         if (N == 1) {
-            pm::k_gemv_sk_q8_engine<8, 4, 1, false, true><<<dim3(static_cast<unsigned>(rows), 1u), 128, 0, s>>>(W, nullptr, rows, K, xq, 1, out, out_stride, 0);
+            pm::k_gemv_sk_q8_engine<8, 4, 1, false, false><<<dim3(static_cast<unsigned>(rows), 1u), 128, 0, s>>>(W, nullptr, rows, K, xq, 1, out, out_stride, 0);
         } else {
-            pm::k_gemv_sk_q8_engine<8, 4, 4, false, true><<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(W, nullptr, rows, K, xq, N, out, out_stride, 0);
+            pm::k_gemv_sk_q8_engine<8, 4, 4, false, false><<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(W, nullptr, rows, K, xq, N, out, out_stride, 0);
         }
         return;
     }
     const unsigned gx = static_cast<unsigned>((rows + 3) / 4);
     if (N == 1) {
-        pm::k_gemv_sk_q8_engine<8, 1, 1, false, true><<<dim3(gx, 1u), 128, 0, s>>>(W, nullptr, rows, K, xq, 1, out, out_stride, 0);
+        pm::k_gemv_sk_q8_engine<8, 1, 1, false, false><<<dim3(gx, 1u), 128, 0, s>>>(W, nullptr, rows, K, xq, 1, out, out_stride, 0);
     } else if (N == 2) {
-        pm::k_gemv_sk_q8_engine<8, 1, 2, false, true><<<dim3(gx, 1u), 128, 0, s>>>(W, nullptr, rows, K, xq, 2, out, out_stride, 0);
+        pm::k_gemv_sk_q8_engine<8, 1, 2, false, false><<<dim3(gx, 1u), 128, 0, s>>>(W, nullptr, rows, K, xq, 2, out, out_stride, 0);
     } else if (N <= 4) {
-        pm::k_gemv_sk_q8_engine<8, 1, 4, false, true><<<dim3(gx, 1u), 128, 0, s>>>(W, nullptr, rows, K, xq, N, out, out_stride, 0);
-    } else if (N <= 8) {
-        pm::k_gemv_sk_q8_engine<8, 1, 8, false, true><<<dim3(gx, 1u), 128, 0, s>>>(W, nullptr, rows, K, xq, N, out, out_stride, 0);
+        pm::k_gemv_sk_q8_engine<8, 1, 4, false, false><<<dim3(gx, 1u), 128, 0, s>>>(W, nullptr, rows, K, xq, N, out, out_stride, 0);
     } else {
         pm::k_gemv_sk_q8_engine<8, 1, 8, false, false><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 128, 0, s>>>(W, nullptr, rows, K, xq, N, out, out_stride, 0);
     }
@@ -1465,13 +1465,13 @@ void gemv_s8f_q8_idx_pre_halo(const uint8_t* W, const int32_t* row_ids, int rows
     const auto* xq = reinterpret_cast<const pm::Q8Block64*>(q8x);
     const unsigned gx = static_cast<unsigned>((rows + 3) / 4);
     if (N == 1) {
-        pm::k_gemv_sk_q8_engine<8, 1, 1, true, true><<<dim3(gx, 1u), 128, 0, s>>>(W, row_ids, rows, K, xq, 1, out, out_stride, 0);
+        pm::k_gemv_sk_q8_engine<8, 1, 1, true, false><<<dim3(gx, 1u), 128, 0, s>>>(W, row_ids, rows, K, xq, 1, out, out_stride, 0);
     } else if (N == 2) {
-        pm::k_gemv_sk_q8_engine<8, 1, 2, true, true><<<dim3(gx, 1u), 128, 0, s>>>(W, row_ids, rows, K, xq, 2, out, out_stride, 0);
+        pm::k_gemv_sk_q8_engine<8, 1, 2, true, false><<<dim3(gx, 1u), 128, 0, s>>>(W, row_ids, rows, K, xq, 2, out, out_stride, 0);
     } else if (N <= 4) {
-        pm::k_gemv_sk_q8_engine<8, 1, 4, true, true><<<dim3(gx, 1u), 128, 0, s>>>(W, row_ids, rows, K, xq, N, out, out_stride, 0);
+        pm::k_gemv_sk_q8_engine<8, 1, 4, true, false><<<dim3(gx, 1u), 128, 0, s>>>(W, row_ids, rows, K, xq, N, out, out_stride, 0);
     } else {
-        pm::k_gemv_sk_q8_engine<8, 1, 8, true, true><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 128, 0, s>>>(W, row_ids, rows, K, xq, N, out, out_stride, 0);
+        pm::k_gemv_sk_q8_engine<8, 1, 8, true, false><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 128, 0, s>>>(W, row_ids, rows, K, xq, N, out, out_stride, 0);
     }
 }
 
@@ -1496,13 +1496,13 @@ void gemv2_swiglu_s8_q8_halo(const uint8_t* Wg, const uint8_t* Wu, int rows, int
     const auto* xq = reinterpret_cast<const pm::Q8Block64*>(q8x);
     const unsigned gx = static_cast<unsigned>((rows + 3) / 4);
     if (N == 1) {
-        pm::k_gemv2_swiglu_s8_q8_engine<1, true><<<dim3(gx, 1u), 128, 0, s>>>(Wg, Wu, rows, K, xq, 1, out, out_stride);
+        pm::k_gemv2_swiglu_s8_q8_engine<1, false><<<dim3(gx, 1u), 128, 0, s>>>(Wg, Wu, rows, K, xq, 1, out, out_stride);
     } else if (N == 2) {
-        pm::k_gemv2_swiglu_s8_q8_engine<2, true><<<dim3(gx, 1u), 128, 0, s>>>(Wg, Wu, rows, K, xq, 2, out, out_stride);
+        pm::k_gemv2_swiglu_s8_q8_engine<2, false><<<dim3(gx, 1u), 128, 0, s>>>(Wg, Wu, rows, K, xq, 2, out, out_stride);
     } else if (N <= 4) {
-        pm::k_gemv2_swiglu_s8_q8_engine<4, true><<<dim3(gx, 1u), 128, 0, s>>>(Wg, Wu, rows, K, xq, N, out, out_stride);
+        pm::k_gemv2_swiglu_s8_q8_engine<4, false><<<dim3(gx, 1u), 128, 0, s>>>(Wg, Wu, rows, K, xq, N, out, out_stride);
     } else {
-        pm::k_gemv2_swiglu_s8_q8_engine<4, false><<<dim3(gx, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(Wg, Wu, rows, K, xq, N, out, out_stride);
+        pm::k_gemv2_swiglu_s8_q8_engine<8, false><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 128, 0, s>>>(Wg, Wu, rows, K, xq, N, out, out_stride);
     }
 }
 

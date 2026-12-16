@@ -24,16 +24,17 @@ struct CalibratedGfx1103 {
     static constexpr double kWmmaSplitOverheadS = 14.0e-6;
     static constexpr double kDispAqlS = 4.0e-6;
 
-    // Model-derived regime boundaries (calibrated against #61 29-point roofline sweep on gfx1103):
-    //   - Dense S8_K stays DRAM-bound on strip-mined Q8_1 v_dot4 (NT_tile=4, <=56 VGPR) up to N=16;
-    //     at N>=17 dot4 launches >=3 Y-blocks (weight re-reads), so 1-slice WMMA takes over at N >= 17.
-    //   - Dense S4_K..S6_K (0.52..0.77 B/w) crosses over to 1-slice WMMA at N >= 16.
-    //   - Routed MoE v_dot4 ceiling raised from c<=4 to c<=8 (eliminating 2..3.2x BN=16 WMMA padding waste).
-    //   - Hybrid WMMA + v_dot4 tail evaluates all candidate WMMA BN tiles when non-pow2 remainder is in 1..8.
-    static constexpr int kDenseS8WmmaMinN = 17;
-    static constexpr int kDenseSkWmmaMinN = 16;
-    static constexpr int kMoeDot4MaxC = 8;
-    static constexpr int kNtLoadMaxN = 8;          // Use RDNA3 SLC non-temporal weight loads for N <= 8 (#8 A2)
+    // Model-derived regime boundaries (calibrated against gfx1103 verify & roofline sweeps):
+    //   - Dense S8_K & S4_K..S6_K stay DRAM-bound on 1-pass v_dot4 (gy=1, NT_TILE=8) through N=8;
+    //     at N>=9 dot4 launches >=2 Y-blocks (2x weight reads), so 1-slice WMMA takes over at N >= 9.
+    //   - Routed MoE v_dot4 ceiling kMoeDot4MaxC=4 guarantees 1-pass <=60 VGPR dot4 (zero 2nd-pass weight
+    //     re-reads); c>=5 switches to 1-pass 64x16 WMMA.
+    //   - Non-temporal weight loads (NT_LOAD) disabled on non-64B-aligned S_K superblocks (58..262 B):
+    //     adjacent superblocks & 6B headers share L0/GL2 cache lines across lanes/waves on unified DDR5.
+    static constexpr int kDenseS8WmmaMinN = 9;
+    static constexpr int kDenseSkWmmaMinN = 9;
+    static constexpr int kMoeDot4MaxC = 4;
+    static constexpr int kNtLoadMaxN = 0;
     static constexpr double kHybridTailWasteThr = 0.15;
 };
 

@@ -2423,7 +2423,8 @@ bool Q4Mtp::step_single_and_seed_dev(const float* d_R, const int* d_tok_in, int 
     return true;
 }
 
-bool Q4Mtp::precapture_graphs(const Q4Engine::SpecDev& sd, const int* ns, int count, bool include_tree_batch, std::string& err) {
+bool Q4Mtp::precapture_graphs(const Q4Engine::SpecDev& sd, const int* ns, int count, bool include_tree_batch, std::string& err,
+                              const Q4Engine::TreeDev* td) {
     Impl& I = *p_;
     if (!I.arena || !I.use_graphs || !q4_kfd_replay_available()) return true;
     const int HD = I.c.hcD();
@@ -2462,6 +2463,28 @@ bool Q4Mtp::precapture_graphs(const Q4Engine::SpecDev& sd, const int* ns, int co
                 return true;
             };
             if (!I.run_graph(I.g_dyn_ref_lin[N], I.gstate_dyn_ref_lin[N], fn, err, /*capture_only=*/true)) return false;
+        }
+    }
+    // 2b. Tree refresh graphs for hot window sizes N when branching tree mode is active.
+    if (include_tree_batch && td && td->bonus_tok && td->win_slots &&
+        sd.R && sd.ids && sd.keep && sd.p0 && ns && count > 0) {
+        for (int i = 0; i < count; ++i) {
+            const int N = ns[i];
+            if (N < 2 || N > 16 || I.gstate_dyn_ref_tree[N] == 2) continue;
+            auto fn = [&](cudaStream_t st) -> bool {
+                gpu::build_refresh_tree_ids(sd.ids, td->bonus_tok, td->win_slots, sd.keep, N, I.d_ids, st);
+                gpu::gather_rows_by_slots(sd.R, td->win_slots, sd.keep, N, HD, I.d_Rtree, st);
+                gpu::scalar_sub(I.d_mtp_p0, sd.p0, I.d_pos_off, st);
+                attn_win_set_pos_dev(I.as, I.win, I.d_mtp_p0, 0, N, st);
+                auto nosec = [](const char*) {};
+                if (!I.body(N, I.d_Rtree, I.d_ids, 2, 0, sd.keep, nullptr, nosec, err)) return false;
+                gpu::scalar_sum(I.d_pn, I.d_mtp_p0, sd.keep, 0, st);
+                if (!cu_ok(cudaMemcpyAsync(I.d_Rtree, I.Rsel, static_cast<size_t>(HD) * sizeof(float), cudaMemcpyDeviceToDevice, st), "Rtree0 D2D", err)) return false;
+                I.head_top4(1, I.Rsel, I.d_top4, st);
+                pack_tree_report_kernel<<<1, 32, 0, st>>>(sd.keep, td->bonus_tok, td->win_slots, I.d_report);
+                return true;
+            };
+            if (!I.run_graph(I.g_dyn_ref_tree[N], I.gstate_dyn_ref_tree[N], fn, err, /*capture_only=*/true)) return false;
         }
     }
     // 3. Graphed N=1 fallback step + root top-4 seed.
@@ -2874,7 +2897,9 @@ bool SpecDecoder::start(const int* ids, int n, int done, int first_tok, std::str
         }
         if (hot_cnt > 0) {
             if (!eng_.precapture_window_graphs(hot_ns, hot_cnt, /*include_sampled=*/true, dcfg_.allow_branching, err)) return false;
-            if (!mtp_.precapture_graphs(eng_.spec_dev(), hot_ns, hot_cnt, dcfg_.allow_branching, err)) return false;
+            const Q4Engine::TreeDev td = eng_.tree_dev();
+            if (!mtp_.precapture_graphs(eng_.spec_dev(), hot_ns, hot_cnt, dcfg_.allow_branching, err,
+                                        dcfg_.allow_branching ? &td : nullptr)) return false;
         }
         precaptured_ = true;
     }
