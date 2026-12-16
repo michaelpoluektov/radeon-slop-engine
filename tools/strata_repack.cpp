@@ -7,7 +7,9 @@
 // Features (100% lossless, zero retraining, <64 MiB bounded working buffers, atomic tmp+rename):
 //   - 2 MiB superpage file alignment for Section 1 (dense trunk) and Section 4 (routed experts)
 //   - gfx1103 Wave32 TILE_16x64_W32_SOA (tile_layout_id = 2, format "S8_K_T16") pre-swizzling for
-//     eligible S8_K matrices (keeping embed_tokens and M%16!=0 matrices row-major S8_K)
+//     eligible S8_K matrices (M%16==0, K%256==0) and exact 0.0-ULP lossless F32 decoding for
+//     non-embed_tokens S8_K matrices with M%16!=0 (e.g. block_inject_weight [4, 8192]), keeping
+//     ONLY embed_tokens row-major S8_K for O_DIRECT random disk row reads
 //   - Offline reciprocal S_xd -> fp16(1/S_xd) in Section 4 routed expert slabs (safe zero/subnormal clamp;
 //     automatically detects & skips MTP sidecar slabs that have no S_xd prefix)
 //   - Exact lossless Cauchy-Schwarz lm_head pruning metadata in Section 2:
@@ -470,6 +472,7 @@ struct RepackSummary {
     bool sec1_2m_aligned = false;
     bool sec4_2m_aligned = false;
     uint32_t swizzled_tensors = 0;
+    uint32_t decoded_f32_tensors = 0;
     uint32_t kept_row_major_s8k = 0;
     uint32_t total_experts = 0;
     uint32_t inv_sxd_experts = 0;
@@ -487,6 +490,7 @@ struct RepackSummary {
     uint64_t lm_head_cs_proxy_bytes = 0;
     bool verified = false;
     uint32_t verify_rows_checked = 0;
+    uint32_t verify_f32_tensors_checked = 0;
     uint32_t verify_experts_checked = 0;
     uint32_t verify_cs_queries_checked = 0;
     uint32_t verify_cs_false_prunes = 0;
@@ -502,7 +506,7 @@ void print_usage(const char* prog) {
         "  --in <path>              Input .strata file (required)\n"
         "  --out <path>             Output .strata file, written atomically via <out>.tmp.<pid> (required)\n"
         "  --align-2m / --no-align-2m          Align Sec 1 & Sec 4 to 2 MiB (default: on)\n"
-        "  --swizzle-g11 / --no-swizzle-g11    Swizzle eligible S8_K -> TILE_16x64_W32_SOA (default: on)\n"
+        "  --swizzle-g11 / --no-swizzle-g11    Swizzle M%%16==0 S8_K -> S8_K_T16 & decode M%%16!=0 S8_K -> F32 (default: on)\n"
         "  --inv-sxd / --no-inv-sxd            Invert expert S_xd -> fp16(1/S_xd) in-place (default: on)\n"
         "  --lm-head-norms / --no-lm-head-norms Emit lossless lm_head Q4 proxy + FP16 norms in Sec 2 (default: on)\n"
         "  --strp-sort / --no-strp-sort        Sort Sec 4 experts by global STRP hotness (default: on)\n"
@@ -617,6 +621,8 @@ struct SwizzleVerifyRecord {
     uint64_t dst_rel_off = 0;
     bool is_swizzled = false;
     bool is_embed = false;
+    bool is_decoded_f32 = false;
+    uint64_t numel = 0;
 };
 
 bool verify_repacked_file(int in_fd,
@@ -672,6 +678,30 @@ bool verify_repacked_file(int in_fd,
         return false;
     }
 
+    // Verify zero non-embed_tokens S8_K dense tensors remain in Section 1 when --swizzle-g11 is enabled
+    if (opt.swizzle_g11) {
+        JVal out_man;
+        try {
+            out_man = strata::ling32::json::json_parse(out_manifest_str);
+        } catch (const std::exception& e) {
+            err = std::string("verify: failed to parse output manifest JSON: ") + e.what();
+            return false;
+        }
+        if (const JVal* trunk = out_man.get("trunk_tensors"); trunk && trunk->t == JVal::Arr) {
+            for (const JVal& t : trunk->a) {
+                if (t.t != JVal::Obj) continue;
+                const std::string fmt = t.get("format") ? t.get("format")->str() : std::string();
+                if (fmt != kOptFmtS8K) continue;
+                const std::string name = t.get("name") ? t.get("name")->str() : std::string();
+                const std::string res  = t.get("residency") ? t.get("residency")->str() : std::string();
+                if (!is_embed_tokens_name(name) && res != "host_ddr5_pinned") {
+                    err = "verify: non-embed_tokens S8_K dense tensor remains in Section 1: " + name;
+                    return false;
+                }
+            }
+        }
+    }
+
     std::mt19937 rng(0x57A7A123u);
 
     // 2. Verify random sample rows of swizzled S8_K_T16 tensors and embed_tokens row-major preservation
@@ -697,6 +727,30 @@ bool verify_repacked_file(int in_fd,
             }
             ++sum.verify_rows_checked;
         }
+    }
+
+    // Always verify EVERY lossless S8_K -> F32 decoded tensor 100% bit-for-bit (0.0 ULP)
+    for (const auto& rec : records) {
+        if (!rec.is_decoded_f32 || rec.numel == 0) continue;
+        const uint64_t total_sbs = rec.numel / kOptS8kSbWeights;
+        constexpr uint64_t kVerChunkSbs = 1024ull;
+        std::vector<uint8_t> src_buf(static_cast<size_t>(std::min(total_sbs, kVerChunkSbs)) * kOptS8kSbBytes);
+        std::vector<float> ref_f32(static_cast<size_t>(std::min(total_sbs, kVerChunkSbs)) * kOptS8kSbWeights);
+        std::vector<float> got_f32(ref_f32.size());
+        for (uint64_t sb0 = 0; sb0 < total_sbs; sb0 += kVerChunkSbs) {
+            const uint64_t cnt = std::min(kVerChunkSbs, total_sbs - sb0);
+            const size_t src_b = static_cast<size_t>(cnt) * kOptS8kSbBytes;
+            const size_t dst_b = static_cast<size_t>(cnt) * kOptS8kSbWeights * sizeof(float);
+            if (!pread_all(in_fd, src_buf.data(), src_b, in_s1 + rec.src_rel_off + sb0 * kOptS8kSbBytes, err)) return false;
+            if (!pread_all(out_fd, got_f32.data(), dst_b, out_s1 + rec.dst_rel_off + sb0 * kOptS8kSbWeights * sizeof(float), err)) return false;
+            decode_s8k_row(src_buf.data(), static_cast<uint32_t>(cnt * kOptS8kSbWeights), ref_f32.data(), false);
+            if (std::memcmp(ref_f32.data(), got_f32.data(), dst_b) != 0) {
+                err = "verify: lossless S8_K -> F32 bit-exact mismatch in " + rec.name;
+                return false;
+            }
+        }
+        ++sum.verify_f32_tensors_checked;
+        sum.verify_rows_checked += (rec.M > 0 ? rec.M : 1u);
     }
 
     // Verify up to 16 swizzled tensors (always including first & last, which covers lm_head)
@@ -948,13 +1002,13 @@ void print_summary(const Options& opt, const RepackSummary& s) {
             "\"sec1_offset\":%llu,\"sec1_bytes\":%llu,\"sec1_2m_aligned\":%s,"
             "\"sec2_in_bytes\":%llu,\"sec2_out_bytes\":%llu,"
             "\"sec4_offset\":%llu,\"sec4_bytes\":%llu,\"sec4_2m_aligned\":%s,"
-            "\"swizzled_tensors\":%u,\"kept_row_major_s8k\":%u,"
+            "\"swizzled_tensors\":%u,\"decoded_f32_tensors\":%u,\"kept_row_major_s8k\":%u,"
             "\"total_experts\":%u,\"inv_sxd_experts\":%u,\"sxd_is_inv\":%s,"
             "\"strp_sorted\":%s,\"strp_was_already_sorted\":%s,"
             "\"experts_q4\":%s,\"experts_q4_requantized_mats\":%u,\"experts_q4_preserved_s4k_mats\":%u,"
             "\"slim_aux_dropped_count\":%u,\"slim_aux_saved_bytes\":%llu,"
             "\"lm_head_cs\":%s,\"lm_head_cs_norms_bytes\":%llu,\"lm_head_cs_proxy_bytes\":%llu,"
-            "\"verified\":%s,\"verify_rows_checked\":%u,\"verify_experts_checked\":%u,"
+            "\"verified\":%s,\"verify_rows_checked\":%u,\"verify_f32_tensors_checked\":%u,\"verify_experts_checked\":%u,"
             "\"verify_cs_queries_checked\":%u,\"verify_cs_false_prunes\":%u}\n",
             in_esc.c_str(), out_esc.c_str(),
             static_cast<unsigned long long>(s.in_bytes), static_cast<unsigned long long>(s.out_bytes),
@@ -964,7 +1018,7 @@ void print_summary(const Options& opt, const RepackSummary& s) {
             static_cast<unsigned long long>(s.sec2_in_bytes), static_cast<unsigned long long>(s.sec2_out_bytes),
             static_cast<unsigned long long>(s.sec4_offset), static_cast<unsigned long long>(s.sec4_bytes),
             s.sec4_2m_aligned ? "true" : "false",
-            s.swizzled_tensors, s.kept_row_major_s8k,
+            s.swizzled_tensors, s.decoded_f32_tensors, s.kept_row_major_s8k,
             s.total_experts, s.inv_sxd_experts, s.sxd_is_inv ? "true" : "false",
             s.strp_sorted ? "true" : "false", s.strp_was_already_sorted ? "true" : "false",
             s.experts_q4 ? "true" : "false", s.experts_q4_requantized_mats, s.experts_q4_preserved_s4k_mats,
@@ -973,7 +1027,7 @@ void print_summary(const Options& opt, const RepackSummary& s) {
             static_cast<unsigned long long>(s.lm_head_cs_norms_bytes),
             static_cast<unsigned long long>(s.lm_head_cs_proxy_bytes),
             s.verified ? "true" : "false",
-            s.verify_rows_checked, s.verify_experts_checked,
+            s.verify_rows_checked, s.verify_f32_tensors_checked, s.verify_experts_checked,
             s.verify_cs_queries_checked, s.verify_cs_false_prunes);
         return;
     }
@@ -982,9 +1036,9 @@ void print_summary(const Options& opt, const RepackSummary& s) {
     const double out_mib = static_cast<double>(s.out_bytes) / (1024.0 * 1024.0);
     std::printf("strata_repack: %s -> %s\n", opt.in_path.c_str(), opt.out_path.c_str());
     std::printf("  Size          : %.2f MiB -> %.2f MiB (%+.2f MiB)\n", in_mib, out_mib, out_mib - in_mib);
-    std::printf("  Tile layout   : %u -> %u (%u swizzled S8_K_T16, %u row-major S8_K kept)\n",
+    std::printf("  Tile layout   : %u -> %u (%u swizzled S8_K_T16, %u decoded F32, %u row-major S8_K kept)\n",
                 static_cast<unsigned>(s.in_tile_layout_id), static_cast<unsigned>(s.out_tile_layout_id),
-                s.swizzled_tensors, s.kept_row_major_s8k);
+                s.swizzled_tensors, s.decoded_f32_tensors, s.kept_row_major_s8k);
     std::printf("  Alignment     : Sec1 off=%llu (2MiB=%s), Sec4 off=%llu (2MiB=%s)\n",
                 static_cast<unsigned long long>(s.sec1_offset), s.sec1_2m_aligned ? "yes" : "no",
                 static_cast<unsigned long long>(s.sec4_offset), s.sec4_2m_aligned ? "yes" : "no");
@@ -1007,8 +1061,8 @@ void print_summary(const Options& opt, const RepackSummary& s) {
                     static_cast<double>(s.lm_head_cs_proxy_bytes) / (1024.0 * 1024.0));
     }
     if (s.verified) {
-        std::printf("  Verify        : PASS (%u rows, %u experts, %u CS checks, %u false prunes)\n",
-                    s.verify_rows_checked, s.verify_experts_checked,
+        std::printf("  Verify        : PASS (%u rows, %u F32 tensors, %u experts, %u CS checks, %u false prunes)\n",
+                    s.verify_rows_checked, s.verify_f32_tensors_checked, s.verify_experts_checked,
                     s.verify_cs_queries_checked, s.verify_cs_false_prunes);
     }
 }
@@ -1221,6 +1275,7 @@ int run_repack(const Options& opt) {
                 const uint64_t dst_rel_off = writer.pos - s1_start;
 
                 const bool eligible_s8k = opt.swizzle_g11 && is_swizzle_eligible_s8k(name, fmt, shape, res);
+                const bool eligible_f32 = opt.swizzle_g11 && !eligible_s8k && is_f32_decode_eligible_s8k(name, fmt, shape, res);
                 if (is_lm_head_name(name) && fmt == kOptFmtS8K && shape.size() == 2 &&
                     shape[0] > 0 && shape[1] > 0 && (shape[1] % kOptS8kSbWeights) == 0) {
                     found_lm_head_s8k = true;
@@ -1329,7 +1384,40 @@ int run_repack(const Options& opt) {
                     jobj_set(t, "offset", jval_int(static_cast<int64_t>(dst_rel_off)));
                     jobj_set(t, "bytes", jval_int(static_cast<int64_t>(info.total_bytes)));
                     ++sum.swizzled_tensors;
-                    verify_records.push_back({name, M, K, src_off, dst_rel_off, true, false});
+                    verify_records.push_back({name, M, K, src_off, dst_rel_off, true, false, false, 0});
+                } else if (eligible_f32) {
+                    // Lossless exact 0.0-ULP S8_K -> F32 decode for non-embed_tokens M%16!=0 tensors (e.g. block_inject_weight [4, 8192])
+                    uint64_t numel = 1;
+                    for (int64_t d : shape) numel *= static_cast<uint64_t>(d);
+                    const uint64_t total_sbs = numel / kOptS8kSbWeights;
+                    const uint64_t expected_src = total_sbs * kOptS8kSbBytes;
+                    if (src_len != expected_src) {
+                        return fail_cleanup("S8_K tensor " + name + " byte size mismatch (" +
+                                            std::to_string(src_len) + " != " + std::to_string(expected_src) + ")");
+                    }
+                    const uint64_t out_bytes = numel * sizeof(float);
+                    constexpr uint64_t kDecChunkSbs = 4096ull;  // <= 1.07 MiB src, 4 MiB dst
+                    std::vector<uint8_t> src_buf(static_cast<size_t>(std::min(total_sbs, kDecChunkSbs)) * kOptS8kSbBytes);
+                    std::vector<float> f32_buf(static_cast<size_t>(std::min(total_sbs, kDecChunkSbs)) * kOptS8kSbWeights);
+                    for (uint64_t sb0 = 0; sb0 < total_sbs; sb0 += kDecChunkSbs) {
+                        const uint64_t cnt = std::min(kDecChunkSbs, total_sbs - sb0);
+                        const size_t read_b = static_cast<size_t>(cnt) * kOptS8kSbBytes;
+                        const size_t write_b = static_cast<size_t>(cnt) * kOptS8kSbWeights * sizeof(float);
+                        if (!pread_all(in_fd, src_buf.data(), read_b, in_s1_base + src_off + sb0 * kOptS8kSbBytes, err)) {
+                            return fail_cleanup(err);
+                        }
+                        decode_s8k_row(src_buf.data(), static_cast<uint32_t>(cnt * kOptS8kSbWeights), f32_buf.data(), false);
+                        if (!writer.write(f32_buf.data(), write_b, err)) return fail_cleanup(err);
+                    }
+                    jobj_set(t, "format", jval_str("F32"));
+                    jobj_set(t, "orig_format", jval_str(kOptFmtS8K));
+                    jobj_set(t, "offset", jval_int(static_cast<int64_t>(dst_rel_off)));
+                    jobj_set(t, "bytes", jval_int(static_cast<int64_t>(out_bytes)));
+                    ++sum.decoded_f32_tensors;
+                    verify_records.push_back({name,
+                                              shape.size() >= 1 ? static_cast<uint32_t>(shape[0]) : 0u,
+                                              shape.size() >= 2 ? static_cast<uint32_t>(shape[1]) : 0u,
+                                              src_off, dst_rel_off, false, false, true, numel});
                 } else {
                     if (!writer.copy_from(in_fd, in_s1_base + src_off, src_len, io_buf, err)) {
                         return fail_cleanup(err);
@@ -1339,10 +1427,13 @@ int run_repack(const Options& opt) {
                         ++sum.kept_row_major_s8k;
                         if (is_embed_tokens_name(name) && shape.size() == 2) {
                             verify_records.push_back({name, static_cast<uint32_t>(shape[0]), static_cast<uint32_t>(shape[1]),
-                                                      src_off, dst_rel_off, false, true});
+                                                      src_off, dst_rel_off, false, true, false, 0});
                         }
                     } else if (fmt == kOptFmtS8KT16) {
                         ++sum.swizzled_tensors;
+                    } else if (fmt == "F32" && t.get("orig_format") && t.get("orig_format")->t == JVal::Str &&
+                               t.get("orig_format")->s == kOptFmtS8K) {
+                        ++sum.decoded_f32_tensors;
                     }
                 }
             }
@@ -1891,6 +1982,7 @@ int run_repack(const Options& opt) {
             jobj_set(opt_obj, "experts_q4_preserved_s4k_mats", jval_int(sum.experts_q4_preserved_s4k_mats));
         }
         jobj_set(opt_obj, "swizzled_tensors", jval_int(sum.swizzled_tensors));
+        jobj_set(opt_obj, "decoded_f32_tensors", jval_int(sum.decoded_f32_tensors));
         jobj_set(opt_obj, "kept_row_major_s8k", jval_int(sum.kept_row_major_s8k));
         jobj_set(opt_obj, "lm_head_cs", jval_bool(sum.lm_head_cs));
         if (sum.lm_head_cs) {

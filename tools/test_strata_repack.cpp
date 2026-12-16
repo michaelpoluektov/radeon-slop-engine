@@ -438,7 +438,7 @@ void build_synthetic_fixtures(const fs::path& dir, SyntheticTruth& tr) {
     tr.lm_head_s8k = make_s8k(V, D, true);
     tr.embed_s8k   = make_s8k(V, D, false);
     tr.qkv_s8k     = make_s8k(64, D, false);
-    tr.inj_s8k     = make_s8k(4, D, false);  // M=4 (%16 != 0) -> MUST stay row-major S8_K
+    tr.inj_s8k     = make_s8k(4, D, false);  // M=4 (%16 != 0) -> losslessly decoded to exact F32 (0.0 ULP)
 
     // Build 8 expert slabs (mixed codecs: S2_E8P=7, S3_K=3, S4_K=4)
     tr.expert_slabs.resize(n_tot_exp);
@@ -673,24 +673,46 @@ void test_end_to_end_repack(const std::string& repack_bin, const fs::path& work_
     CHECK(!rd.opt_metadata().experts_q4, "default compact-v3 has experts_q4==false");
     CHECK(rd.has_lm_head_cs(), "has_lm_head_cs==true");
     CHECK(rd.opt_metadata().swizzled_tensors == 2u, "swizzled_tensors==2 (got %u)", rd.opt_metadata().swizzled_tensors);
-    CHECK(rd.opt_metadata().kept_row_major_s8k == 2u, "kept_row_major_s8k==2 (got %u)", rd.opt_metadata().kept_row_major_s8k);
+    CHECK(rd.opt_metadata().decoded_f32_tensors == 1u, "decoded_f32_tensors==1 (got %u)", rd.opt_metadata().decoded_f32_tensors);
+    CHECK(rd.opt_metadata().kept_row_major_s8k == 1u, "kept_row_major_s8k==1 (got %u)", rd.opt_metadata().kept_row_major_s8k);
 
     const JVal man = strata::ling32::json::json_parse(rd.manifest_json());
     const JVal& trunk = man.at("trunk_tensors");
     const JVal& sec2_tbl = man.at("section2_preknowing");
 
-    // 2d. Verify embed_tokens & M=4 block_inject_weight remained row-major S8_K byte-for-byte
+    // 2d. Assert ZERO non-embed_tokens S8_K dense tensors remain in Sec 1;
+    //     embed_tokens stayed byte-identical S8_K; M=4 block_inject_weight losslessly decoded to exact F32 (0.0 ULP)
     {
+        uint32_t non_embed_s8k = 0;
+        for (const auto& t : trunk.a) {
+            if (t.t != JVal::Obj) continue;
+            const std::string fmt = t.get("format") ? t.get("format")->str() : std::string();
+            const std::string name = t.get("name") ? t.get("name")->str() : std::string();
+            if (fmt == "S8_K" && !is_embed_tokens_name(name)) ++non_embed_s8k;
+        }
+        CHECK(non_embed_s8k == 0u, "expected 0 non-embed_tokens S8_K tensors in repacked Sec 1 (got %u)", non_embed_s8k);
+
         const JVal* emb = find_tensor_json(trunk, "model.language_model.embed_tokens.weight");
         const JVal* inj = find_tensor_json(trunk, "model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight");
         CHECK(emb && emb->at("format").str() == "S8_K", "embed_tokens kept row-major S8_K");
-        CHECK(inj && inj->at("format").str() == "S8_K", "block_inject_weight (M=4) kept row-major S8_K");
+        CHECK(inj && inj->at("format").str() == "F32" && inj->get("orig_format") && inj->at("orig_format").str() == "S8_K",
+              "block_inject_weight (M=4) losslessly decoded S8_K -> F32");
+        CHECK(inj && static_cast<uint64_t>(inj->at("bytes").i()) == 4ull * tr.D * sizeof(float),
+              "block_inject_weight F32 byte count");
+        CHECK(inj && (static_cast<uint64_t>(inj->at("offset").i()) % 256u) == 0,
+              "block_inject_weight F32 256 B aligned");
+
         std::vector<uint8_t> got_emb(static_cast<size_t>(emb->at("bytes").i()));
-        std::vector<uint8_t> got_inj(static_cast<size_t>(inj->at("bytes").i()));
+        std::vector<float> got_inj(4u * tr.D);
+        std::vector<float> ref_inj(4u * tr.D);
         CHECK(rd.read_at(rd.header().sections[1].file_offset + static_cast<uint64_t>(emb->at("offset").i()), got_emb.data(), got_emb.size(), err), "read embed");
-        CHECK(rd.read_at(rd.header().sections[1].file_offset + static_cast<uint64_t>(inj->at("offset").i()), got_inj.data(), got_inj.size(), err), "read inj");
+        CHECK(rd.read_at(rd.header().sections[1].file_offset + static_cast<uint64_t>(inj->at("offset").i()), got_inj.data(), got_inj.size() * sizeof(float), err), "read inj F32");
         CHECK(got_emb == tr.embed_s8k, "embed_tokens byte-for-byte identical");
-        CHECK(got_inj == tr.inj_s8k, "block_inject_weight byte-for-byte identical");
+        for (uint32_t r = 0; r < 4u; ++r) {
+            decode_s8k_row(tr.inj_s8k.data() + r * (tr.D / 256u) * 262u, tr.D, ref_inj.data() + r * tr.D, false);
+        }
+        CHECK(std::memcmp(got_inj.data(), ref_inj.data(), got_inj.size() * sizeof(float)) == 0,
+              "block_inject_weight F32 100%% bit-exact (0.0 ULP) vs exact S8_K decode");
     }
 
     // 2e. Verify swizzled in_proj_qkv & lm_head parity against original S8_K
@@ -902,6 +924,9 @@ void test_end_to_end_repack(const std::string& repack_bin, const fs::path& work_
         StrataFileReader rd2;
         CHECK(rd2.open(main_out2.string(), err), "open idempotent repacked file: %s", err.c_str());
         CHECK(rd2.tile_layout_id() == TILE_LAYOUT_16x64_W32_SOA, "idem tile_layout_id==2");
+        CHECK(rd2.opt_metadata().swizzled_tensors == 2u, "idem swizzled_tensors==2");
+        CHECK(rd2.opt_metadata().decoded_f32_tensors == 1u, "idem decoded_f32_tensors==1");
+        CHECK(rd2.opt_metadata().kept_row_major_s8k == 1u, "idem kept_row_major_s8k==1");
         CHECK(rd2.sxd_is_inv(), "idem sxd_is_inv==true");
         CHECK(rd2.has_lm_head_cs(), "idem has_lm_head_cs==true");
         for (uint32_t k = 0; k < tr.n_layers * tr.n_exp; ++k) {
