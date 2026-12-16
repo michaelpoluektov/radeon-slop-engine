@@ -202,7 +202,11 @@ set(Q4_GPU_SOURCES
   src/q4lite/q4_gemv.cu
   src/q4lite/q4_hc.cu
   src/q4lite/q4_router.cu
-  src/q4lite/q4_moe.cu
+  src/q4lite/pm_wmma_lowbit.cu
+  src/q4lite/pm_wmma_midbit.cu
+  src/q4lite/pm_wmma_s8_bf16.cu
+  src/q4lite/pm_gemv_moe.cu
+  src/q4lite/q4_moe_host.cu
   src/q4lite/q4_engine.cu
   src/q4lite/q4_mtp.cu
   src/q4lite/q4_spec.cu

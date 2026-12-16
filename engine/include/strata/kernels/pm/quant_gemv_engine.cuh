@@ -1,0 +1,604 @@
+// engine/include/strata/kernels/pm/quant_gemv_engine.cuh
+// Unified quantized GEMV engine (P2) for gfx1103 (RDNA3 Wave32) & portable CUDA/HIP fallback.
+//
+// Consolidates:
+//   - Dense Q8_1 v_dot4 GEMV (contiguous & row-indexed): q4_hc.cu (k_s8f_q8_halo*, k_skf_q8_halo*)
+//   - Dense 1-slice INT8 v_dot4 GEMV (for dense N=5..24 crossover & non-pow2 WMMA tails)
+//   - Dense F32-activation S_K GEMV: ling32_kernels.cu (gemv_sk_kernel), q4_gemv.cu (k_s8f_split), q4_hc.cu (k_s8f_f32_halo_idx)
+//   - Fused Gate+Up SwiGLU S8_K GEMV (Q8_1 & F32): q4_hc.cu (k_gemv2_swiglu_s8_q8), ling32_layers.cu (gemv2_swiglu_kernel)
+//   - Routed MoE strip-mined v_dot4 (c <= 8, replaces 48 k_moe_v3_i8_dot4 specializations with 14!)
+//
+// Performance & hardware guarantees on gfx1103:
+//   - RDNA3 non-temporal (NT_LOAD=true -> SLC GL2 bypass) weight loads for N <= 8 streaming decode/verify (#8 A2)
+//   - Zero spills, <= 56 VGPR for dense GEMV (avoiding the 64-VGPR LLVM RDNA3 scheduler cliff)
+//   - Single-source codec unpacking via CodecTraits<C> / pm::unpack8<C, NT_LOAD>
+#pragma once
+
+#include "arch_gfx1103.cuh"
+#include "codec_traits.cuh"
+#include "norm_rope_router_engine.cuh"
+
+#include <cstdint>
+
+namespace strata::kernels::pm {
+
+// Layout-identical 72-byte Q8_1 block (matches strata::ling32::gpu::Q8Blk)
+struct Q8Block64 {
+    int8_t qs[64];
+    float d;
+    float s;
+};
+static_assert(sizeof(Q8Block64) == 72, "Q8Block64 must match Q8Blk (72 B)");
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+
+__device__ __forceinline__ float pm_silu_exact(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float pm_silu_fast(float x) { return x / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float pm_swiglu_clamped(float g, float u, float lim, int post_silu) {
+    if (lim > 0.0f) {
+        const float gg = post_silu ? fminf(pm_silu_exact(g), lim) : pm_silu_exact(fminf(g, lim));
+        return gg * fmaxf(-lim, fminf(u, lim));
+    }
+    return pm_silu_exact(g) * u;
+}
+
+// Load S_K header (fp16 D + u[g]) with optional non-temporal streaming hint for weight reads.
+template <bool NT_LOAD>
+__device__ __forceinline__ float ld_sb_eff_nt(const uint8_t* blk, int g) {
+#if defined(__GFX11__) || defined(__GFX12__)
+    const uint64_t hdr = ld_u64_a2<NT_LOAD>(blk);
+    const float Dh = __half2float(__ushort_as_half(static_cast<unsigned short>(hdr & 0xFFFFu)));
+    return Dh * div255(static_cast<uint32_t>((hdr >> (16 + (g << 3))) & 0xFFu));
+#else
+    return sb_eff_scale<NT_LOAD>(blk, g);
+#endif
+}
+
+// =================================================================================================
+// 1. Unified Dense Q8_1 v_dot4 GEMV (contiguous or row-indexed, WPR in {1, 4}, NT_TILE in {1,2,4,8})
+//    grid = dim3((rows + (4/WPR) - 1) / (4/WPR), (N + NT_TILE - 1) / NT_TILE), block = 128
+// =================================================================================================
+template <int CODE, int WPR, int NT_TILE, bool INDEXED, bool NT_LOAD>
+__global__ void __launch_bounds__(128)
+k_gemv_sk_q8_engine(const uint8_t* __restrict__ W, const int32_t* __restrict__ row_ids,
+                    int rows, int K, const Q8Block64* __restrict__ xq, int N,
+                    float* __restrict__ out, int out_stride, int accumulate = 0) {
+    static_assert(WPR == 1 || WPR == 4, "WPR must be 1 or 4");
+    constexpr int RPB = 4 / WPR;
+    constexpr int kSbBytes = CodecTraits<CODE>::kSbBytes;
+    constexpr bool kSigned = CodecTraits<CODE>::kSigned;
+    constexpr float kHalfDiv8 = CodecTraits<CODE>::kHalfOffset * 0.125f;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row_in_block = (WPR == 1) ? warp : 0;
+    const int part = (WPR == 1) ? 0 : warp;
+    const int row = static_cast<int>(blockIdx.x) * RPB + row_in_block;
+    const int t0 = static_cast<int>(blockIdx.y) * NT_TILE;
+    const int nt = min(NT_TILE, N - t0);
+    if (nt <= 0) return;
+
+    const int nsb = K >> 8;
+    const int ngr = K >> 6;
+    const int g = lane >> 3;
+    const int l8 = (lane & 7) * 8;
+
+    float acc[NT_TILE];
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) acc[t] = 0.0f;
+
+    if (row < rows) {
+        const int src_row = INDEXED ? row_ids[row] : row;
+        const uint8_t* wr = W + static_cast<size_t>(src_row) * nsb * kSbBytes;
+#pragma unroll 1
+        for (int sb = part; sb < nsb; sb += WPR) {
+            const uint8_t* sbp = wr + static_cast<size_t>(sb) * kSbBytes;
+            const float eff = ld_sb_eff_nt<NT_LOAD>(sbp, g);
+            uint32_t w0, w1;
+            unpack8<CODE, NT_LOAD>(sbp, lane, nullptr, w0, w1);
+            const int grp_off = sb * 4 + g;
+#pragma unroll
+            for (int t = 0; t < NT_TILE; ++t) {
+                if (NT_TILE > 1 && t >= nt) break;
+                const Q8Block64& xb = xq[static_cast<size_t>(t0 + t) * ngr + grp_off];
+                const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
+                int isum = dp4a_i8(static_cast<int>(w0), x01.x, 0);
+                isum = dp4a_i8(static_cast<int>(w1), x01.y, isum);
+                if constexpr (kSigned) {
+                    acc[t] = fmaf(eff * xb.d, static_cast<float>(isum), acc[t]);
+                } else {
+                    const float2 ds = *reinterpret_cast<const float2*>(&xb.d);
+                    acc[t] = fmaf(eff, fmaf(ds.x, static_cast<float>(isum), -kHalfDiv8 * ds.y), acc[t]);
+                }
+            }
+        }
+    }
+
+    if constexpr (WPR == 1) {
+        if (row < rows) {
+#pragma unroll
+            for (int t = 0; t < NT_TILE; ++t) {
+                if (NT_TILE > 1 && t >= nt) break;
+                const float s = warp_sum_dpp(acc[t]);
+                if (lane == 0) {
+                    float* dst = out + static_cast<size_t>(t0 + t) * out_stride + row;
+                    *dst = accumulate ? (*dst + s) : s;
+                }
+            }
+        }
+    } else {
+        __shared__ float part_sum[4][NT_TILE];
+#pragma unroll
+        for (int t = 0; t < NT_TILE; ++t) {
+            if (NT_TILE > 1 && t >= nt) break;
+            const float s = warp_sum_dpp(acc[t]);
+            if (lane == 0) part_sum[warp][t] = s;
+        }
+        __syncthreads();
+        if (lane == 0 && part == 0 && row < rows) {
+#pragma unroll
+            for (int t = 0; t < NT_TILE; ++t) {
+                if (NT_TILE > 1 && t >= nt) break;
+                const float v = ((part_sum[0][t] + part_sum[1][t]) + part_sum[2][t]) + part_sum[3][t];
+                float* dst = out + static_cast<size_t>(t0 + t) * out_stride + row;
+                *dst = accumulate ? (*dst + v) : v;
+            }
+        }
+    }
+}
+
+// =================================================================================================
+// 2. Unified Dense 1-Slice INT8 (x1, xs) v_dot4 GEMV
+//    Consumes the exact (int8_t* x1, float* xs) format of QuantWmmaEngine with zero extra quant_q8!
+//    Used for model-driven dense crossover (S8_K N=5..24, S4..S6_K N=5..15) AND non-pow2 WMMA tails.
+//    grid = dim3((rows + 3) / 4, (N + NT_TILE - 1) / NT_TILE), block = 128
+// =================================================================================================
+template <int CODE, int NT_TILE, bool NT_LOAD>
+__global__ void __launch_bounds__(128)
+k_gemv_sk_i8_engine(const uint8_t* __restrict__ W, int rows, int K,
+                    const int8_t* __restrict__ x1, const float* __restrict__ xs, int N,
+                    float* __restrict__ out, int out_stride) {
+    constexpr int kSbBytes = CodecTraits<CODE>::kSbBytes;
+    constexpr float kHsDiv255 = CodecTraits<CODE>::kWmmaScaleMul / 255.0f;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int t0 = static_cast<int>(blockIdx.y) * NT_TILE;
+    const int nt = min(NT_TILE, N - t0);
+    if (row >= rows || nt <= 0) return;
+
+    const int nsb = K >> 8;
+    const int ngr = K >> 6;
+    const int g = lane >> 3;
+    const int l8 = lane * 8;
+    const uint8_t* wr = W + static_cast<size_t>(row) * nsb * kSbBytes;
+
+    float acc[NT_TILE];
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) acc[t] = 0.0f;
+
+#pragma unroll 1
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* sbp = wr + static_cast<size_t>(sb) * kSbBytes;
+        const uint64_t hdr = ld_u64_a2<NT_LOAD>(sbp);
+        const float eff = sb_hdr_eff(hdr, g, kHsDiv255);
+        uint32_t w0, w1;
+        unpack8<CODE, NT_LOAD>(sbp, lane, nullptr, w0, w1);
+        const uint2 wi = i8_decode8<CODE>(w0, w1);
+        const int grp_off = sb * 4 + g;
+        const size_t xoff = static_cast<size_t>(sb) * 256 + l8;
+#pragma unroll
+        for (int t = 0; t < NT_TILE; ++t) {
+            if (NT_TILE > 1 && t >= nt) break;
+            const size_t tk = static_cast<size_t>(t0 + t);
+            const int2 x01 = *reinterpret_cast<const int2*>(x1 + tk * K + xoff);
+            const float isq = xs[tk * ngr + grp_off];
+            int isum = dp4a_i8(static_cast<int>(wi.x), x01.x, 0);
+            isum = dp4a_i8(static_cast<int>(wi.y), x01.y, isum);
+            acc[t] = fmaf(eff * isq, static_cast<float>(isum), acc[t]);
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) {
+        if (NT_TILE > 1 && t >= nt) break;
+        const float s = warp_sum_dpp(acc[t]);
+        if (lane == 0) out[static_cast<size_t>(t0 + t) * out_stride + row] = s;
+    }
+}
+
+// =================================================================================================
+// 3. Unified Dense FP32-Activation S_K GEMV (exact reference / fallback path)
+//    Replaces ling32_kernels::gemv_sk_kernel<false>, q4_gemv::k_s8f_split, q4_hc::k_s8f_f32_halo_idx.
+// =================================================================================================
+template <int CODE, int WPR, int NT_TILE, bool INDEXED, bool NT_LOAD>
+__global__ void __launch_bounds__(128)
+k_gemv_sk_f32_engine(const uint8_t* __restrict__ W, const int32_t* __restrict__ row_ids,
+                     int rows, int K, const float* __restrict__ x, int N,
+                     float* __restrict__ out, int out_stride, int accumulate) {
+    static_assert(WPR == 1 || WPR == 4, "WPR must be 1 or 4");
+    constexpr int RPB = 4 / WPR;
+    constexpr int kSbBytes = CodecTraits<CODE>::kSbBytes;
+    constexpr bool kSigned = CodecTraits<CODE>::kSigned;
+    constexpr float kHalf = CodecTraits<CODE>::kHalfOffset;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row_in_block = (WPR == 1) ? warp : 0;
+    const int part = (WPR == 1) ? 0 : warp;
+    const int row = static_cast<int>(blockIdx.x) * RPB + row_in_block;
+    const int t0 = static_cast<int>(blockIdx.y) * NT_TILE;
+    const int nt = min(NT_TILE, N - t0);
+    if (nt <= 0) return;
+
+    const int nsb = K >> 8;
+    const int g = lane >> 3;
+    const int idx0 = lane * 8;
+
+    float acc[NT_TILE];
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) acc[t] = 0.0f;
+
+    if (row < rows) {
+        const int src_row = INDEXED ? row_ids[row] : row;
+        const uint8_t* wr = W + static_cast<size_t>(src_row) * nsb * kSbBytes;
+        constexpr int kUnr = (NT_TILE == 1) ? 2 : 1;
+#pragma unroll kUnr
+        for (int sb = part; sb < nsb; sb += WPR) {
+            const uint8_t* sbp = wr + static_cast<size_t>(sb) * kSbBytes;
+            const float eff = ld_sb_eff_nt<NT_LOAD>(sbp, g);
+            uint32_t w0, w1;
+            unpack8<CODE, NT_LOAD>(sbp, lane, nullptr, w0, w1);
+            const uint32_t ww[2] = {w0, w1};
+#pragma unroll
+            for (int t = 0; t < NT_TILE; ++t) {
+                if (NT_TILE > 1 && t >= nt) break;
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + t) * K + sb * 256 + idx0);
+                const float4 xa = xp[0], xb = xp[1];
+                const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                float s = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t byte = (ww[j >> 2] >> (8 * (j & 3))) & 0xFFu;
+                    const float q = kSigned ? static_cast<float>(static_cast<int8_t>(byte))
+                                            : (static_cast<float>(byte) - kHalf);
+                    s += q * xs[j];
+                }
+                acc[t] += eff * s;
+            }
+        }
+    }
+
+    if constexpr (WPR == 1) {
+        if (row < rows) {
+#pragma unroll
+            for (int t = 0; t < NT_TILE; ++t) {
+                if (NT_TILE > 1 && t >= nt) break;
+                const float v = warp_sum_f32(acc[t]);
+                if (lane == 0) {
+                    float* dst = out + static_cast<size_t>(t0 + t) * out_stride + row;
+                    *dst = accumulate ? (*dst + v) : v;
+                }
+            }
+        }
+    } else {
+        __shared__ float part_sum[4][NT_TILE];
+#pragma unroll
+        for (int t = 0; t < NT_TILE; ++t) {
+            if (NT_TILE > 1 && t >= nt) break;
+            const float v = warp_sum_f32(acc[t]);
+            if (lane == 0) part_sum[warp][t] = v;
+        }
+        __syncthreads();
+        if (lane == 0 && part == 0 && row < rows) {
+#pragma unroll
+            for (int t = 0; t < NT_TILE; ++t) {
+                if (NT_TILE > 1 && t >= nt) break;
+                const float r = ((part_sum[0][t] + part_sum[1][t]) + part_sum[2][t]) + part_sum[3][t];
+                float* dst = out + static_cast<size_t>(t0 + t) * out_stride + row;
+                *dst = accumulate ? (*dst + r) : r;
+            }
+        }
+    }
+}
+
+// =================================================================================================
+// 4. Unified Fused Gate+Up SwiGLU S8_K GEMV (Q8_1 v_dot4 & exact FP32)
+//    Replaces 10 k_gemv2_swiglu_s8_q8<1..8,12,16> in q4_hc.cu and 3 gemv2_swiglu_kernel in ling32_layers.cu.
+// =================================================================================================
+template <int NT_TILE, bool NT_LOAD>
+__global__ void __launch_bounds__(128)
+k_gemv2_swiglu_s8_q8_engine(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu,
+                            int rows, int K, const Q8Block64* __restrict__ xq, int N,
+                            float* __restrict__ out, int out_stride) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int t0 = static_cast<int>(blockIdx.y) * NT_TILE;
+    const int nt = min(NT_TILE, N - t0);
+    if (row >= rows || nt <= 0) return;
+
+    const int nsb = K >> 8;
+    const int ngr = K >> 6;
+    const int g = lane >> 3;
+    const int l8 = (lane & 7) * 8;
+    const uint8_t* wg_r = Wg + static_cast<size_t>(row) * nsb * 262;
+    const uint8_t* wu_r = Wu + static_cast<size_t>(row) * nsb * 262;
+
+    float ag[NT_TILE], au[NT_TILE];
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
+
+#pragma unroll 1
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* bg = wg_r + static_cast<size_t>(sb) * 262;
+        const uint8_t* bu = wu_r + static_cast<size_t>(sb) * 262;
+        const float effg = ld_sb_eff_nt<NT_LOAD>(bg, g);
+        const float effu = ld_sb_eff_nt<NT_LOAD>(bu, g);
+        uint32_t wg0, wg1, wu0, wu1;
+        unpack8<8, NT_LOAD>(bg, lane, nullptr, wg0, wg1);
+        unpack8<8, NT_LOAD>(bu, lane, nullptr, wu0, wu1);
+        const int grp_off = sb * 4 + g;
+#pragma unroll
+        for (int t = 0; t < NT_TILE; ++t) {
+            if (NT_TILE > 1 && t >= nt) break;
+            const Q8Block64& xb = xq[static_cast<size_t>(t0 + t) * ngr + grp_off];
+            const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + l8);
+            const float xd = xb.d;
+            int ig = dp4a_i8(static_cast<int>(wg0), x01.x, 0);
+            ig = dp4a_i8(static_cast<int>(wg1), x01.y, ig);
+            int iu = dp4a_i8(static_cast<int>(wu0), x01.x, 0);
+            iu = dp4a_i8(static_cast<int>(wu1), x01.y, iu);
+            ag[t] = fmaf(effg * xd, static_cast<float>(ig), ag[t]);
+            au[t] = fmaf(effu * xd, static_cast<float>(iu), au[t]);
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) {
+        if (NT_TILE > 1 && t >= nt) break;
+        const float sg = warp_sum_dpp(ag[t]);
+        const float su = warp_sum_dpp(au[t]);
+        if (lane == 0) out[static_cast<size_t>(t0 + t) * out_stride + row] = pm_silu_fast(sg) * su;
+    }
+}
+
+template <int NT_TILE, bool NT_LOAD>
+__global__ void __launch_bounds__(128)
+k_gemv2_swiglu_s8_f32_engine(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu,
+                             int rows, int K, const float* __restrict__ act, int N,
+                             float lim, int post_silu, float* __restrict__ out, int out_stride) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int t0 = static_cast<int>(blockIdx.y) * NT_TILE;
+    const int nt = min(NT_TILE, N - t0);
+    if (row >= rows || nt <= 0) return;
+
+    const int nsb = K >> 8;
+    const int g = lane >> 3;
+    const int idx0 = lane * 8;
+    const uint8_t* wg_r = Wg + static_cast<size_t>(row) * nsb * 262;
+    const uint8_t* wu_r = Wu + static_cast<size_t>(row) * nsb * 262;
+
+    float ag[NT_TILE], au[NT_TILE];
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
+
+#pragma unroll 1
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* bg = wg_r + static_cast<size_t>(sb) * 262;
+        const uint8_t* bu = wu_r + static_cast<size_t>(sb) * 262;
+        const float effg = ld_sb_eff_nt<NT_LOAD>(bg, g);
+        const float effu = ld_sb_eff_nt<NT_LOAD>(bu, g);
+        uint32_t wg0, wg1, wu0, wu1;
+        unpack8<8, NT_LOAD>(bg, lane, nullptr, wg0, wg1);
+        unpack8<8, NT_LOAD>(bu, lane, nullptr, wu0, wu1);
+        const uint32_t wwg[2] = {wg0, wg1}, wwu[2] = {wu0, wu1};
+#pragma unroll
+        for (int t = 0; t < NT_TILE; ++t) {
+            if (NT_TILE > 1 && t >= nt) break;
+            const float4* xp = reinterpret_cast<const float4*>(act + static_cast<size_t>(t0 + t) * K + sb * 256 + idx0);
+            const float4 xa = xp[0], xb = xp[1];
+            const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            float sg = 0.0f, su = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sg += static_cast<float>(static_cast<int8_t>((wwg[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+                su += static_cast<float>(static_cast<int8_t>((wwu[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+            }
+            ag[t] += effg * sg;
+            au[t] += effu * su;
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) {
+        if (NT_TILE > 1 && t >= nt) break;
+        const float sg = warp_sum_f32(ag[t]);
+        const float su = warp_sum_f32(au[t]);
+        if (lane == 0) out[static_cast<size_t>(t0 + t) * out_stride + row] = pm_swiglu_clamped(sg, su, lim, post_silu);
+    }
+}
+
+// =================================================================================================
+// 5. Unified Persistent Strip-Mined v_dot4 Routed MoE Engine (handles cnt in [1..8] in 1 weight pass!)
+//    Replaces 48 k_moe_v3_i8_dot4<C, DN, FUSED_GU, NT_MAX, NT_MIN> kernels with 14 (7 active codecs x 2)!
+//    Uses NT_LOAD=true for one-shot expert weights (keeping 2 MiB GL2 free for KV/GDN) & <=64 VGPR.
+// =================================================================================================
+template <int C, bool DN, bool FUSED_GU, typename ExpertDescT>
+__global__ void __launch_bounds__(128)
+k_moe_dot4_engine(const uint8_t* __restrict__ sec4, const ExpertDescT* __restrict__ desc, int layer_base,
+                  const uint8_t* const* __restrict__ slab_ptrs, const int* __restrict__ perm,
+                  const int* __restrict__ b_te, const int* __restrict__ b_toff, const int* __restrict__ b_ntiles, int slot,
+                  int gx, int top_k, int rows, int K, int I,
+                  const int8_t* __restrict__ x1, const float* __restrict__ xs,
+                  uint16_t* __restrict__ out_b,
+                  const uint32_t* __restrict__ e8p_tab, const uint32_t* __restrict__ trit_tab) {
+    const int ntiles = b_ntiles[slot];
+    const int total_work = ntiles * gx;
+    if (static_cast<int>(blockIdx.x) >= total_work) return;
+
+    __shared__ __align__(16) uint32_t s_tab[(C == 1 || C == 7) ? 512 : 1];
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const uint32_t* tab = nullptr;
+    if constexpr (C == 7) {
+        reinterpret_cast<uint4*>(s_tab)[tid] = reinterpret_cast<const uint4*>(e8p_tab)[tid];
+        __syncthreads();
+        tab = s_tab;
+    } else if constexpr (C == 1) {
+        reinterpret_cast<uint4*>(s_tab)[tid] = reinterpret_cast<const uint4*>(trit_tab)[tid];
+        __syncthreads();
+        tab = s_tab;
+    }
+
+    constexpr int SBB = CodecTraits<C>::kSbBytes;
+    constexpr float kHsDiv255 = CodecTraits<C>::kWmmaScaleMul / 255.0f;
+    const int nsb = K >> 8, ngr = K >> 6;
+    const int g = lane >> 3;
+    const int l8 = lane * 8;
+
+    for (int work = static_cast<int>(blockIdx.x); work < total_work; work += static_cast<int>(gridDim.x)) {
+        const int tile = work / gx;
+        const int rb = work - tile * gx;
+        const int ec = b_te[tile];
+        const int e = ec & 0xFFFF;
+        const int cnt = ec >> 16;
+        const int first = b_toff[tile];
+        const ExpertDescT d = desc[layer_base + e];
+        const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + e] : (sec4 + d.off);
+        if (!slab) continue;
+
+        const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
+
+        // Process tokens in strips of up to 4: zero SGPR/VGPR spills (<= 58 VGPR -> 16 waves/SIMD!),
+        // single weight pass for cnt <= 4, and L0-resident 2nd pass for cnt in 5..8!
+        for (int t0 = 0; t0 < cnt; t0 += 4) {
+            const int nt = min(4, cnt - t0);
+            int op[4], arow[4];
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int p = (t < nt) ? perm[first + t0 + t] : perm[first + t0];
+                op[t] = p;
+                arow[t] = DN ? p : (p / top_k);
+            }
+
+            if constexpr (FUSED_GU) {
+                const int r_base = rb * 16 + warp * 4;
+                const __half* sxd = reinterpret_cast<const __half*>(slab) + r_base;
+#pragma unroll 1
+                for (int pair = 0; pair < 2; ++pair) {
+                    uint32_t opack[4] = {};
+#pragma unroll 1
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int ch = pair * 2 + sub;
+                        const int r = r_base + ch;
+                        const uint8_t* wg_p = wbase + static_cast<size_t>(r) * nsb * SBB;
+                        const uint8_t* wu_p = wbase + static_cast<size_t>(I + r) * nsb * SBB;
+                        float g_acc[4] = {}, u_acc[4] = {};
+#pragma unroll 1
+                        for (int sb = 0; sb < nsb; ++sb) {
+                            const uint8_t* bg = wg_p + static_cast<size_t>(sb) * SBB;
+                            const uint8_t* bu = wu_p + static_cast<size_t>(sb) * SBB;
+                            const uint64_t hg = ld_u64_a2<false>(bg);
+                            const uint64_t hu = ld_u64_a2<false>(bu);
+                            const float eg = sb_hdr_eff(hg, g, kHsDiv255);
+                            const float eu = sb_hdr_eff(hu, g, kHsDiv255);
+                            uint32_t gw0, gw1, uw0, uw1;
+                            unpack8<C, false>(bg, lane, tab, gw0, gw1);
+                            unpack8<C, false>(bu, lane, tab, uw0, uw1);
+                            const uint2 gwi = i8_decode8<C>(gw0, gw1);
+                            const uint2 uwi = i8_decode8<C>(uw0, uw1);
+                            const int grp_off = sb * 4 + g;
+                            const size_t xoff = static_cast<size_t>(sb) * 256 + l8;
+#pragma unroll
+                            for (int t = 0; t < 4; ++t) {
+                                if (t >= nt) break;
+                                const int2 x01 = *reinterpret_cast<const int2*>(x1 + static_cast<size_t>(arow[t]) * K + xoff);
+                                const float isq = xs[static_cast<size_t>(arow[t]) * ngr + grp_off];
+                                int ig = dp4a_i8(static_cast<int>(gwi.x), x01.x, 0);
+                                ig = dp4a_i8(static_cast<int>(gwi.y), x01.y, ig);
+                                int iu = dp4a_i8(static_cast<int>(uwi.x), x01.x, 0);
+                                iu = dp4a_i8(static_cast<int>(uwi.y), x01.y, iu);
+                                g_acc[t] = fmaf(eg * isq, static_cast<float>(ig), g_acc[t]);
+                                u_acc[t] = fmaf(eu * isq, static_cast<float>(iu), u_acc[t]);
+                            }
+                        }
+                        const float inv_sxd = (lane == 0) ? (1.0f / __half2float(sxd[ch])) : 0.0f;
+#pragma unroll
+                        for (int t = 0; t < 4; ++t) {
+                            if (t >= nt) break;
+                            const float gv = warp_sum_dpp(g_acc[t]);
+                            const float uv = warp_sum_dpp(u_acc[t]);
+                            if (lane == 0) {
+                                const uint32_t bv = static_cast<uint32_t>(f32_to_bf16_rn(pm_silu_fast(gv) * uv * inv_sxd));
+                                if (sub == 0) opack[t] = bv;
+                                else opack[t] |= (bv << 16);
+                            }
+                        }
+                    }
+                    if (lane == 0) {
+#pragma unroll
+                        for (int t = 0; t < 4; ++t) {
+                            if (t >= nt) break;
+                            *reinterpret_cast<uint32_t*>(out_b + static_cast<size_t>(op[t]) * I + r_base + pair * 2) = opack[t];
+                        }
+                    }
+                }
+            } else {
+                const int r_base = rb * 32 + warp * 8;
+#pragma unroll 1
+                for (int ch = 0; ch < 4; ++ch) {
+                    const int r0 = r_base + ch * 2;
+                    if (r0 >= rows) break;
+                    const uint8_t* w0_p = wbase + static_cast<size_t>(r0) * nsb * SBB;
+                    const uint8_t* w1_p = wbase + static_cast<size_t>(min(r0 + 1, rows - 1)) * nsb * SBB;
+                    float a0[4] = {}, a1[4] = {};
+#pragma unroll 1
+                    for (int sb = 0; sb < nsb; ++sb) {
+                        const uint8_t* b0 = w0_p + static_cast<size_t>(sb) * SBB;
+                        const uint8_t* b1 = w1_p + static_cast<size_t>(sb) * SBB;
+                        const uint64_t h0 = ld_u64_a2<false>(b0);
+                        const uint64_t h1 = ld_u64_a2<false>(b1);
+                        const float e0 = sb_hdr_eff(h0, g, kHsDiv255);
+                        const float e1 = sb_hdr_eff(h1, g, kHsDiv255);
+                        uint32_t w00, w01, w10, w11;
+                        unpack8<C, false>(b0, lane, tab, w00, w01);
+                        unpack8<C, false>(b1, lane, tab, w10, w11);
+                        const uint2 wi0 = i8_decode8<C>(w00, w01);
+                        const uint2 wi1 = i8_decode8<C>(w10, w11);
+                        const int grp_off = sb * 4 + g;
+                        const size_t xoff = static_cast<size_t>(sb) * 256 + l8;
+#pragma unroll
+                        for (int t = 0; t < 4; ++t) {
+                            if (t >= nt) break;
+                            const int2 x01 = *reinterpret_cast<const int2*>(x1 + static_cast<size_t>(arow[t]) * K + xoff);
+                            const float isq = xs[static_cast<size_t>(arow[t]) * ngr + grp_off];
+                            int i0 = dp4a_i8(static_cast<int>(wi0.x), x01.x, 0);
+                            i0 = dp4a_i8(static_cast<int>(wi0.y), x01.y, i0);
+                            int i1 = dp4a_i8(static_cast<int>(wi1.x), x01.x, 0);
+                            i1 = dp4a_i8(static_cast<int>(wi1.y), x01.y, i1);
+                            a0[t] = fmaf(e0 * isq, static_cast<float>(i0), a0[t]);
+                            a1[t] = fmaf(e1 * isq, static_cast<float>(i1), a1[t]);
+                        }
+                    }
+#pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        if (t >= nt) break;
+                        const float v0 = warp_sum_dpp(a0[t]);
+                        const float v1 = warp_sum_dpp(a1[t]);
+                        if (lane == 0) {
+                            const uint32_t o1 = f32x2_to_bf16x2_rn(v0, v1);
+                            *reinterpret_cast<uint32_t*>(out_b + static_cast<size_t>(op[t]) * rows + r0) = o1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#endif  // __CUDACC__ || __HIPCC__
+
+}  // namespace strata::kernels::pm

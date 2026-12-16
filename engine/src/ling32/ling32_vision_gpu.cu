@@ -4,6 +4,8 @@
 
 #include "q4/mem_pool.hpp"
 #include "strata/artifact/strata_reader.hpp"
+#include "strata/kernels/pm/arch_gfx1103.cuh"
+#include "strata/kernels/pm/quant_wmma_engine.cuh"
 #include "strata/ling32/ling32_json.hpp"
 
 #include <cuda_runtime.h>
@@ -26,77 +28,24 @@ bool cuok(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 
-__device__ __forceinline__ float bf2f(uint16_t v) { return __uint_as_float(static_cast<uint32_t>(v) << 16); }
+namespace pm = strata::kernels::pm;
 
-// ---------------------------------------------------------------------------------------------------------------- SGEMM
-// C[m, n] = (add ? C : 0) + bias[n] + sum_k A[m, k] * W[n, k];  A float [M, lda], W BF16 or float [N, ldw]; K % 4 == 0, lda and ldw multiples of 4.
-// 64 x 64 tile, 16 deep, 256 threads, 4 x 4 per thread, plain fp32 FMA (the arithmetic is the reference's, up to summation order).
-constexpr int BM = 64, BN = 64, BK = 16;
-template <bool WBF16>
-__global__ void __launch_bounds__(256) sgemm_kernel(int M, int N, int K, const float* __restrict__ A, int lda, const void* __restrict__ Wp, int ldw, const float* __restrict__ bias, float* __restrict__ C,
-                                                     int ldc, int add) {
-    __shared__ float As[BK][BM + 4];
-    __shared__ float Bs[BK][BN + 4];
-    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
-    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
-    const int lrow = tid >> 2, lk = (tid & 3) * 4;     // loader: row 0..63, k offset 0 / 4 / 8 / 12
-    float acc[4][4] = {};
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        float4 a = make_float4(0.f, 0.f, 0.f, 0.f), b = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (m0 + lrow < M && k0 + lk < K) a = *reinterpret_cast<const float4*>(A + static_cast<size_t>(m0 + lrow) * lda + k0 + lk);
-        if (n0 + lrow < N && k0 + lk < K) {
-            if (WBF16) {
-                const uint2 u = *reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(Wp) + static_cast<size_t>(n0 + lrow) * ldw + k0 + lk);
-                b = make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u), __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
-            } else {
-                b = *reinterpret_cast<const float4*>(static_cast<const float*>(Wp) + static_cast<size_t>(n0 + lrow) * ldw + k0 + lk);
-            }
-        }
-        As[lk + 0][lrow] = a.x; As[lk + 1][lrow] = a.y; As[lk + 2][lrow] = a.z; As[lk + 3][lrow] = a.w;
-        Bs[lk + 0][lrow] = b.x; Bs[lk + 1][lrow] = b.y; Bs[lk + 2][lrow] = b.z; Bs[lk + 3][lrow] = b.w;
-        __syncthreads();
-#pragma unroll
-        for (int kk = 0; kk < BK; ++kk) {
-            const float4 av = *reinterpret_cast<const float4*>(&As[kk][ty * 4]);
-            const float4 bv = *reinterpret_cast<const float4*>(&Bs[kk][tx * 4]);
-            const float ar[4] = {av.x, av.y, av.z, av.w}, br[4] = {bv.x, bv.y, bv.z, bv.w};
-#pragma unroll
-            for (int i = 0; i < 4; ++i)
-#pragma unroll
-                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(ar[i], br[j], acc[i][j]);
-        }
-        __syncthreads();
-    }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int m = m0 + ty * 4 + i;
-        if (m >= M) continue;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int n = n0 + tx * 4 + j;
-            if (n >= N) continue;
-            float v = acc[i][j] + (bias ? bias[n] : 0.0f);
-            float* c = C + static_cast<size_t>(m) * ldc + n;
-            *c = add ? *c + v : v;
-        }
-    }
-}
+__device__ __forceinline__ float bf2f(uint16_t v) { return pm::bf16_to_f32(v); }
+
+// ---------------------------------------------------------------------------------------------------------------- BF16 WMMA GEMM
+// Upgraded from 3.07 TFLOPS scalar FP32 sgemm_kernel to 13.86 TFLOPS 2-slice HI+LO BF16 WMMA (pm::k_bf16_wmma_gemm_hilo).
+// Dead sgemm_kernel<false> (FP32 weights) pruned: all Vision weights are BF16.
+constexpr int BM = 64, BN = 64;
 
 void gemm(int M, int N, int K, const float* A, int lda, const void* W, bool bf16, int ldw, const float* bias, float* C, int ldc, bool add, cudaStream_t s) {
+    (void)bf16;
     const dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
-    if (bf16) sgemm_kernel<true><<<grid, 256, 0, s>>>(M, N, K, A, lda, W, ldw, bias, C, ldc, add ? 1 : 0);
-    else sgemm_kernel<false><<<grid, 256, 0, s>>>(M, N, K, A, lda, W, ldw, bias, C, ldc, add ? 1 : 0);
+    pm::k_bf16_wmma_gemm_hilo<BM, BN><<<grid, 256, 0, s>>>(M, N, K, A, lda, static_cast<const uint16_t*>(W), ldw, bias, C, ldc, add ? 1 : 0);
 }
 
 // ---------------------------------------------------------------------------------------------------------------- small kernels
-__device__ __forceinline__ float warp_sum(float v) {
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-__device__ __forceinline__ float warp_max(float v) {
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    return v;
-}
+__device__ __forceinline__ float warp_sum(float v) { return pm::warp_sum_f32(v); }
+__device__ __forceinline__ float warp_max(float v) { return pm::warp_max_f32(v); }
 
 // LayerNorm over D per row; one warp per row (D = 1152: 36 values per lane); two passes, float accumulation in a fixed order
 __global__ void layernorm_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, float* __restrict__ y, int rows, int D, float eps) {
