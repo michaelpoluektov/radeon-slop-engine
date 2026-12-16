@@ -49,22 +49,21 @@ __device__ __forceinline__ int dp4a_i8(int a, int b, int c) {
 #endif
 }
 
-// On-GPU quantizer/updater: reads `count` rows from target lm_head (row-major S8_K or swizzled S8_K_T16)
+// On-GPU quantizer/updater: reads `count` rows from target S8_K_T16 lm_head
 // and writes Q4_G64 nibbles + fp16 per-64 scales in-place into dst_q4 / dst_sc_f16.
 //   - Incremental update mode (upd != nullptr): slot = upd[i].slot, src_row = upd[i].new_tok
 //   - Full init mode          (upd == nullptr): slot = i,           src_row = head_ids[i]
 // Grid: dim3(count), Block: 128 (4 warps; each warp quantizes superblocks sb = warp, warp+4, ...).
-template <bool IS_T16>
 __global__ void __launch_bounds__(128)
-k_mtp_sync_q4head_from_s8k(const uint8_t* __restrict__ src_head,
-                           int src_total_rows,
-                           int K,
-                           const SlotUpdate* __restrict__ upd,
-                           const int32_t* __restrict__ head_ids,
-                           int count,
-                           int active_rows,
-                           uint32_t* __restrict__ dst_q4,
-                           uint16_t* __restrict__ dst_sc_f16) {
+k_mtp_sync_q4head_from_s8t16(const uint8_t* __restrict__ src_head,
+                             int src_total_rows,
+                             int K,
+                             const SlotUpdate* __restrict__ upd,
+                             const int32_t* __restrict__ head_ids,
+                             int count,
+                             int active_rows,
+                             uint32_t* __restrict__ dst_q4,
+                             uint16_t* __restrict__ dst_sc_f16) {
     const int idx = static_cast<int>(blockIdx.x);
     if (idx >= count) return;
     const int slot = upd ? upd[idx].slot : idx;
@@ -81,45 +80,25 @@ k_mtp_sync_q4head_from_s8k(const uint8_t* __restrict__ src_head,
     uint32_t* qr_dst = dst_q4 + static_cast<size_t>(slot) * static_cast<size_t>(K >> 3);
     uint16_t* sc_dst = dst_sc_f16 + static_cast<size_t>(slot) * static_cast<size_t>(ngr);
 
-    const uint16_t* t16_scales = nullptr;
-    const uint8_t* t16_weights = nullptr;
-    const uint8_t* s8_row = nullptr;
     const int tm = src_row >> 4;
     const int r = src_row & 15;
     const int s_sub = w8 >> 1;  // 0..3 (16-weight sub-tile within 16x64 tile)
     const int h8 = w8 & 1;      // 0..1 (lower/upper 8 bytes of 16-byte sub-tile row)
 
-    if constexpr (IS_T16) {
-        t16_scales = reinterpret_cast<const uint16_t*>(src_head);
-        const size_t scales_bytes = static_cast<size_t>(src_total_rows) * static_cast<size_t>(ngr) * sizeof(uint16_t);
-        t16_weights = src_head + ((scales_bytes + 127u) & ~size_t(127u));
-    } else {
-        s8_row = src_head + static_cast<size_t>(src_row) * static_cast<size_t>(nsb) * 262u;
-    }
+    const uint16_t* t16_scales = reinterpret_cast<const uint16_t*>(src_head);
+    const size_t scales_bytes = static_cast<size_t>(src_total_rows) * static_cast<size_t>(ngr) * sizeof(uint16_t);
+    const uint8_t* t16_weights = src_head + ((scales_bytes + 127u) & ~size_t(127u));
 
 #pragma unroll 1
     for (int sb = warp; sb < nsb; sb += 4) {
-        float eff_s8 = 0.0f;
-        uint32_t w0 = 0u, w1 = 0u;
-        if constexpr (IS_T16) {
-            const int tk = sb * 4 + g;
-            const size_t tidx = static_cast<size_t>(tm) * static_cast<size_t>(ngr) + static_cast<size_t>(tk);
-            eff_s8 = __half2float(__ushort_as_half(t16_scales[tidx * 16u + static_cast<size_t>(r)]));
-            const uint2 w01 = *reinterpret_cast<const uint2*>(
-                t16_weights + tidx * 1024u + static_cast<size_t>(s_sub) * 256u +
-                static_cast<size_t>(r) * 16u + static_cast<size_t>(h8) * 8u);
-            w0 = w01.x;
-            w1 = w01.y;
-        } else {
-            using u16_a2 = uint16_t __attribute__((aligned(2)));
-            using u32_a2 = uint32_t __attribute__((aligned(2)));
-            const uint8_t* sbp = s8_row + static_cast<size_t>(sb) * 262u;
-            const uint16_t d16 = *reinterpret_cast<const u16_a2*>(sbp);
-            eff_s8 = __half2float(__ushort_as_half(d16)) * (static_cast<float>(sbp[2 + g]) * (1.0f / 255.0f));
-            const uint8_t* pl = sbp + 6 + lane * 8;
-            w0 = *reinterpret_cast<const u32_a2*>(pl);
-            w1 = *reinterpret_cast<const u32_a2*>(pl + 4);
-        }
+        const int tk = sb * 4 + g;
+        const size_t tidx = static_cast<size_t>(tm) * static_cast<size_t>(ngr) + static_cast<size_t>(tk);
+        const float eff_s8 = __half2float(__ushort_as_half(t16_scales[tidx * 16u + static_cast<size_t>(r)]));
+        const uint2 w01 = *reinterpret_cast<const uint2*>(
+            t16_weights + tidx * 1024u + static_cast<size_t>(s_sub) * 256u +
+            static_cast<size_t>(r) * 16u + static_cast<size_t>(h8) * 8u);
+        const uint32_t w0 = w01.x;
+        const uint32_t w1 = w01.y;
 
         int v[8];
         v[0] = static_cast<int>(static_cast<int8_t>(w0 & 0xFFu));
@@ -237,14 +216,9 @@ inline void launch_sync_q4head_from_s8k(const uint8_t* src_head,
                                         uint32_t* dst_q4,
                                         uint16_t* dst_sc_f16,
                                         cudaStream_t s) {
-    if (count <= 0 || !src_head || !dst_q4 || !dst_sc_f16) return;
-    if (head_code == strata::ling32::kCodeS8KT16) {
-        k_mtp_sync_q4head_from_s8k<true><<<static_cast<unsigned>(count), 128, 0, s>>>(
-            src_head, src_total_rows, K, upd, head_ids, count, active_rows, dst_q4, dst_sc_f16);
-    } else {
-        k_mtp_sync_q4head_from_s8k<false><<<static_cast<unsigned>(count), 128, 0, s>>>(
-            src_head, src_total_rows, K, upd, head_ids, count, active_rows, dst_q4, dst_sc_f16);
-    }
+    if (count <= 0 || !src_head || !dst_q4 || !dst_sc_f16 || head_code != strata::ling32::kCodeS8KT16) return;
+    k_mtp_sync_q4head_from_s8t16<<<static_cast<unsigned>(count), 128, 0, s>>>(
+        src_head, src_total_rows, K, upd, head_ids, count, active_rows, dst_q4, dst_sc_f16);
 }
 
 inline void launch_q4head_gemv_q8(const uint32_t* q4,

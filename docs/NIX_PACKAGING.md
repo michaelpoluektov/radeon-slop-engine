@@ -117,17 +117,17 @@ Host prerequisites for ThinkPad P14s AMD Gen 5 (`29.02 GiB` OS RAM, `2.00 GiB` B
     #   hipArch = "gfx1103";
     # };
 
-    # Model files stay outside /nix/store (referenced as plain strings)
-    modelPath = "/var/lib/qwen4-engine/Qwen4-35B-A3B-Compact-v3.strata";
+    # Model files stay outside /nix/store (referenced as plain strings; repacked -g11opt.strata)
+    modelPath = "/var/lib/qwen4-engine/Qwen4-35B-A3B-Compact-v3-g11opt.strata";
     plePath = "/var/lib/qwen4-engine/Qwen4-35B-A3B-PLE-Q4.gguf";
-    mtpPath = "/var/lib/qwen4-engine/Qwen4-35B-A3B-MTP.strata";
+    mtpPath = "/var/lib/qwen4-engine/Qwen4-35B-A3B-MTP-g11opt.strata";
     visionPath = "/var/lib/qwen4-engine/Qwen4-35B-A3B-Vision.strata";
 
     # Runtime flags (poolMib, kvFormat, maxContext, chunkSize, pleIo, embedIo,
-    # parallelSlots, mtpTree, mtpMaxN, mtpExpertModel, mtpScreen, mtpVocab, lookup)
+    # parallelSlots, mtpTree, mtpMaxN, mtpExpertModel, mtpVocab, lookup)
     # default to `null`, letting `qwen4-engine` dictate its own defaults (18432 MiB
     # pool, int8 KV, 32768 ctx, 2048 chunk, direct PLE, disk embed_tokens, dynamic
-    # linear MTP M<=16 + adaptive 24K sparse S8_K draft vocab + TierC ExpertCostModel
+    # linear MTP M<=16 + in-place GPU Q4_G64 24K draft head + TierC ExpertCostModel
     # + lookup=4 when mtpPath is set). When `mtpPath` is set, `nix/module.nix`
     # configures `StateDirectory = "qwen4-engine"` and defaults `mtpVocabFile` to
     # `/var/lib/qwen4-engine/mtp_vocab_ema.bin`, and `q4_main.cpp` also auto-defaults

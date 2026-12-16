@@ -168,7 +168,10 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--lookup-cons") o.lookup_cons = std::atoi(next());
         else if (a == "--lookup") { o.lookup = std::atoi(next()); o.lookup_set = true; }
         else if (a == "--num-draft") o.num_digit0 = std::atoi(next());
-        else if (a == "--mtp-screen") o.mtp_screen = 1;
+        else if (a == "--mtp-screen") {
+            std::fprintf(stderr, "error: --mtp-screen (legacy Section 2 S4_K screen head) has been removed; use the default adaptive Q4_G64 draft head (--mtp-vocab 24576).\n");
+            return false;
+        }
         else if (a == "--no-mtp-screen") o.mtp_screen = 0;
         else if (a == "--mtp-tree") o.mtp_tree = 1;
         else if (a == "--no-mtp-tree") o.mtp_tree = 0;
@@ -509,13 +512,8 @@ int main(int argc, char** argv) {
         emit_load_progress("experts", load_trunk_est + load_exp_est);
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
-        const bool allow_host_pack = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
-        if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && (allow_host_pack || model.experts_host == 0)) {
-            emit_load_progress("pack", load_trunk_est + load_exp_est);
-            if (!model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
-        }
         const char* emb_where = model.embed_disk.active() ? ", embed_tokens on disk (O_DIRECT + 4096-row LRU)" : (model.h_embed ? ", embed_tokens on the host" : "");
-        std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, emb_where);
+        std::printf("%s%s\n", model.report().c_str(), emb_where);
         if (global_pool().active()) std::fprintf(stderr, "%s\n", eng.format_mem_stats().c_str());
     }
 
@@ -593,12 +591,6 @@ int main(int argc, char** argv) {
         Q4File mf;
         if (!mf.open(o.mtp, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return 1; }
         if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
-        const bool has_screen = f.man().find2("top64k_screen_ids_i32") != nullptr && f.man().find2("dfly_screen_head_s4k") != nullptr;
-        const bool no_screen_env = std::getenv("STRATA_Q4_NO_SCREEN") && std::getenv("STRATA_Q4_NO_SCREEN")[0] == '1';
-        const bool auto_screen = strata::core::q4_arch_env_set("STRATA_Q4_SCREEN_AUTO")
-                                     ? strata::core::q4_arch_env_on("STRATA_Q4_SCREEN_AUTO")
-                                     : false;
-        const bool want_screen = (o.mtp_screen == 1) || (o.mtp_screen < 0 && has_screen && auto_screen && !no_screen_env);
         const char* av_env = std::getenv("STRATA_Q4_ADAPTIVE_VOCAB");
         const bool av_enabled = !(av_env && (av_env[0] == '0' || av_env[0] == 'f' || av_env[0] == 'F' || av_env[0] == 'n' || av_env[0] == 'N'));
         int eff_mtp_vocab = o.mtp_vocab;
@@ -607,33 +599,22 @@ int main(int argc, char** argv) {
             else if (const char* e = std::getenv("STRATA_Q4_MTP_VOCAB"); e && e[0]) eff_mtp_vocab = std::atoi(e);
             else eff_mtp_vocab = av_enabled ? 24576 : 32768;
         }
-        const bool want_adaptive = !want_screen && av_enabled &&
+        const bool want_adaptive = av_enabled &&
                                    model.head.p != nullptr &&
-                                   (model.head.code == 8 || model.head.code == strata::ling32::kCodeS8KT16) &&
+                                   model.head.code == strata::ling32::kCodeS8KT16 &&
                                    (model.head.cols & 255) == 0 &&
                                    eff_mtp_vocab > 0 && eff_mtp_vocab < model.cfg.V;
         if (!mtp.init(model, eo, eng.stream(), err, eng.shared_transient_buf(), eng.shared_transient_bytes(),
-                      /*defer_emb_dev=*/want_screen || want_adaptive)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
+                      /*defer_emb_dev=*/want_adaptive)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
         mtp.profile = eo.profile;
-        bool screen_loaded = false;
-        if (want_screen) {
-            if (!mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
-            screen_loaded = true;
-        } else if (o.mtp_screen != 0 && !no_screen_env && has_screen && halo && halo_q4_env_sub("STRATA_HALO_Q4_SCREEN", false)) {
-            std::string serr;
-            if (mtp.load_screen(f, serr)) screen_loaded = true;
-            else std::fprintf(stderr, "MTP screen: %s (using adaptive/prefix head)\n", serr.c_str());
-        }
-        if (!screen_loaded) {
-            if (want_adaptive) {
-                if (!mtp.init_adaptive_vocab(eff_mtp_vocab, mtp_vocab_file, err)) {
-                    std::fprintf(stderr, "MTP adaptive vocab: %s\n", err.c_str());
-                    return 1;
-                }
-                eng.set_lm_head_cs_seed_ids(mtp.adaptive_vocab_ids_dev(), std::min(32, mtp.adaptive_vocab_rows()));
-            } else {
-                mtp.set_head_rows(eff_mtp_vocab);
+        if (want_adaptive) {
+            if (!mtp.init_adaptive_vocab(eff_mtp_vocab, mtp_vocab_file, err)) {
+                std::fprintf(stderr, "MTP adaptive vocab: %s\n", err.c_str());
+                return 1;
             }
+            eng.set_lm_head_cs_seed_ids(mtp.adaptive_vocab_ids_dev(), std::min(32, mtp.adaptive_vocab_rows()));
+        } else {
+            mtp.set_head_rows(eff_mtp_vocab);
         }
         emit_load_progress("mtp", load_total);
         std::printf("%s\n", mtp.report().c_str());

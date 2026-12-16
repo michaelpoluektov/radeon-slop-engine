@@ -161,6 +161,10 @@ public:
     //   - d_seed_ids / n_seed: optional device hot-token IDs (e.g. Q4Mtp adaptive vocab) unioned into the exact seed set.
     void set_lm_head_cs_topk(int top_k);
     void set_lm_head_cs_seed_ids(const int32_t* d_ids, int n);
+    // Fused lm_head + Stage-1 Top-K/Argmax wiring (zero I.lg traffic when active):
+    // Set before forward() / spec_launch() / spec_launch_tree() for penalty-free top_k in [1..64], clear to (nullptr, nullptr, 0) after.
+    void set_lm_head_stage1(float* blk_val, int32_t* blk_idx, int top_k);
+    bool last_lm_head_fused() const;
 
     // ---- Track 3: Harness slot lifecycle, CoW fork/truncate, xlast head replay, and GDN/KV disk snapshots
     struct KvStats {

@@ -316,9 +316,9 @@ class HarnessClient:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Realistic Agent Harness E2E Benchmark Runner (Suite 4 / Burst 5)")
     ap.add_argument("--exe", default="/workspace/build/engine/qwen4-engine")
-    ap.add_argument("--model", default="/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-Compact-v3.strata")
+    ap.add_argument("--model", default="/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-Compact-v3-g11opt.strata")
     ap.add_argument("--ple", default="/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q4.gguf")
-    ap.add_argument("--mtp", default="/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-MTP.strata")
+    ap.add_argument("--mtp", default="/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-MTP-g11opt.strata")
     ap.add_argument("--vision", default="")
     ap.add_argument("--fixtures", default=str(_THIS_DIR / "fixtures.json"))
     ap.add_argument("--tokenizer", default="/workspace/refs/qwen4-35b-a3b/tokenizer.json")

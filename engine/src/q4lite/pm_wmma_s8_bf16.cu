@@ -1,4 +1,4 @@
-// src/q4lite/pm_wmma_s8_bf16.cu - Sharded QuantWmmaEngine TU for S8_K (code 8) dense + MoE WMMA
+// src/q4lite/pm_wmma_s8_bf16.cu - Sharded QuantWmmaEngine TU for S8_K_T16 dense WMMA + S8_K routed MoE WMMA
 // plus activation quantization/FWHT-split, split-K reduction, and SwiGLU kernels.
 #include "q4_moe_internal.cuh"
 #include "ling32_dev.cuh"
@@ -10,19 +10,6 @@ namespace dk = strata::ling32::gpu::dev;
 namespace pm = strata::kernels::pm;
 
 namespace {
-
-template <int BN, int WM, int WN>
-void launch_dense_s8(const uint8_t* W, int rows, int K, int N,
-                     const int8_t* x1, const float* xs, float* out, int out_stride,
-                     size_t zstride, int nz, int panel_x, cudaStream_t s) {
-    const int gx = (rows + 63) / 64;
-    const int gy = (N + BN - 1) / BN;
-    const dim3 grid(static_cast<unsigned>(gx * gy), 1u, static_cast<unsigned>(nz));
-    pm::k_quant_wmma_engine<8, BN, WM, WN, 1, false, false, false, ExpertDesc><<<grid, WM * WN * 32, 0, s>>>(
-        W, rows, K, N, out, out_stride, zstride, gx, gy, panel_x,
-        nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, nullptr,
-        nullptr, nullptr, x1, nullptr, xs);
-}
 
 template <int BN, int WM, int WN>
 void launch_dense_s8t16(const uint8_t* W, int rows, int K, int N,
@@ -46,7 +33,7 @@ void launch_moe_s8(int bn, const MoeWmmaArgs& a, cudaStream_t s) {
             nullptr, a.rows, a.K, 0, nullptr, 0, 0, 0, 0, 0,
             a.sec4, a.desc, a.layer_base, a.slab_ptrs, a.perm,
             a.b_te, a.b_toff, a.b_ntiles, a.slot, a.top_k, a.I, a.out_bf16,
-            a.e8p_tab, a.trit_tab, a.x1, nullptr, a.xs, a.sxd_is_inv);
+            a.e8p_tab, a.trit_tab, a.x1, nullptr, a.xs);
     };
     switch (bn) {
     case 128: go(std::integral_constant<int, 128>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}); break;
@@ -140,17 +127,6 @@ __global__ void k_swiglu_mul(const float* __restrict__ g, const float* __restric
 }
 
 }  // namespace
-
-void pm_launch_dense_wmma_s8(int bn, const uint8_t* W, int rows, int K, int N,
-                             const int8_t* x1, const float* xs, float* out, int out_stride,
-                             size_t zstride, int nz, int panel_x, cudaStream_t s) {
-    switch (bn) {
-    case 128: launch_dense_s8<128, 2, 4>(W, rows, K, N, x1, xs, out, out_stride, zstride, nz, panel_x, s); break;
-    case 64:  launch_dense_s8<64,  4, 2>(W, rows, K, N, x1, xs, out, out_stride, zstride, nz, panel_x, s); break;
-    case 32:  launch_dense_s8<32,  4, 1>(W, rows, K, N, x1, xs, out, out_stride, zstride, nz, panel_x, s); break;
-    default:  launch_dense_s8<16,  4, 1>(W, rows, K, N, x1, xs, out, out_stride, zstride, nz, panel_x, s); break;
-    }
-}
 
 void pm_launch_dense_wmma_s8t16(int bn, const uint8_t* W, int rows, int K, int N,
                                 const int8_t* x1, const float* xs, float* out, int out_stride,

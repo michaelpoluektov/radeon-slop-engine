@@ -108,14 +108,14 @@ k_cs_proxy_scan(const uint16_t* __restrict__ proxy_scales,
 
         if (tm < m_tiles) {
             const float sc = __half2float(__ushort_as_half(
-                pm::ld_u16_a2<true>(reinterpret_cast<const uint8_t*>(proxy_scales + (static_cast<size_t>(tm) * nsb + sb) * 16 + r))));
+                pm::ld_u16_a2<false>(reinterpret_cast<const uint8_t*>(proxy_scales + (static_cast<size_t>(tm) * nsb + sb) * 16 + r))));
             float sb_acc = 0.0f;
-#pragma unroll
+#pragma unroll 1
             for (int g = 0; g < 4; ++g) {
                 const int tk = sb * 4 + g;
                 const uint8_t* tile = proxy_weights + (static_cast<size_t>(tm) * kt + tk) * 512;
-                const uint2 pk0 = pm::ld_u2<true>(reinterpret_cast<const uint2*>(tile + static_cast<size_t>(half) * 128 + r * 8));
-                const uint2 pk1 = pm::ld_u2<true>(reinterpret_cast<const uint2*>(tile + static_cast<size_t>(2 + half) * 128 + r * 8));
+                const uint2 pk0 = pm::ld_u2<false>(reinterpret_cast<const uint2*>(tile + static_cast<size_t>(half) * 128 + r * 8));
+                const uint2 pk1 = pm::ld_u2<false>(reinterpret_cast<const uint2*>(tile + static_cast<size_t>(2 + half) * 128 + r * 8));
                 sb_acc += cs_q4_dot16(pk0, s_x + g * 64 + half * 16);
                 sb_acc += cs_q4_dot16(pk1, s_x + g * 64 + (2 + half) * 16);
             }
@@ -299,8 +299,8 @@ k_cs_pick_seeds(const float* __restrict__ d_blk_val,
     }
 }
 
-// Persistent warp-per-row exact S8_K / S8_K_T16 scorer (used for both seeds and surviving rows, 0 CPU syncs).
-template <bool IS_T16, bool SCATTER_OUT>
+// Persistent warp-per-row exact S8_K_T16 scorer (used for both seeds and surviving rows, 0 CPU syncs).
+template <bool SCATTER_OUT>
 __global__ void __launch_bounds__(128)
 k_cs_score_rows_exact(const uint8_t* __restrict__ W, int total_rows, int D,
                       const int32_t* __restrict__ row_ids, const int32_t* __restrict__ d_count,
@@ -313,7 +313,7 @@ k_cs_score_rows_exact(const uint8_t* __restrict__ W, int total_rows, int D,
     for (int idx = warp_gid; idx < count; idx += total_warps) {
         const int row = row_ids[idx];
         if (row < 0 || row >= total_rows) continue;
-        const float val = fused_detail::cs_exact_row_dot_f32<IS_T16>(W, total_rows, D, row, x, lane);
+        const float val = fused_detail::cs_exact_row_dot_f32(W, total_rows, D, row, x, lane);
         if (lane == 0) {
             if constexpr (SCATTER_OUT) out[row] = val;
             else out[idx] = val;
@@ -393,28 +393,28 @@ void gemv_s8t16_q8_pre_halo(const uint8_t* W, int rows, int K,
     const int tot = (total_rows > 0) ? total_rows : rows;
     const auto* xq = reinterpret_cast<const pm::Q8Block64*>(q8x);
     const int kt = K >> 6;
-    if (rows < 1024 && kt >= 16) {
-        const unsigned gx = static_cast<unsigned>(rows >> 4);
+    if (rows < 512 && kt >= 8) {
+        const unsigned gx = static_cast<unsigned>(rows >> 2);
         if (N == 1) {
-            pm::k_gemv_s8t16_q8_engine<4, 1, true><<<dim3(gx, 1u), 128, 0, s>>>(W, rows, tot, K, xq, 1, out, out_stride);
+            pm::k_gemv_s8t16_q8_engine<4, 1, false><<<dim3(gx, 1u), 128, 0, s>>>(W, rows, tot, K, xq, 1, out, out_stride);
         } else if (N == 2) {
-            pm::k_gemv_s8t16_q8_engine<4, 2, true><<<dim3(gx, 1u), 128, 0, s>>>(W, rows, tot, K, xq, 2, out, out_stride);
+            pm::k_gemv_s8t16_q8_engine<4, 2, false><<<dim3(gx, 1u), 128, 0, s>>>(W, rows, tot, K, xq, 2, out, out_stride);
+        } else if (N <= 4) {
+            pm::k_gemv_s8t16_q8_engine<4, 4, false><<<dim3(gx, 1u), 128, 0, s>>>(W, rows, tot, K, xq, N, out, out_stride);
         } else {
-            pm::k_gemv_s8t16_q8_engine<4, 4, true><<<dim3(gx, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(W, rows, tot, K, xq, N, out, out_stride);
+            pm::k_gemv_s8t16_q8_engine<4, 8, false><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 128, 0, s>>>(W, rows, tot, K, xq, N, out, out_stride);
         }
         return;
     }
-    const unsigned gx = static_cast<unsigned>((rows + 63) / 64);
+    const unsigned gx = static_cast<unsigned>(rows >> 4);
     if (N == 1) {
-        pm::k_gemv_s8t16_q8_engine<1, 1, true><<<dim3(gx, 1u), 128, 0, s>>>(W, rows, tot, K, xq, 1, out, out_stride);
+        pm::k_gemv_s8t16_q8_engine<1, 1, false><<<dim3(gx, 1u), 64, 0, s>>>(W, rows, tot, K, xq, 1, out, out_stride);
     } else if (N == 2) {
-        pm::k_gemv_s8t16_q8_engine<1, 2, true><<<dim3(gx, 1u), 128, 0, s>>>(W, rows, tot, K, xq, 2, out, out_stride);
+        pm::k_gemv_s8t16_q8_engine<1, 2, false><<<dim3(gx, 1u), 64, 0, s>>>(W, rows, tot, K, xq, 2, out, out_stride);
     } else if (N <= 4) {
-        pm::k_gemv_s8t16_q8_engine<1, 4, true><<<dim3(gx, 1u), 128, 0, s>>>(W, rows, tot, K, xq, N, out, out_stride);
-    } else if (N <= 8) {
-        pm::k_gemv_s8t16_q8_engine<1, 4, true><<<dim3(gx, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(W, rows, tot, K, xq, N, out, out_stride);
+        pm::k_gemv_s8t16_q8_engine<1, 4, false><<<dim3(gx, 1u), 64, 0, s>>>(W, rows, tot, K, xq, N, out, out_stride);
     } else {
-        pm::k_gemv_s8t16_q8_engine<1, 4, false><<<dim3(gx, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(W, rows, tot, K, xq, N, out, out_stride);
+        pm::k_gemv_s8t16_q8_engine<1, 8, false><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 64, 0, s>>>(W, rows, tot, K, xq, N, out, out_stride);
     }
 }
 
@@ -438,11 +438,11 @@ void gemv_s8t16_q8_idx_pre_halo(const uint8_t* W, const int32_t* row_ids,
     const auto* xq = reinterpret_cast<const pm::Q8Block64*>(q8x);
     const unsigned gx = static_cast<unsigned>((rows + 3) / 4);
     if (N == 1) {
-        pm::k_gemv_s8t16_q8_idx_engine<1, true><<<dim3(gx, 1u), 128, 0, s>>>(W, row_ids, rows, total_rows, K, xq, 1, out, out_stride);
+        pm::k_gemv_s8t16_q8_idx_engine<1, false><<<dim3(gx, 1u), 128, 0, s>>>(W, row_ids, rows, total_rows, K, xq, 1, out, out_stride);
     } else if (N == 2) {
-        pm::k_gemv_s8t16_q8_idx_engine<2, true><<<dim3(gx, 1u), 128, 0, s>>>(W, row_ids, rows, total_rows, K, xq, 2, out, out_stride);
+        pm::k_gemv_s8t16_q8_idx_engine<2, false><<<dim3(gx, 1u), 128, 0, s>>>(W, row_ids, rows, total_rows, K, xq, 2, out, out_stride);
     } else {
-        pm::k_gemv_s8t16_q8_idx_engine<4, true><<<dim3(gx, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(W, row_ids, rows, total_rows, K, xq, N, out, out_stride);
+        pm::k_gemv_s8t16_q8_idx_engine<4, false><<<dim3(gx, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(W, row_ids, rows, total_rows, K, xq, N, out, out_stride);
     }
 }
 
@@ -461,7 +461,7 @@ void gemv_s8t16_q8_idx_halo(const uint8_t* W, const int32_t* row_ids,
     }
     const unsigned gx = static_cast<unsigned>((rows + 3) / 4);
     if (N == 1) {
-        pm::k_gemv_s8t16_f32_idx_engine<1, true><<<dim3(gx, 1u), 128, 0, s>>>(W, row_ids, rows, total_rows, K, x, 1, out, out_stride);
+        pm::k_gemv_s8t16_f32_idx_engine<1, false><<<dim3(gx, 1u), 128, 0, s>>>(W, row_ids, rows, total_rows, K, x, 1, out, out_stride);
     } else {
         pm::k_gemv_s8t16_f32_idx_engine<4, false><<<dim3(gx, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(
             W, row_ids, rows, total_rows, K, x, N, out, out_stride);
@@ -475,9 +475,7 @@ void gemv_s8t16_f32(const uint8_t* W, int rows, int K,
     const int tot = (total_rows > 0) ? total_rows : rows;
     const unsigned gx = static_cast<unsigned>((rows + 63) / 64);
     if (N == 1) {
-        pm::k_gemv_s8t16_f32_engine<1, true><<<dim3(gx, 1u), 128, 0, s>>>(W, rows, tot, K, x, 1, out, out_stride);
-    } else if (N <= 4) {
-        pm::k_gemv_s8t16_f32_engine<4, true><<<dim3(gx, 1u), 128, 0, s>>>(W, rows, tot, K, x, N, out, out_stride);
+        pm::k_gemv_s8t16_f32_engine<1, false><<<dim3(gx, 1u), 128, 0, s>>>(W, rows, tot, K, x, 1, out, out_stride);
     } else {
         pm::k_gemv_s8t16_f32_engine<4, false><<<dim3(gx, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(W, rows, tot, K, x, N, out, out_stride);
     }
@@ -489,15 +487,15 @@ void gemv2_swiglu_s8t16_q8_halo(const uint8_t* Wg, const uint8_t* Wu,
                                 float* out, int out_stride, cudaStream_t s) {
     if (rows <= 0 || N <= 0 || (rows & 15) != 0 || (K & 255) != 0) return;
     const auto* xq = reinterpret_cast<const pm::Q8Block64*>(q8x);
-    const unsigned gx = static_cast<unsigned>((rows + 63) / 64);
+    const unsigned gx = static_cast<unsigned>(rows >> 4);
     if (N == 1) {
-        pm::k_gemv2_swiglu_s8t16_q8_engine<1, true><<<dim3(gx, 1u), 128, 0, s>>>(Wg, Wu, rows, K, xq, 1, out, out_stride);
+        pm::k_gemv2_swiglu_s8t16_q8_engine<1, false><<<dim3(gx, 1u), 64, 0, s>>>(Wg, Wu, rows, K, xq, 1, out, out_stride);
     } else if (N == 2) {
-        pm::k_gemv2_swiglu_s8t16_q8_engine<2, true><<<dim3(gx, 1u), 128, 0, s>>>(Wg, Wu, rows, K, xq, 2, out, out_stride);
+        pm::k_gemv2_swiglu_s8t16_q8_engine<2, false><<<dim3(gx, 1u), 64, 0, s>>>(Wg, Wu, rows, K, xq, 2, out, out_stride);
     } else if (N <= 4) {
-        pm::k_gemv2_swiglu_s8t16_q8_engine<4, true><<<dim3(gx, 1u), 128, 0, s>>>(Wg, Wu, rows, K, xq, N, out, out_stride);
+        pm::k_gemv2_swiglu_s8t16_q8_engine<4, false><<<dim3(gx, 1u), 64, 0, s>>>(Wg, Wu, rows, K, xq, N, out, out_stride);
     } else {
-        pm::k_gemv2_swiglu_s8t16_q8_engine<4, false><<<dim3(gx, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(Wg, Wu, rows, K, xq, N, out, out_stride);
+        pm::k_gemv2_swiglu_s8t16_q8_engine<8, false><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 64, 0, s>>>(Wg, Wu, rows, K, xq, N, out, out_stride);
     }
 }
 
@@ -505,14 +503,13 @@ namespace detail {
 void pm_launch_dense_dot4_s8t16(const uint8_t* W, int rows, int K,
                                 const int8_t* x1, const float* xs, int N,
                                 float* out, int out_stride, bool nt_loads, cudaStream_t s) {
+    (void)nt_loads;
     if (rows <= 0 || N <= 0 || (rows & 15) != 0 || (K & 255) != 0) return;
-    const unsigned gx = static_cast<unsigned>((rows + 63) / 64);
+    const unsigned gx = static_cast<unsigned>(rows >> 4);
     if (N <= 4) {
-        pm::k_gemv_s8t16_i8_engine<4, true><<<dim3(gx, 1u), 128, 0, s>>>(W, rows, K, x1, xs, N, out, out_stride);
-    } else if (nt_loads) {
-        pm::k_gemv_s8t16_i8_engine<4, true><<<dim3(gx, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(W, rows, K, x1, xs, N, out, out_stride);
+        pm::k_gemv_s8t16_i8_engine<4, false><<<dim3(gx, 1u), 64, 0, s>>>(W, rows, K, x1, xs, N, out, out_stride);
     } else {
-        pm::k_gemv_s8t16_i8_engine<4, false><<<dim3(gx, static_cast<unsigned>((N + 3) / 4)), 128, 0, s>>>(W, rows, K, x1, xs, N, out, out_stride);
+        pm::k_gemv_s8t16_i8_engine<8, false><<<dim3(gx, static_cast<unsigned>((N + 7) / 8)), 64, 0, s>>>(W, rows, K, x1, xs, N, out, out_stride);
     }
 }
 }  // namespace detail
@@ -612,23 +609,15 @@ void lm_head_cs_forward(const LmHeadCsWs& ws,
         ws.d_blk_val, ws.d_blk_id, static_cast<int>(n_blocks) * 2,
         opt_seed_ids, opt_seed_n, V, s_coarse, k_req, ws.d_seed_ids, ws.d_meta_i);
 
-    // 4. Score exact S8_K / S8_K_T16 on the <= 96 seed rows and compute exact lower-bound threshold tau_K
-    const bool is_t16 = (head_code == pm::kCodeS8KT16);
-    if (is_t16) {
-        k_cs_score_rows_exact<true, false><<<24, 128, 0, s>>>(W_head, V, D, ws.d_seed_ids, ws.d_meta_i, x_rot, ws.d_seed_scores);
-    } else {
-        k_cs_score_rows_exact<false, false><<<24, 128, 0, s>>>(W_head, V, D, ws.d_seed_ids, ws.d_meta_i, x_rot, ws.d_seed_scores);
-    }
+    // 4. Score exact S8_K_T16 on the <= 96 seed rows and compute exact lower-bound threshold tau_K
+    if (head_code != pm::kCodeS8KT16) return;
+    k_cs_score_rows_exact<false><<<24, 128, 0, s>>>(W_head, V, D, ws.d_seed_ids, ws.d_meta_i, x_rot, ws.d_seed_scores);
     k_cs_compute_tau<<<1, 32, 0, s>>>(ws.d_seed_scores, ws.d_meta_i, k_req, ws.d_meta_f);
 
     // 5. Compact surviving rows (ub[i] >= tau_K) via Wave32 ballot and score ONLY survivors exactly into out_lg!
     k_cs_compact_survivors<<<static_cast<unsigned>((V + 255) / 256), 256, 0, s>>>(
         ws.d_ub, V, ws.d_meta_f, ws.d_surv_ids, ws.d_meta_i);
-    if (is_t16) {
-        k_cs_score_rows_exact<true, true><<<64, 128, 0, s>>>(W_head, V, D, ws.d_surv_ids, ws.d_meta_i + 1, x_rot, out_lg);
-    } else {
-        k_cs_score_rows_exact<false, true><<<64, 128, 0, s>>>(W_head, V, D, ws.d_surv_ids, ws.d_meta_i + 1, x_rot, out_lg);
-    }
+    k_cs_score_rows_exact<true><<<64, 128, 0, s>>>(W_head, V, D, ws.d_surv_ids, ws.d_meta_i + 1, x_rot, out_lg);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -792,7 +781,7 @@ bool lm_head_cs_fused_stage1(const LmHeadCsWs& ws,
     if (!ws.slab || !W_head || !proxy_base || !err_norms_fp16 || !x_rot) return false;
     if (V <= 0 || V > ws.vocab || (D & 255) != 0) return false;
     if (top_k < 1 || top_k > kLmHeadFusedMaxK) return false;
-    if (head_code != 8 && head_code != pm::kCodeS8KT16) return false;
+    if (head_code != pm::kCodeS8KT16) return false;
 
     const bool use_ws_scratch_argmax = (top_k == 1 && !blk_val && !blk_idx && d_argmax != nullptr);
     if (!use_ws_scratch_argmax && (!blk_val || !blk_idx)) return false;
@@ -803,7 +792,6 @@ bool lm_head_cs_fused_stage1(const LmHeadCsWs& ws,
     const unsigned n_blocks = static_cast<unsigned>((V + 63) / 64);
     const uint16_t* proxy_scales = reinterpret_cast<const uint16_t*>(proxy_base + scales_off);
     const uint8_t* proxy_weights = proxy_base + weights_off;
-    const bool is_t16 = (head_code == pm::kCodeS8KT16);
 
     // 1. Compute ||x||_2 and zero device counters
     k_cs_xnorm_init<<<1, 256, 0, s>>>(x_rot, D, ws.d_meta_f, ws.d_meta_i);
@@ -818,12 +806,8 @@ bool lm_head_cs_fused_stage1(const LmHeadCsWs& ws,
         ws.d_blk_val, ws.d_blk_id, static_cast<int>(n_blocks) * 2,
         opt_seed_ids, opt_seed_n, V, s_coarse, k_req, ws.d_seed_ids, ws.d_meta_i);
 
-    // 4. Score exact S8_K / S8_K_T16 on the <= 96 seed rows and compute exact lower-bound threshold tau_K
-    if (is_t16) {
-        k_cs_score_rows_exact<true, false><<<24, 128, 0, s>>>(W_head, tot, D, ws.d_seed_ids, ws.d_meta_i, x_rot, ws.d_seed_scores);
-    } else {
-        k_cs_score_rows_exact<false, false><<<24, 128, 0, s>>>(W_head, tot, D, ws.d_seed_ids, ws.d_meta_i, x_rot, ws.d_seed_scores);
-    }
+    // 4. Score exact S8_K_T16 on the <= 96 seed rows and compute exact lower-bound threshold tau_K
+    k_cs_score_rows_exact<false><<<24, 128, 0, s>>>(W_head, tot, D, ws.d_seed_ids, ws.d_meta_i, x_rot, ws.d_seed_scores);
     k_cs_compute_tau<<<1, 32, 0, s>>>(ws.d_seed_scores, ws.d_meta_i, k_req, ws.d_meta_f);
 
     // 5. Compact surviving rows (ub[i] >= tau_K) via Wave32 ballot
@@ -839,25 +823,15 @@ bool lm_head_cs_fused_stage1(const LmHeadCsWs& ws,
                                : kLmHeadFusedNb;
         const unsigned nb_active = static_cast<unsigned>(std::min(fused_detail::kFusedActiveCtas, out_nb));
         const int out_stride = use_ws_scratch_argmax ? 1 : kLmHeadFusedMaxK;
-        if (is_t16) {
-            fused_detail::k_cs_score_survivors_fused<true, false><<<nb_active, 128, 0, s>>>(
-                W_head, V, tot, D, ws.d_surv_ids, ws.d_meta_i + 1, x_rot, 1, dst_v, dst_i, d_fin, out_nb, out_stride);
-        } else {
-            fused_detail::k_cs_score_survivors_fused<false, false><<<nb_active, 128, 0, s>>>(
-                W_head, V, tot, D, ws.d_surv_ids, ws.d_meta_i + 1, x_rot, 1, dst_v, dst_i, d_fin, out_nb, out_stride);
-        }
+        fused_detail::k_cs_score_survivors_fused<false><<<nb_active, 128, 0, s>>>(
+            W_head, V, tot, D, ws.d_surv_ids, ws.d_meta_i + 1, x_rot, 1, dst_v, dst_i, d_fin, out_nb, out_stride);
         if (d_argmax) {
             lm_head_stage2_argmax(dst_v, dst_i, 1, d_argmax, s, out_nb, out_stride);
         }
     } else {
         const unsigned nb_active = static_cast<unsigned>(fused_detail::kFusedActiveCtas);
-        if (is_t16) {
-            fused_detail::k_cs_score_survivors_fused<true, true><<<nb_active, 128, 0, s>>>(
-                W_head, V, tot, D, ws.d_surv_ids, ws.d_meta_i + 1, x_rot, k_req, blk_val, blk_idx, d_fin, kLmHeadFusedNb, kLmHeadFusedMaxK);
-        } else {
-            fused_detail::k_cs_score_survivors_fused<false, true><<<nb_active, 128, 0, s>>>(
-                W_head, V, tot, D, ws.d_surv_ids, ws.d_meta_i + 1, x_rot, k_req, blk_val, blk_idx, d_fin, kLmHeadFusedNb, kLmHeadFusedMaxK);
-        }
+        fused_detail::k_cs_score_survivors_fused<true><<<nb_active, 128, 0, s>>>(
+            W_head, V, tot, D, ws.d_surv_ids, ws.d_meta_i + 1, x_rot, k_req, blk_val, blk_idx, d_fin, kLmHeadFusedNb, kLmHeadFusedMaxK);
     }
     return true;
 }

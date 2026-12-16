@@ -27,13 +27,10 @@ struct LoaderImpl {
     const LoadOptions& opt;
     std::string& err;
     bool dry = true;
-    bool stream_pack = false;
     bool bf16_gates = false;
     size_t cursor = 0;
     uint8_t* stage = nullptr;
-    uint8_t* d_stage = nullptr;
     bool stage_from_pool = false;
-    bool d_stage_from_pool = false;
     uint64_t verify_fail = 0;
 
     LoaderImpl(GpuModel& mm, const Q4File& ff, const LoadOptions& o, std::string& e) : m(mm), f(ff), opt(o), err(e) {}
@@ -56,19 +53,7 @@ struct LoaderImpl {
         return true;
     }
 
-    void release_d_stage() {
-        if (!d_stage) return;
-        if (d_stage_from_pool) {
-            if (global_pool().active()) global_pool().free_slice(ArenaKind::Scratch, d_stage);
-        } else {
-            cudaFree(d_stage);
-        }
-        d_stage = nullptr;
-        d_stage_from_pool = false;
-    }
-
     void release_stage() {
-        release_d_stage();
         if (!stage) return;
         if (stage_from_pool) {
             if (global_pool().active()) global_pool().free_slice(ArenaKind::HostControl, stage);
@@ -142,9 +127,9 @@ struct LoaderImpl {
         return ok;
     }
 
-    // S_K matrix [rows, cols] or pre-swizzled TILE_16x64_W32_SOA (S8_K_T16, code 16).
-    // When stream_pack && pack_ok && code == 8 (row-major S8_K), stream-repacks directly into (qp, ep) inside arena_.
-    bool mat(const std::string& name, int rows, int cols, DevMat& out, bool pack_ok = true) {
+    // Pre-swizzled TILE_16x64_W32_SOA (S8_K_T16, code 16) or custom tighter-quantized S3..S6 matrix [rows, cols].
+    // Legacy un-swizzled row-major dense S8_K (code 8) is rejected (must be repacked to S8_K_T16).
+    bool mat(const std::string& name, int rows, int cols, DevMat& out) {
         const TensorInfo* t = find(name);
         if (!t || !shape_is(*t, {rows, cols})) return false;
         if (ling32::fmt_is_s8k_t16(t->fmt)) {
@@ -169,46 +154,23 @@ struct LoaderImpl {
             m.trunk_bytes += t->bytes;
             return true;
         }
-        if (!ling32::fmt_is_sk(t->fmt)) { err = "tensor " + name + " is not an S_K matrix (" + t->fmt_str + ")"; return false; }
+        if (!ling32::fmt_is_sk(t->fmt)) { err = "tensor " + name + " is not an S8_K_T16 / S_K matrix (" + t->fmt_str + ")"; return false; }
         if (cols % 256) { err = "tensor " + name + ": cols not a multiple of 256"; return false; }
         const int code = ling32::fmt_sk_code(t->fmt);
-        if (t->bytes != static_cast<uint64_t>(rows) * (cols / 256) * sk_bytes(code)) { err = "tensor " + name + ": byte count"; return false; }
-        if (stream_pack && pack_ok && code == 8) {
-            const size_t qb = static_cast<size_t>(rows) * cols, eb = static_cast<size_t>(rows) * (cols / 64) * 4;
-            const size_t q_at = slot(qb), e_at = slot(eb);
-            out.p = nullptr;
-            out.code = code;
-            out.rows = rows;
-            out.cols = cols;
-            out.qp = dry ? nullptr : reinterpret_cast<const int8_t*>(dev(q_at));
-            out.ep = dry ? nullptr : reinterpret_cast<const float*>(dev(e_at));
-            m.trunk_bytes += qb + eb;
-            if (!dry) {
-                const size_t row_b = static_cast<size_t>(cols / 256) * sk_bytes(8);
-                const int max_r = std::max(1, static_cast<int>(kStage / row_b));
-                const uint64_t base = f.section_offset(1) + t->off;
-                int8_t* qd = reinterpret_cast<int8_t*>(m.arena_ + q_at);
-                float* ed = reinterpret_cast<float*>(m.arena_ + e_at);
-                for (int r0 = 0; r0 < rows; r0 += max_r) {
-                    const int nr = std::min(max_r, rows - r0);
-                    const size_t nb = static_cast<size_t>(nr) * row_b;
-                    if (!f.reader().read_at(base + static_cast<uint64_t>(r0) * row_b, stage, nb, err)) return false;
-                    cudaError_t e = cudaMemcpy(d_stage, stage, nb, cudaMemcpyHostToDevice);
-                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (S8_K stage)"); return false; }
-                    ling32::gpu::repack_s8(d_stage, nr, cols, qd + static_cast<size_t>(r0) * cols, ed + static_cast<size_t>(r0) * (cols / 64), 0);
-                }
-                cudaError_t se = cudaDeviceSynchronize();
-                if (se != cudaSuccess) { err = cuda_err(se, "repack_s8 (inline)"); return false; }
-                m.packed_bytes += qb + eb;
-            }
-            return true;
+        if (code == 8) {
+            err = "tensor " + name + ": un-repacked row-major S8_K is unsupported; repack checkpoint with: "
+                  "python3 scripts/fetch_checkpoint.py --from-local <dir> --out-dir <dir> --pack compact-v3 --out-suffix g11opt --verify";
+            return false;
         }
+        if (t->bytes != static_cast<uint64_t>(rows) * (cols / 256) * sk_bytes(code)) { err = "tensor " + name + ": byte count"; return false; }
         const size_t at = slot(t->bytes);
         if (!upload_raw(*t, 1, at)) return false;
         out.p = dev(at);
         out.code = code;
         out.rows = rows;
         out.cols = cols;
+        out.qp = nullptr;
+        out.ep = nullptr;
         m.trunk_bytes += t->bytes;
         return true;
     }
@@ -262,7 +224,7 @@ struct LoaderImpl {
         if (!f32(p + ".hc_norm.weight", hd, h.norm) || !mat(p + ".input_mix_weight_down.weight", c.hc_rank, hd, h.down) ||
             !mat(p + ".input_mix_weight_up.weight", hd, c.hc_rank, h.up))
             return false;
-        if (inject && !mat(p + ".block_inject_weight.weight", c.hc, hd, h.inject)) return false;
+        if (inject && !f32(p + ".block_inject_weight.weight", static_cast<int64_t>(c.hc) * hd, h.inject)) return false;
         return true;
     }
 
@@ -307,8 +269,19 @@ struct LoaderImpl {
                 m.h_embed = m.h_embed_buf_;
             }
             m.embed.code = 8; m.embed.rows = c.V; m.embed.cols = D;
-        } else if (!mat(lm + "embed_tokens.weight", c.V, D, m.embed, false)) {
-            return false;
+        } else {
+            const TensorInfo* t = find(lm + "embed_tokens.weight");
+            if (!t || !shape_is(*t, {c.V, D})) return false;
+            if (!ling32::fmt_is_sk(t->fmt) || ling32::fmt_sk_code(t->fmt) != 8) { err = "embed_tokens is not S8_K"; return false; }
+            if (D % 256 != 0) { err = "embed_tokens: D not a multiple of 256"; return false; }
+            if (t->bytes != static_cast<uint64_t>(c.V) * (D / 256) * sk_bytes(8)) { err = "embed_tokens: byte count"; return false; }
+            const size_t at = slot(t->bytes);
+            if (!upload_raw(*t, 1, at)) return false;
+            m.embed.p = dev(at);
+            m.embed.code = 8;
+            m.embed.rows = c.V;
+            m.embed.cols = D;
+            m.trunk_bytes += t->bytes;
         }
         if (m.embed.code != 8) { err = "embed_tokens is not S8_K"; return false; }
         if (!hc(lm + "hyper_connection_mixer", m.mixer, false)) return false;
@@ -344,9 +317,8 @@ struct LoaderImpl {
             const bool gate_ok = bf16_gates
                 ? bf16(pm + ".gate.weight", int64_t(c.n_exp) * D, e.gate_bf16)
                 : f32(pm + ".gate.weight", int64_t(c.n_exp) * D, e.gate);
-            const bool pack_sh = true;
-            if (!gate_ok || !mat(pm + ".shared_expert.gate_proj.weight", c.I_shared, D, e.sh_gate, pack_sh) ||
-                !mat(pm + ".shared_expert.up_proj.weight", c.I_shared, D, e.sh_up, pack_sh) || !mat(pm + ".shared_expert.down_proj.weight", D, c.I_shared, e.sh_down, pack_sh) ||
+            if (!gate_ok || !mat(pm + ".shared_expert.gate_proj.weight", c.I_shared, D, e.sh_gate) ||
+                !mat(pm + ".shared_expert.up_proj.weight", c.I_shared, D, e.sh_up) || !mat(pm + ".shared_expert.down_proj.weight", D, c.I_shared, e.sh_down) ||
                 !f32(pm + ".shared_expert_gate.weight", D, e.sh_gate_w))
                 return false;
             if (c.has_ple(il)) {
@@ -363,13 +335,13 @@ struct LoaderImpl {
         return true;
     }
 
-    // Section 4 -> one device block (direct read into mapped WeightsNonCoherent when available, else staged H2D)
+    // Section 4 -> one 2 MiB-aligned device block (direct read into mapped WeightsNonCoherent when available, else staged H2D)
     bool experts() {
         const uint64_t total = f.section_bytes(4), base = f.section_offset(4);
-        const size_t sec4_align = f.reader().is_section_2m_aligned(4) ? static_cast<size_t>(artifact::STRATA_ALIGN_2M) : kAlign;
+        constexpr size_t kSec4Align = static_cast<size_t>(artifact::STRATA_ALIGN_2M);
         if (global_pool().active()) {
             void* sec4_h = nullptr;
-            void* sec4_d = global_pool().alloc(ArenaKind::WeightsNonCoherent, static_cast<size_t>(total), sec4_align,
+            void* sec4_d = global_pool().alloc(ArenaKind::WeightsNonCoherent, static_cast<size_t>(total), kSec4Align,
                                                "q4_experts", err, &sec4_h);
             if (!sec4_d) return false;
             m.sec4_ = static_cast<uint8_t*>(sec4_d);
@@ -401,35 +373,22 @@ struct LoaderImpl {
     }
 };
 
-std::unordered_set<const uint8_t*>& s8f_skip() { static std::unordered_set<const uint8_t*> s; return s; }
-
 bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     release();
     const auto t0 = std::chrono::steady_clock::now();
     cfg = f.cfg();
     sxd_is_inv = f.reader().sxd_is_inv();
-    has_2m_aligned_weights = f.reader().has_2m_aligned_weights();
+    has_2m_aligned_weights = f.reader().is_section_2m_aligned(1) && f.reader().is_section_2m_aligned(4);
     tile_layout_id = f.reader().tile_layout_id();
+    if (tile_layout_id != artifact::TILE_LAYOUT_16x64_W32_SOA || !sxd_is_inv || !has_2m_aligned_weights) {
+        err = "checkpoint is not a repacked g11opt .strata file (requires tile_layout_id=2 S8_K_T16, inv_sxd, and 2 MiB Section 1/4 alignment). "
+              "Repack once with: python3 scripts/fetch_checkpoint.py --from-local <dir> --out-dir <dir> --pack compact-v3 --out-suffix g11opt --verify";
+        return false;
+    }
     if (cudaSetDevice(opt.device) != cudaSuccess) { err = "cudaSetDevice failed"; return false; }
     device_ = opt.device;
     LoaderImpl L(*this, f, opt, err);
     {
-        const bool pack_on = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
-        const char* np1 = std::getenv("STRATA_Q4_NO_PACKED");
-        const char* np2 = std::getenv("STRATA_Q4_NO_PACK");
-        const char* pf = std::getenv("STRATA_Q4_PF_I8");
-        const char* pft = std::getenv("STRATA_Q4_PF_I8_TRUNK");
-        bool ok = pack_on && !(np1 && np1[0] == '1') && !np2;
-#if defined(STRATA_USE_HIP)
-        // HIP: stream-pack inline when the register-direct int8 WMMA trunk path is active (gfx11 / gfx12 default); keep Strix Halo wire-direct unless STRATA_Q4_PACK_S8=1 explicitly
-        cudaDeviceProp dp{};
-        const bool wmma_card = cudaGetDeviceProperties(&dp, device_) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0);
-        const bool halo_keep_raw = halo_q4_mode(device_) != 0 && !strata::core::q4_arch_env_set("STRATA_Q4_PACK_S8");
-        ok = ok && wmma_card && !halo_keep_raw && !(pf && pf[0] == '0') && !(pft && pft[0] == '0');
-#else
-        (void) pf; (void) pft;
-#endif
-        L.stream_pack = ok;
 #if defined(STRATA_USE_HIP)
         // On bandwidth-bound 80 GB/s DDR5 UMA (gfx1103), native BF16 routers & GDN a/b gates save ~47.5 MiB/tok
         // and ~47.5 MiB RAM with 0.0-ULP fidelity (checkpoints store these tensors in BF16).
@@ -455,11 +414,11 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
               std::to_string((opt.load_experts ? f.section_bytes(4) : 0) >> 20) + " + reserve), free " + std::to_string(freeb >> 20) + " MiB";
         return false;
     }
-    const size_t trunk_align = f.reader().is_section_2m_aligned(1) ? static_cast<size_t>(artifact::STRATA_ALIGN_2M) : kAlign;
+    constexpr size_t kTrunkAlign = static_cast<size_t>(artifact::STRATA_ALIGN_2M);
     cudaError_t e = cudaSuccess;
     if (global_pool().active()) {
         void* arena_h = nullptr;
-        void* arena_d = global_pool().alloc(ArenaKind::WeightsNonCoherent, arena_size_, trunk_align,
+        void* arena_d = global_pool().alloc(ArenaKind::WeightsNonCoherent, arena_size_, kTrunkAlign,
                                             "q4_trunk", err, &arena_h);
         if (!arena_d) return false;
         arena_ = static_cast<uint8_t*>(arena_d);
@@ -471,24 +430,9 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         arena_host_ = nullptr;
         arena_from_pool_ = false;
     }
-    if (L.stream_pack) {
-        if (!L.ensure_stage()) return false;
-        if (global_pool().active()) {
-            void* ds = global_pool().alloc(ArenaKind::Scratch, kStage, kAlign, "q4_repack_stage", err);
-            if (!ds) return false;
-            L.d_stage = static_cast<uint8_t*>(ds);
-            L.d_stage_from_pool = true;
-        } else {
-            e = cudaMalloc(reinterpret_cast<void**>(&L.d_stage), kStage);
-            if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (S8_K repack stage)"); return false; }
-            L.d_stage_from_pool = false;
-        }
-    }
     L.dry = false;
     L.cursor = 0;
-    const bool trunk_ok = L.trunk();
-    L.release_d_stage();
-    if (!trunk_ok) return false;
+    if (!L.trunk()) return false;
     if (L.verify_fail) { err = std::to_string(L.verify_fail) + " tensor chunks differ after upload"; return false; }
 
     if (opt.load_experts) {
@@ -547,7 +491,7 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     }
     // Optional Section 2 lossless Cauchy-Schwarz lm_head pruning metadata (Q4_G256 proxy + FP16 ceil residual norms).
     // Loaded strictly when present, valid, enabled (STRATA_LM_HEAD_CS!=0), and comfortably within remaining pool budget.
-    if (gpu::lm_head_cs_enabled() && (head.code == 8 || head.code == ling32::kCodeS8KT16) && (head.cols & 255) == 0) {
+    if (gpu::lm_head_cs_enabled() && head.code == ling32::kCodeS8KT16 && (head.cols & 255) == 0) {
         const TensorInfo* tp = f.man().find2(artifact::kSec2LmHeadCsProxy);
         const TensorInfo* tn = f.man().find2(artifact::kSec2LmHeadCsNorms);
         if (tp && tn && tp->bytes >= sizeof(artifact::LmHeadCsProxyHeader) &&
@@ -561,18 +505,18 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
                 artifact::validate_lm_head_cs_header(hdr, tp->bytes) &&
                 static_cast<int>(hdr.vocab_size) == cfg.V &&
                 static_cast<int>(hdr.hidden_size) == cfg.D &&
-                (((hdr.flags & artifact::LM_HEAD_CS_FLAG_FP16_EFF_SCALE) != 0) == (head.code == ling32::kCodeS8KT16))) {
+                (hdr.flags & artifact::LM_HEAD_CS_FLAG_FP16_EFF_SCALE) != 0) {
                 const size_t sz_proxy = align_up(static_cast<size_t>(tp->bytes));
                 const size_t sz_norms = align_up(static_cast<size_t>(tn->bytes));
                 const size_t sz_total = sz_proxy + sz_norms;
                 const uint64_t rem = q4_free_device_bytes(device_, nullptr);
                 if (sz_total + opt.reserve_bytes <= rem) {
-                    const size_t cs_align = has_2m_aligned_weights ? static_cast<size_t>(artifact::STRATA_ALIGN_2M) : kAlign;
+                    constexpr size_t kCsAlign = static_cast<size_t>(artifact::STRATA_ALIGN_2M);
                     void* cs_h = nullptr;
                     void* cs_d = nullptr;
                     bool cs_ok = false;
                     if (global_pool().active()) {
-                        cs_d = global_pool().alloc(ArenaKind::WeightsNonCoherent, sz_total, cs_align, "q4_lm_head_cs", cs_err, &cs_h);
+                        cs_d = global_pool().alloc(ArenaKind::WeightsNonCoherent, sz_total, kCsAlign, "q4_lm_head_cs", cs_err, &cs_h);
                         if (cs_d) {
                             lm_head_cs_buf_ = static_cast<uint8_t*>(cs_d);
                             lm_head_cs_from_pool_ = true;
@@ -624,79 +568,9 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
             }
         }
     }
-    const bool halo_s8f_gdn = halo_q4_fast(device_) && halo_q4_env_sub("STRATA_HALO_Q4_S8F_GDN", true);
-    for (const Layer& Ly : layers) {
-        if (!halo_s8f_gdn) {
-            for (const DevMat* dm : {&Ly.gdn.qkv, &Ly.gdn.z, &Ly.moe.sh_gate, &Ly.moe.sh_up}) if (dm->p) s8f_skip().insert(dm->p);
-        } else {
-            for (const DevMat* dm : {&Ly.moe.sh_gate, &Ly.moe.sh_up}) if (dm->p) s8f_skip().insert(dm->p);
-        }
-    }
     L.release_stage();
     cudaDeviceSynchronize();
     load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    return true;
-}
-
-bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
-    if (const char* np = std::getenv("STRATA_Q4_NO_PACKED")) if (np[0] == '1') return true;   // test switch: no packed copies (the file-form kernels run)
-    std::vector<DevMat*> mats;
-    auto add = [&](DevMat& m) { if (m.p && !m.qp && m.code == 8 && m.cols % 64 == 0) { mats.push_back(&m); } };
-    add(head);
-    add(mixer.down); add(mixer.up);
-    for (Layer& L : layers) {
-        add(L.hc_attn.down); add(L.hc_attn.up); add(L.hc_attn.inject);
-        add(L.hc_mlp.down); add(L.hc_mlp.up); add(L.hc_mlp.inject);
-        add(L.gdn.out);
-        add(L.attn.q); add(L.attn.k); add(L.attn.v); add(L.attn.o); add(L.attn.ix_qk);
-        add(L.moe.sh_down);
-        add(L.ple.key); add(L.ple.value);
-    }
-    if (mats.empty()) return true;
-    const bool use_pool = global_pool().active();
-    uint64_t need = 0;
-    for (DevMat* m : mats) {
-        const size_t qb = static_cast<size_t>(m->rows) * m->cols;
-        const size_t eb = static_cast<size_t>(m->rows) * (m->cols / 64) * 4;
-        need += use_pool ? (align_up(qb) + align_up(eb)) : (qb + eb);
-    }
-    size_t freeb = 0, totalb = 0;
-    freeb = static_cast<size_t>(q4_free_device_bytes(device_, nullptr)); (void)totalb;
-    if (need + keep_free > freeb) return true;   // not enough room: the plain S8_K GEMV stays
-    if (use_pool) {
-        void* big = global_pool().alloc(ArenaKind::WeightsNonCoherent, static_cast<size_t>(need), kAlign, "q4_packed_s8", err);
-        if (!big) return false;
-        packed_bufs_.push_back(big);
-        packed_from_pool_ = true;
-        uint8_t* base = static_cast<uint8_t*>(big);
-        size_t off = 0;
-        for (DevMat* m : mats) {
-            const size_t qb = static_cast<size_t>(m->rows) * m->cols, eb = static_cast<size_t>(m->rows) * (m->cols / 64) * 4;
-            int8_t* q = reinterpret_cast<int8_t*>(base + off);
-            off += align_up(qb);
-            float* ep = reinterpret_cast<float*>(base + off);
-            off += align_up(eb);
-            ling32::gpu::repack_s8(m->p, m->rows, m->cols, q, ep, 0);
-            m->qp = q;
-            m->ep = ep;
-            packed_bytes += qb + eb;
-        }
-    } else {
-        for (DevMat* m : mats) {
-            const size_t qb = static_cast<size_t>(m->rows) * m->cols, eb = static_cast<size_t>(m->rows) * (m->cols / 64) * 4;
-            void* buf = nullptr;
-            cudaError_t e = cudaMalloc(&buf, qb + eb);
-            if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (packed S8_K)"); return false; }
-            packed_bufs_.push_back(buf);
-            int8_t* q = static_cast<int8_t*>(buf);
-            float* ep = reinterpret_cast<float*>(static_cast<uint8_t*>(buf) + qb);
-            ling32::gpu::repack_s8(m->p, m->rows, m->cols, q, ep, 0);
-            m->qp = q;
-            m->ep = ep;
-            packed_bytes += qb + eb;
-        }
-    }
-    cudaDeviceSynchronize();
     return true;
 }
 
@@ -781,18 +655,7 @@ bool GpuModel::load_ple_hot_seed(const Q4File& f, std::string& err) {
 }
 
 void GpuModel::release() {
-    s8f_skip().clear();
     const bool pool_on = global_pool().active();
-    for (void* p : packed_bufs_) {
-        if (packed_from_pool_) {
-            if (pool_on) global_pool().free_slice(ArenaKind::WeightsNonCoherent, p);
-        } else {
-            cudaFree(p);
-        }
-    }
-    packed_bufs_.clear();
-    packed_from_pool_ = false;
-    packed_bytes = 0;
     if (ple_seed_buf_) {
         if (ple_seed_from_pool_) {
             if (pool_on) global_pool().free_slice(ArenaKind::WeightsNonCoherent, ple_seed_buf_);

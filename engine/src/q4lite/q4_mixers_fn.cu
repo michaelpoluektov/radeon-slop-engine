@@ -597,7 +597,7 @@ public:
             if (verify_mode_) { err = max_ver_n_ == 0 ? "gdn: verify buffers disabled" : "gdn: a verify window holds at most 16 tokens"; return false; }
             const uint16_t* y16 = nullptr;
             if (!verify_mode_ && reuse_n && gpu::g_pf_i8_dense > 0 &&
-                (W.out.code == 4 || W.out.code == 5 || W.out.code == 6 || W.out.code == 8) &&
+                (W.out.code == 4 || W.out.code == 5 || W.out.code == 6 || W.out.code == ling32::kCodeS8KT16) &&
                 gdn_run_prefill_y16(gs_, g.w, g.st, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, N, y16, s, err)) {
                 pos_[il] = pos0 + N;
                 if (gpu::dense_gemm_fwht_h16(W.out.p, W.out.code, W.out.rows, W.out.cols, y16, N, y, D_, s)) {

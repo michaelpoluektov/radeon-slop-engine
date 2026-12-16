@@ -82,8 +82,7 @@ k_quant_wmma_engine(
     int top_k, int I, uint16_t* __restrict__ out_bf16,
     const uint32_t* __restrict__ e8p_tab, const uint32_t* __restrict__ trit_tab,
     // Shared INT8 activation slices
-    const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const float* __restrict__ xs,
-    int sxd_is_inv = 0) {
+    const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const float* __restrict__ xs) {
 #if defined(__GFX11__)
     constexpr int BM = 64;
     constexpr int kWaves = WM * WN;
@@ -369,17 +368,10 @@ k_quant_wmma_engine(
             // 64x128: m_warp=0 holds Gate (32 rows), m_warp=1 holds Up (32 rows)
             const int tr = lane >> 3, c4 = lane & 7;
             const __half* sxd = reinterpret_cast<const __half*>(slab_ptr) + rb_moe * 32;
-            const float s0 = __half2float(sxd[c4 * 4 + 0]);
-            const float s1 = __half2float(sxd[c4 * 4 + 1]);
-            const float s2 = __half2float(sxd[c4 * 4 + 2]);
-            const float s3 = __half2float(sxd[c4 * 4 + 3]);
-            float inv0 = s0, inv1 = s1, inv2 = s2, inv3 = s3;
-            if (!sxd_is_inv) {
-                inv0 = 1.0f / s0;
-                inv1 = 1.0f / s1;
-                inv2 = 1.0f / s2;
-                inv3 = 1.0f / s3;
-            }
+            const float inv0 = __half2float(sxd[c4 * 4 + 0]);
+            const float inv1 = __half2float(sxd[c4 * 4 + 1]);
+            const float inv2 = __half2float(sxd[c4 * 4 + 2]);
+            const float inv3 = __half2float(sxd[c4 * 4 + 3]);
 #pragma unroll
             for (int q = 0; q < kNT; ++q) {
 #pragma unroll
@@ -408,17 +400,10 @@ k_quant_wmma_engine(
             const int tr = lane >> 2, c4 = lane & 3;
             const int gh = m_warp & 1, is_up = m_warp >> 1;
             const __half* sxd = reinterpret_cast<const __half*>(slab_ptr) + rb_moe * 32 + gh * 16;
-            const float s0 = __half2float(sxd[c4 * 4 + 0]);
-            const float s1 = __half2float(sxd[c4 * 4 + 1]);
-            const float s2 = __half2float(sxd[c4 * 4 + 2]);
-            const float s3 = __half2float(sxd[c4 * 4 + 3]);
-            float inv0 = s0, inv1 = s1, inv2 = s2, inv3 = s3;
-            if (!sxd_is_inv) {
-                inv0 = 1.0f / s0;
-                inv1 = 1.0f / s1;
-                inv2 = 1.0f / s2;
-                inv3 = 1.0f / s3;
-            }
+            const float inv0 = __half2float(sxd[c4 * 4 + 0]);
+            const float inv1 = __half2float(sxd[c4 * 4 + 1]);
+            const float inv2 = __half2float(sxd[c4 * 4 + 2]);
+            const float inv3 = __half2float(sxd[c4 * 4 + 3]);
 #pragma unroll
             for (int q = 0; q < kNT; ++q) {
 #pragma unroll
@@ -514,7 +499,7 @@ k_quant_wmma_engine(
     (void)W_dense; (void)rows; (void)K; (void)N; (void)out_f32; (void)out_stride; (void)zstride;
     (void)gx; (void)gy; (void)panel_x; (void)sec4; (void)desc; (void)layer_base; (void)slab_ptrs;
     (void)perm; (void)b_te; (void)b_toff; (void)b_ntiles; (void)slot; (void)top_k; (void)I;
-    (void)out_bf16; (void)e8p_tab; (void)trit_tab; (void)x1; (void)x2; (void)xs; (void)sxd_is_inv;
+    (void)out_bf16; (void)e8p_tab; (void)trit_tab; (void)x1; (void)x2; (void)xs;
 #endif
 }
 

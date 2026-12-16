@@ -1152,74 +1152,49 @@ k_lmhead_s8t16_f32_fused(const uint8_t* __restrict__ W, int rows, int total_rows
 
 // =================================================================================================
 // 5. Lossless Cauchy-Schwarz Exact Row Dot + Fused Survivor Scoring -> Stage-1 Top-K / Argmax (N=1)
-//    Single-source exact FP32 dot product shared by k_cs_score_rows_exact and fused survivor scorer
-//    (100% bit-identical to unfused lm_head_cs_forward, zero reads/writes to I.lg!).
+//    Single-source exact FP32 S8_K_T16 dot product shared by k_cs_score_rows_exact and fused survivor
+//    scorer (100% bit-identical to unfused lm_head_cs_forward, zero reads/writes to I.lg!).
 // =================================================================================================
-template <bool IS_T16>
 __device__ __forceinline__ float cs_exact_row_dot_f32(const uint8_t* __restrict__ W, int total_rows, int D,
                                                       int row, const float* __restrict__ x, int lane) {
     const int nsb = D >> 8;
+    const int kt = D >> 6;
     const int g = lane >> 3;
+    const int tm = row >> 4;
+    const int r = row & 15;
+    const int s_sub = (lane >> 1) & 3;
+    const int h8 = lane & 1;
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(W);
+    const uint8_t* weights = W + pm::s8k_t16_weights_offset(total_rows, D);
     float acc = 0.0f;
-    if constexpr (!IS_T16) {
-        const int idx0 = lane * 8;
-        const uint8_t* wr = W + static_cast<size_t>(row) * nsb * 262;
 #pragma unroll 1
-        for (int sb = 0; sb < nsb; ++sb) {
-            const uint8_t* sbp = wr + static_cast<size_t>(sb) * 262;
-            const float eff = pm::ld_sb_eff_nt<true>(sbp, g);
-            uint32_t w0, w1;
-            pm::unpack8<8, true>(sbp, lane, nullptr, w0, w1);
-            const float4 xa = *reinterpret_cast<const float4*>(x + sb * 256 + idx0);
-            const float4 xb = *reinterpret_cast<const float4*>(x + sb * 256 + idx0 + 4);
-            float s = 0.0f;
-            s = fmaf(static_cast<float>(static_cast<int8_t>(w0 & 0xFFu)), xa.x, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu)), xa.y, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu)), xa.z, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu)), xa.w, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>(w1 & 0xFFu)), xb.x, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu)), xb.y, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu)), xb.z, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu)), xb.w, s);
-            acc = fmaf(eff, s, acc);
-        }
-    } else {
-        const int kt = D >> 6;
-        const int tm = row >> 4;
-        const int r = row & 15;
-        const int s_sub = (lane >> 1) & 3;
-        const int h8 = lane & 1;
-        const uint16_t* scales = reinterpret_cast<const uint16_t*>(W);
-        const uint8_t* weights = W + pm::s8k_t16_weights_offset(total_rows, D);
-#pragma unroll 1
-        for (int sb = 0; sb < nsb; ++sb) {
-            const int tk = sb * 4 + g;
-            const size_t tidx = static_cast<size_t>(tm) * kt + tk;
-            const float eff = __half2float(__ushort_as_half(
-                pm::ld_u16_a2<true>(reinterpret_cast<const uint8_t*>(scales + tidx * 16 + r))));
-            const uint2 w01 = pm::ld_u2<true>(reinterpret_cast<const uint2*>(
-                weights + tidx * 1024 + static_cast<size_t>(s_sub) * 256 + r * 16 + h8 * 8));
-            const int xoff = tk * 64 + s_sub * 16 + h8 * 8;
-            const float4 xa = *reinterpret_cast<const float4*>(x + xoff);
-            const float4 xb = *reinterpret_cast<const float4*>(x + xoff + 4);
-            float s = 0.0f;
-            s = fmaf(static_cast<float>(static_cast<int8_t>(w01.x & 0xFFu)), xa.x, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w01.x >> 8) & 0xFFu)), xa.y, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w01.x >> 16) & 0xFFu)), xa.z, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w01.x >> 24) & 0xFFu)), xa.w, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>(w01.y & 0xFFu)), xb.x, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w01.y >> 8) & 0xFFu)), xb.y, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w01.y >> 16) & 0xFFu)), xb.z, s);
-            s = fmaf(static_cast<float>(static_cast<int8_t>((w01.y >> 24) & 0xFFu)), xb.w, s);
-            acc = fmaf(eff, s, acc);
-        }
+    for (int sb = 0; sb < nsb; ++sb) {
+        const int tk = sb * 4 + g;
+        const size_t tidx = static_cast<size_t>(tm) * kt + tk;
+        const float eff = __half2float(__ushort_as_half(
+            pm::ld_u16_a2<false>(reinterpret_cast<const uint8_t*>(scales + tidx * 16 + r))));
+        const uint2 w01 = pm::ld_u2<false>(reinterpret_cast<const uint2*>(
+            weights + tidx * 1024 + static_cast<size_t>(s_sub) * 256 + r * 16 + h8 * 8));
+        const int xoff = tk * 64 + s_sub * 16 + h8 * 8;
+        const float4 xa = *reinterpret_cast<const float4*>(x + xoff);
+        const float4 xb = *reinterpret_cast<const float4*>(x + xoff + 4);
+        float s = 0.0f;
+        s = fmaf(static_cast<float>(static_cast<int8_t>(w01.x & 0xFFu)), xa.x, s);
+        s = fmaf(static_cast<float>(static_cast<int8_t>((w01.x >> 8) & 0xFFu)), xa.y, s);
+        s = fmaf(static_cast<float>(static_cast<int8_t>((w01.x >> 16) & 0xFFu)), xa.z, s);
+        s = fmaf(static_cast<float>(static_cast<int8_t>((w01.x >> 24) & 0xFFu)), xa.w, s);
+        s = fmaf(static_cast<float>(static_cast<int8_t>(w01.y & 0xFFu)), xb.x, s);
+        s = fmaf(static_cast<float>(static_cast<int8_t>((w01.y >> 8) & 0xFFu)), xb.y, s);
+        s = fmaf(static_cast<float>(static_cast<int8_t>((w01.y >> 16) & 0xFFu)), xb.z, s);
+        s = fmaf(static_cast<float>(static_cast<int8_t>((w01.y >> 24) & 0xFFu)), xb.w, s);
+        acc = fmaf(eff, s, acc);
     }
     return pm::warp_sum_dpp(acc);
 }
 
-// Persistent warp-per-survivor exact S8_K / S8_K_T16 scorer fused directly with Stage-1 Top-K / Argmax.
+// Persistent warp-per-survivor exact S8_K_T16 scorer fused directly with Stage-1 Top-K / Argmax.
 // grid = nb_active (48), block = 128 (4 warps). Zero host syncs, zero I.lg accesses, <= 2.6 KiB LDS!
-template <bool IS_T16, bool TOPK>
+template <bool TOPK>
 __global__ void __launch_bounds__(128)
 k_cs_score_survivors_fused(const uint8_t* __restrict__ W, int V, int total_rows, int D,
                            const int32_t* __restrict__ surv_ids, const int32_t* __restrict__ d_count,
@@ -1260,7 +1235,7 @@ k_cs_score_survivors_fused(const uint8_t* __restrict__ W, int V, int total_rows,
         for (int idx = b * 4 + warp; idx < count; idx += stride_w) {
             const int row = surv_ids[idx];
             if (row < 0 || row >= V) continue;
-            const float val = cs_exact_row_dot_f32<IS_T16>(W, total_rows, D, row, x, lane);
+            const float val = cs_exact_row_dot_f32(W, total_rows, D, row, x, lane);
             if (lane == 0) {
                 if (d_fin && !isfinite(val)) any_nonfin = true;
                 if (!isnan(val) && lmhead_better(val, row, bv, bi)) {
@@ -1315,7 +1290,7 @@ k_cs_score_survivors_fused(const uint8_t* __restrict__ W, int V, int total_rows,
             if (idx < count) {
                 const int row = surv_ids[idx];
                 if (row >= 0 && row < V) {
-                    const float val = cs_exact_row_dot_f32<IS_T16>(W, total_rows, D, row, x, lane);
+                    const float val = cs_exact_row_dot_f32(W, total_rows, D, row, x, lane);
                     if (lane == 0) {
                         if (d_fin && !isfinite(val)) any_nonfin = true;
                         if (!isnan(val) && lmhead_better(val, row, sm.thr_v, sm.thr_i)) {

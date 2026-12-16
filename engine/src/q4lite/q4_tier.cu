@@ -70,8 +70,13 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     std::string d_err;
     if (!f.validate_directory(d_err)) { err = "expert directory: " + d_err; return false; }
     sxd_is_inv = f.reader().sxd_is_inv();
-    has_2m_aligned_weights = has_2m_aligned_weights || f.reader().has_2m_aligned_weights();
-    const size_t sec4_align = f.reader().is_section_2m_aligned(4) ? static_cast<size_t>(artifact::STRATA_ALIGN_2M) : kAlign;
+    if (!sxd_is_inv || !f.reader().is_section_2m_aligned(4)) {
+        err = "Section 4 experts are not repacked g11opt (requires inv_sxd and 2 MiB alignment). "
+              "Repack once with: python3 scripts/fetch_checkpoint.py --from-local <dir> --out-dir <dir> --pack compact-v3 --out-suffix g11opt --verify";
+        return false;
+    }
+    has_2m_aligned_weights = true;
+    constexpr size_t sec4_align = static_cast<size_t>(artifact::STRATA_ALIGN_2M);
     const size_t n = static_cast<size_t>(cfg.n_layers) * cfg.n_exp;
     experts.assign(n, ExpertDesc{});
     std::vector<uint64_t> file_off(n);   // offset inside Section 4

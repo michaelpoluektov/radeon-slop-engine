@@ -199,7 +199,6 @@ set(Q4_GPU_SOURCES
   # Qwen4 engine (gfx1103)
   src/q4lite/q4_model.cu
   src/q4lite/q4_glue.cu
-  src/q4lite/q4_gemv.cu
   src/q4lite/q4_hc.cu
   src/q4lite/q4_router.cu
   src/q4lite/pm_wmma_lowbit.cu

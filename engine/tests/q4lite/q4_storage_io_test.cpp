@@ -80,7 +80,7 @@ static void test_direct_io() {
 }
 
 static void test_model_embed_and_throughput() {
-    const std::string path = "/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-Compact-v3.strata";
+    const std::string path = "/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-Compact-v3-g11opt.strata";
     struct stat st {};
     if (::stat(path.c_str(), &st) != 0) return;
 

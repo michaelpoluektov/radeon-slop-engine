@@ -7,10 +7,10 @@
 #pragma once
 
 #include "ling32_model.hpp"
-#include "q4_gemv.hpp"          // DevMat, ExpertDesc
-#include "q4_hc.hpp"            // STRATA_HALO_Q4 fast dense Q8_1 + v_dot4 launchers
+#include "q4_hc.hpp"            // Native S8_K_T16 + F32 HC & shared Q8_1 scratch
 #include "q4_opt_layout.hpp"    // TILE_16x64_W32_SOA (S8_K_T16) & Cauchy-Schwarz lm_head consumers
-#include "q4_prefill.hpp"       // dense_gemm: the tensor-core path of prefill batches
+#include "q4_prefill.hpp"
+#include "strata/kernels/pm/pm_calibrated_gfx1103.hpp"       // dense_gemm: the tensor-core path of prefill batches
 #include "q4/storage_io.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
@@ -20,7 +20,6 @@
 #include <cstdlib>
 #include <functional>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 namespace strata::q4lite {
@@ -28,17 +27,14 @@ namespace strata::q4lite {
 using ling32::DevMat;
 using ling32::ExpertDesc;
 
-// "This matrix has data on the device".  ling32::DevMat's own conversion to bool is `p != nullptr` (the Ling engine's meaning, untouched); a Qwen4
-// stream-packed matrix (STRATA_Q4_PACK_S8) keeps only the packed copy (qp, ep) and no p, so every Qwen4 test for "is there such a matrix"
-// asks this instead.
-inline bool has_data(const DevMat& m) { return m.p != nullptr || m.qp != nullptr; }
+inline bool has_data(const DevMat& m) { return m.p != nullptr; }
 
 // GatedResidual (hyper-connection) of one sub-layer: hc_norm weight is the RAW checkpoint weight (the kernels apply 1 + w).
 struct HcWeights {
     const float* norm = nullptr;     // F32 [hc * D]
-    DevMat down;                     // S8_K [hc_rank, hc*D]
-    DevMat up;                       // S8_K [hc*D, hc_rank]
-    DevMat inject;                   // S8_K [hc, hc*D]   (no inject on the final mixer)
+    DevMat down;                     // S8_K_T16 [hc_rank, hc*D]
+    DevMat up;                       // S8_K_T16 [hc*D, hc_rank]
+    const float* inject = nullptr;   // F32 [hc, hc*D]   (null on the final mixer)
 };
 
 struct GdnLayer {
@@ -79,20 +75,17 @@ struct Layer {
     PleLayer ple;
 };
 
-// out[t][r] = W_row(r) . x_t for an S_K matrix.  N == 1 reads the packed copy of an S8_K matrix when the model built one (Ling's gemv_s8p1: aligned wide loads, bit-identical to gemv_sk).
-std::unordered_set<const uint8_t*>& s8f_skip();   // q4_model.cu
-// STRATA_Q4_D_S8F (default on, 0 = off): the decode GEMVs read the file form of the S8_K matrices (no packed copy needed; q4_gemv.cu gemv_s8f)
-inline bool d_s8f_on() { static const bool on = [] { const char* e = std::getenv("STRATA_Q4_D_S8F"); return !(e && e[0] == '0'); }(); return on; }   // default ON (STRATA_Q4_D_S8F=0 off): only matrices without a packed copy use it
-// STRATA_Q4_D_WIN=1: windows of 5..16 tokens (a speculative verify of K up to 15 drafts) run on the same GEMV as 1..4 (the per-token arithmetic is identical for every N) instead of Ling's generic gemv_sk
-inline bool g_win_gemv = false;   // set by the engine while it builds / runs a verify window (STRATA_Q4_D_WIN=0 keeps Ling's generic GEMV for windows of 5..16)
-inline int g_win_dev = -1;        // active CUDA device during verify window (used by Blackwell m16n8k32 verify dispatch)
+// out[t][r] = W_row(r) . x_t for an S8_K_T16 (or custom S3..S6) dense matrix.
+// STRATA_Q4_D_WIN=1: windows of 5..16 tokens run on GEMV instead of WMMA.
+inline bool g_win_gemv = false;   // set by the engine while it builds / runs a verify window
+inline int g_win_dev = -1;        // active device during verify window
 inline int d_wmma_min_n() {
     static const int v = [] {
         if (const char* e = std::getenv("STRATA_Q4_WMMA_MIN_N")) {
             const int n = std::atoi(e);
             if (n >= 2 && n <= 17) return n;
         }
-        return 5;
+        return strata::kernels::pm::CalibratedGfx1103::kDenseS8WmmaMinN;
     }();
     return v;
 }
@@ -105,13 +98,12 @@ inline int d_gemv_nmax() {
     }();
     return v;
 }
-// STRATA_HALO_Q4 fast form: barrier-free WPR=1 Q8_1 + v_dot4 dense S8_K / S4_K..S6_K decode & verify GEMVs (default false; set by Q4Engine::init only under halo == 2).
+// STRATA_HALO_Q4 fast form: Q8_1 + v_dot4 dense S8_K_T16 / S4_K..S6_K decode & verify GEMVs (set by Q4Engine::init under halo == 2).
 inline bool g_halo_dense_q8 = false;
 inline bool g_halo_s6_q8 = false;
 inline bool gemv_dense_can_pre_q8(const DevMat& m, int N) {
-    if (!m.p || m.qp || (m.cols & 255) != 0 || N < 1 || N > d_gemv_nmax()) return false;
+    if (!m.p || (m.cols & 255) != 0 || N < 1 || N > d_gemv_nmax()) return false;
     if (m.code == ling32::kCodeS8KT16) return g_halo_dense_q8 && (m.rows & 15) == 0;
-    if (m.code == 8) return g_halo_dense_q8 && d_s8f_on() && !(N <= 4 && s8f_skip().count(m.p));
     if (m.code == 4 || m.code == 5 || m.code == 6) return g_halo_s6_q8;
     return false;
 }
@@ -130,26 +122,13 @@ inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int o
         gpu::gemv_s8t16_f32(m.p, m.rows, m.cols, x, N, out, out_stride, s);
         return;
     }
-    if (!m.p && m.qp && m.ep) {
-        if (N <= d_gemv_nmax()) { gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s); return; }
-        if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
-            gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;
-        gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
-        return;
-    }
-    if (N <= d_gemv_nmax() && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
-    else if (g_halo_dense_q8 && d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f_q8_halo(m.p, m.rows, m.cols, x, N, out, out_stride, s);
-    else if (d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f(m.p, m.rows, m.cols, x, N, out, out_stride, s);
-    else if (g_halo_s6_q8 && N <= d_gemv_nmax() && (m.code == 4 || m.code == 5 || m.code == 6) && m.p && (m.cols & 255) == 0 && gpu::halo_dense_q8_ready()) {
-#ifdef Q4_HC_HAS_SKF_Q8
+    if (g_halo_s6_q8 && N <= d_gemv_nmax() && (m.code == 4 || m.code == 5 || m.code == 6) && m.p && (m.cols & 255) == 0 && gpu::halo_dense_q8_ready()) {
         gpu::gemv_skf_q8_halo(m.p, m.code, m.rows, m.cols, x, N, out, out_stride, s);
-#else
-        ling32::gpu::quant_q8(x, gpu::halo_dense_q8_buf(), N, m.cols, false, s);
-        ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, gpu::halo_dense_q8_buf(), true, N, out, out_stride, false, s);
-#endif
+    } else if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, nullptr, nullptr, x, N, out, out_stride, s)) {
+        return;
+    } else {
+        ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
     }
-    else if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
-    else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
 }
 // Variant that reuses caller-quantized Q8_1 activations `q8x` across projections sharing the same input `x`.
 inline void gemv_dense_pre_q8(const DevMat& m, const float* x, const ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s) {
@@ -158,15 +137,7 @@ inline void gemv_dense_pre_q8(const DevMat& m, const float* x, const ling32::gpu
             gpu::gemv_s8t16_q8_pre_halo(m.p, m.rows, m.cols, q8x, N, out, out_stride, s);
             return;
         }
-        if (m.code == 8) {
-            gpu::gemv_s8f_q8_pre_halo(m.p, m.rows, m.cols, q8x, N, out, out_stride, s);
-            return;
-        }
-#ifdef Q4_HC_HAS_SKF_Q8
         gpu::gemv_skf_q8_pre_halo(m.p, m.code, m.rows, m.cols, q8x, N, out, out_stride, s);
-#else
-        ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, q8x, true, N, out, out_stride, false, s);
-#endif
         return;
     }
     gemv_dense(m, x, N, out, out_stride, s);
@@ -223,10 +194,6 @@ public:
     float* d_usage = nullptr;              // the routed-expert counts since the last tick
     ExpertStager* stager = nullptr;        // set by the elastic tier when some experts live on the drive
     std::vector<uint8_t> expert_in_vram;   // [il * n_exp + eid]
-    // packed copies (int8 codes + fp32 group scales) of every S8_K trunk matrix for the single-token GEMV (gemv_dense); skipped (returns true, nothing built)
-    // when less than keep_free bytes of device memory would remain
-    bool build_packed_s8(uint64_t keep_free, std::string& err);
-    uint64_t packed_bytes = 0;
     // STRATA_HALO_Q4 fast form: optional Section-2 GPU hot-seed PLE (ple_hot_seed_ids_u32 + ple_hot_seed_q8_0, ~35.65 MB); returns true with ple_seed_rows == 0 if absent
     bool load_ple_hot_seed(const Q4File& f, std::string& err);
     const uint8_t* d_ple_seed_q8 = nullptr;
@@ -276,7 +243,6 @@ private:
     uint8_t* ple_seed_buf_ = nullptr;  // STRATA_HALO_Q4: device Q8_0 hot-seed PLE buffer
     uint8_t* lm_head_cs_buf_ = nullptr; // Sec 2 lossless Cauchy-Schwarz lm_head proxy + FP16 err norms
     int device_ = 0;
-    std::vector<void*> packed_bufs_;
     const uint8_t** slab_tab_ = nullptr;
     bool arena_from_pool_ = false;
     bool sec4_from_pool_ = false;
@@ -286,7 +252,6 @@ private:
     bool h_sec4_from_pool_ = false;
     bool ple_seed_from_pool_ = false;
     bool lm_head_cs_from_pool_ = false;
-    bool packed_from_pool_ = false;
     friend struct LoaderImpl;
 };
 

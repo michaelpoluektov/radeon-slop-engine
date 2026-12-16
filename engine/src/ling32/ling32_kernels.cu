@@ -144,19 +144,6 @@ __global__ void embed_s8k_kernel(const uint8_t* __restrict__ W, int D, const int
     }
 }
 
-__global__ void repack_s8_kernel(const uint8_t* __restrict__ W, int rows, int K, int8_t* __restrict__ q, float* __restrict__ sc) {
-    const int nsb = K >> 8;
-    const size_t total = static_cast<size_t>(rows) * nsb * 4;
-    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
-        const size_t g = i & 3, sbi = i >> 2;
-        const uint8_t* blk = W + sbi * 262;
-        const size_t row = sbi / nsb, sb = sbi % nsb;
-        sc[row * (K >> 6) + sb * 4 + g] = pm::sb_eff_scale<false>(blk, static_cast<int>(g));
-        int8_t* dst = q + row * K + sb * 256 + g * 64;
-        for (int j = 0; j < 64; ++j) dst[j] = static_cast<int8_t>(blk[6 + g * 64 + j]);
-    }
-}
-
 }  // namespace
 
 void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t s) {
@@ -171,20 +158,6 @@ void fwht128(const float* x, float* y, int M, int K, cudaStream_t s) {
     fwht128_kernel<<<(n128 + 3) / 4, 128, 0, s>>>(x, y, n128);
 }
 
-void repack_s8(const uint8_t* W, int rows, int K, int8_t* q, float* sc, cudaStream_t s) {
-    repack_s8_kernel<<<4096, 256, 0, s>>>(W, rows, K, q, sc);
-}
-
-void gemv_s8p(const int8_t* q, const float* sc, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
-    (void)q; (void)sc; (void)rows; (void)K; (void)x; (void)N; (void)out; (void)out_stride; (void)accumulate; (void)s;
-    std::abort();   // Packed S8_K GEMV pruned on HIP gfx1103 (wire-direct QuantGemvEngine used instead)
-}
-
-void gemv_s8p1(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, bool accumulate, cudaStream_t s) {
-    (void)q; (void)ep; (void)rows; (void)K; (void)x; (void)out; (void)accumulate; (void)s;
-    std::abort();
-}
-
 int g_tc_min_n = 0;
 int g_tc_mode = 0;
 
@@ -195,7 +168,6 @@ void gemv_sk(const uint8_t* W, int code, int rows, int K, const void* act, bool 
     case 4: launch_gemv_code<4>(W, rows, K, act, act_q8, N, out, out_stride, acc, s); break;
     case 5: launch_gemv_code<5>(W, rows, K, act, act_q8, N, out, out_stride, acc, s); break;
     case 6: launch_gemv_code<6>(W, rows, K, act, act_q8, N, out, out_stride, acc, s); break;
-    case 8: launch_gemv_code<8>(W, rows, K, act, act_q8, N, out, out_stride, acc, s); break;
     default: std::fprintf(stderr, "ling32: gemv_sk: unsupported S_K code %d\n", code); std::abort();
     }
 }

@@ -153,25 +153,17 @@ k_gemv_ch4(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc
 template <bool Q8>
 __global__ void k_act(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base,
                       const int* __restrict__ idx, const float* __restrict__ gu, int I, float lim, int post_silu,
-                      void* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs, int sxd_is_inv) {
+                      void* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs) {
     const int p = static_cast<int>(blockIdx.x), lane = threadIdx.x & 31, b = threadIdx.x >> 5;
     const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + desc[layer_base + idx[p]].off;
     if (!slab) return;
     const __half* sxd = reinterpret_cast<const __half*>(slab);
     const float* g = gu + static_cast<size_t>(p) * 2 * I;
     float v[4];
-    if (sxd_is_inv) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int e = b * 128 + lane * 4 + i;
-            v[i] = q4_swiglu(g[e], g[I + e], lim, post_silu) * __half2float(sxd[e]);
-        }
-    } else {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int e = b * 128 + lane * 4 + i;
-            v[i] = q4_swiglu(g[e], g[I + e], lim, post_silu) / __half2float(sxd[e]);
-        }
+    for (int i = 0; i < 4; ++i) {
+        const int e = b * 128 + lane * 4 + i;
+        v[i] = q4_swiglu(g[e], g[I + e], lim, post_silu) * __half2float(sxd[e]);
     }
     dk::fwht128_warp(v, lane);
     if constexpr (Q8) dk::q8_store_warp(v, lane, static_cast<Q8Blk*>(out) + (static_cast<size_t>(p) * (I / 64) + b * 2));
@@ -349,47 +341,6 @@ k_grp_q8_unified(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict_
     });
 }
 
-// Wire-direct S8_K small-row GEMM (rows <= 8, e.g. hc_pre inject [4 x 8192]): R in {4, 8} (down from 5 instantiations).
-template <int R>
-__global__ void __launch_bounds__(128)
-k_halo_s8_rows_tok(const uint8_t* __restrict__ W, int rows, int K, int N,
-                   const float* __restrict__ x, float* __restrict__ out, int out_stride) {
-    const int t = static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (t >= N) return;
-    const int nsb = K >> 8, g = lane >> 3, idx0 = lane * 8;
-    float acc[R];
-#pragma unroll
-    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
-    const float* xr = x + static_cast<size_t>(t) * K;
-#pragma unroll 2
-    for (int sb = 0; sb < nsb; ++sb) {
-        const float4 xa = *reinterpret_cast<const float4*>(xr + sb * 256 + idx0);
-        const float4 xb = *reinterpret_cast<const float4*>(xr + sb * 256 + idx0 + 4);
-        const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const int rr = r < rows ? r : rows - 1;
-            const uint8_t* blk = W + (static_cast<size_t>(rr) * nsb + sb) * 262;
-            const float eff = pm::ld_sb_eff_nt<false>(blk, g);
-            uint32_t w0, w1;
-            pm::unpack8<8, false>(blk, lane, nullptr, w0, w1);
-            const uint32_t ww[2] = {w0, w1};
-            float s = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-                s = fmaf(static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)), xs[j], s);
-            acc[r] = fmaf(eff, s, acc[r]);
-        }
-    }
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-        if (r < rows) {
-            const float v = pm::warp_sum_dpp(acc[r]);
-            if (lane == 0) out[static_cast<size_t>(t) * out_stride + r] = v;
-        }
-    }
-}
-
 template <int C>
 void launch_dense_dot4_code(const uint8_t* W, int rows, int K,
                             const int8_t* x1, const float* xs, int N,
@@ -417,7 +368,7 @@ void pm_launch_moe_dot4_code(int code, bool dn, bool fused_gu, const MoeWmmaArgs
             pm::k_moe_dot4_engine<C, false, true, ExpertDesc><<<grid_x, 128, 0, s>>>(
                 a.sec4, a.desc, a.layer_base, a.slab_ptrs, a.perm,
                 a.b_te, a.b_toff, a.b_ntiles, a.slot, static_cast<int>(a.gx),
-                a.top_k, a.rows, a.K, a.I, a.x1, a.xs, a.out_bf16, a.e8p_tab, a.trit_tab, a.sxd_is_inv);
+                a.top_k, a.rows, a.K, a.I, a.x1, a.xs, a.out_bf16, a.e8p_tab, a.trit_tab);
         }
     };
     switch (code) {
@@ -440,15 +391,8 @@ void pm_launch_dense_dot4_i8(int code, const uint8_t* W, int rows, int K,
     case 4: launch_dense_dot4_code<4>(W, rows, K, x1, xs, N, out, out_stride, nt_loads, s); break;
     case 5: launch_dense_dot4_code<5>(W, rows, K, x1, xs, N, out, out_stride, nt_loads, s); break;
     case 6: launch_dense_dot4_code<6>(W, rows, K, x1, xs, N, out, out_stride, nt_loads, s); break;
-    case 8: launch_dense_dot4_code<8>(W, rows, K, x1, xs, N, out, out_stride, nt_loads, s); break;
     default: break;
     }
-}
-
-void pm_launch_halo_s8_rows_tok(const uint8_t* W, int rows, int K, int N, const float* x, float* out, int out_stride, cudaStream_t s) {
-    const unsigned blocks = static_cast<unsigned>((N + 3) / 4);
-    if (rows <= 4) k_halo_s8_rows_tok<4><<<blocks, 128, 0, s>>>(W, rows, K, N, x, out, out_stride);
-    else k_halo_s8_rows_tok<8><<<blocks, 128, 0, s>>>(W, rows, K, N, x, out, out_stride);
 }
 
 void pm_launch_moe_ch4(bool dn, bool act_q8, const uint8_t* sec4, const ExpertDesc* desc, int layer_base,
@@ -467,11 +411,10 @@ void pm_launch_moe_ch4(bool dn, bool act_q8, const uint8_t* sec4, const ExpertDe
 
 void pm_launch_moe_act(bool out_q8, const uint8_t* sec4, const ExpertDesc* desc, int layer_base,
                        const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu,
-                       void* out, const uint8_t* const* slab_ptrs, cudaStream_t s, bool sxd_is_inv) {
+                       void* out, const uint8_t* const* slab_ptrs, cudaStream_t s) {
     const int ps = post_silu ? 1 : 0;
-    const int inv = sxd_is_inv ? 1 : 0;
-    if (out_q8) k_act<true><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, ps, out, slab_ptrs, inv);
-    else k_act<false><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, ps, out, slab_ptrs, inv);
+    if (out_q8) k_act<true><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, ps, out, slab_ptrs);
+    else k_act<false><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, ps, out, slab_ptrs);
 }
 
 void pm_launch_moe_grouped_f32(bool dn, const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base,

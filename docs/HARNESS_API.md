@@ -30,9 +30,8 @@ LOAD_PROGRESS <stage> <done_bytes> <total_bytes>
   2. `trunk` (`0 .. trunk_bytes`) — streamed updates during Section 1 dense trunk load
   3. `engine` (`trunk_bytes`) — `Q4Engine::init` (KV/mixers/scratch pool + `4 MiB` streaming snapshot buffer allocation & optional Vision metadata)
   4. `experts` (`trunk_bytes .. trunk_bytes + expert_bytes`) — emitted immediately on entry; streamed in `128 MiB` progress ticks via persistent `DirectIoThreadPool` + `2×32 MiB` double-buffered `cudaMemcpyAsync` GPU blit into non-coherent GTT (`WeightsNonCoherent`)
-  5. `pack` *(optional, only if host S8 packing is enabled)*
-  6. `mtp` (`trunk_bytes + expert_bytes .. total_bytes`) — MTP drafter (`<=16 MiB` chunked Sec4 streaming) & adaptive sparse `S8_K` draft vocab (default `M=24,576`, `0 MiB` head copy, `Q4AVEMA2` persistent Global EMA; optional Section 2 screen head when `--mtp-screen` is passed)
-  7. `ready` (`total_bytes`) — emitted once all arenas are initialized and `StaticPool` is sealed
+  5. `mtp` (`trunk_bytes + expert_bytes .. total_bytes`) — MTP drafter (`<=16 MiB` chunked Sec4 streaming) & in-place GPU `Q4_G64` adaptive draft head (default `M=24,576`, `Q4AVEMA2` persistent Global EMA)
+  6. `ready` (`total_bytes`) — emitted once all arenas are initialized and `StaticPool` is sealed
 
 Once all weights and arenas are initialized and sealed, the engine emits its capability banner and ready marker on stdout:
 

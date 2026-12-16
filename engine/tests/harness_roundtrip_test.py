@@ -60,7 +60,7 @@ def kv_map(line: str) -> dict[str, str]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default="build/engine/qwen4-engine")
-    ap.add_argument("--model", default="/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-Compact-v3.strata")
+    ap.add_argument("--model", default="/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-Compact-v3-g11opt.strata")
     ap.add_argument("--ple", default="/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q4.gguf")
     ap.add_argument("--fixtures", default="/workspace/bench/e2e/fixtures.json")
     ap.add_argument("--snap-dir", default="")

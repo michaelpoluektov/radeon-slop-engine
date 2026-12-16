@@ -745,10 +745,9 @@ struct Q4Mtp::Impl {
     bool use_graphs = true;
     bool from_pool = false;
     bool h_report_from_pool = false;
-    bool screen_from_pool = false;
     int head_rows = 0;              // 0: the full vocabulary
     // embed_tokens on the host or disk: the drafter keeps its own device copy of emb_rows S8_K rows; when d_emb_lut != nullptr
-    // the rows are frequency-sorted matching screen_ids[0..emb_rows-1] and d_emb_lut[tok] maps full-vocab token IDs (incl. >= 32768) -> row index.
+    // the rows match adaptive d_head_ids[0..emb_rows-1] and d_emb_lut[tok] maps full-vocab token IDs -> slot index.
     uint8_t* emb_dev = nullptr;
     int emb_rows = 0;
     int* d_embids = nullptr;
@@ -757,12 +756,6 @@ struct Q4Mtp::Impl {
     gpu::SpecGpuSamplerWs spec_gpu_ws;
     void* h_spec_stage = nullptr;
     bool h_spec_stage_from_pool = false;
-    DevMat screen;                  // the owner's 64K screen head (S4_K [65536, 2048], Section 2 of the target file) + its token ids
-    int* d_screen_ids = nullptr;
-    void* screen_buf = nullptr;
-    int* d_screen_idx = nullptr;
-    int screen_rows = 0;
-    bool use_screen = false;
     float* Rsel = nullptr;          // [hc*D] the drafter's residual streams of the selected row (input of the next draft step)
     int *d_pn = nullptr, *d_report = nullptr;
     int pos_off = 0;                // logical -> MTP KV offset for bounded prompt-tail catch-up
@@ -942,6 +935,11 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     const Q4Cfg& c = I.c;
     if (!cu_ok(cudaSetDevice(device), "cudaSetDevice", err)) return false;
     if (f.man().shard_role.rfind("mtp", 0) != 0) { err = "not an MTP sidecar (shard_role '" + f.man().shard_role + "')"; return false; }
+    if (!f.reader().is_section_2m_aligned(1) || !f.reader().is_section_2m_aligned(4)) {
+        err = "MTP checkpoint is not 2 MiB aligned (g11opt repack required). "
+              "Repack once with: python3 scripts/fetch_checkpoint.py --from-local <dir> --out-dir <dir> --pack compact-v3 --out-suffix g11opt --verify";
+        return false;
+    }
     // ---- trunk: 1D vectors in warena (fp32); 2D matrices in warena (fp32 when switch off) or compact qarena (Q4_G64 ~28.5 MiB MALL / Q8_G64 ~54 MiB when STRATA_HALO_Q4=1)
     struct VecItem { std::string name; int64_t numel; float add; const float** dst; };
     struct MatItem { std::string name; int rows; int cols; MtpMat* dst; };
@@ -1441,11 +1439,6 @@ void Q4Mtp::destroy() {
         I.em_slab = nullptr;
         I.em_slab_from_pool = false;
     }
-    if (I.screen_buf) {
-        if (I.screen_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::DeviceMutable, I.screen_buf); }
-        else cudaFree(I.screen_buf);
-        I.screen_buf = nullptr;
-    }
     if (I.emb_dev) { mtp_free(I.emb_dev, ArenaKind::DeviceMutable); I.emb_dev = nullptr; }
     if (I.d_emb_lut) {
         if (I.emb_lut_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::DeviceMutable, I.d_emb_lut); }
@@ -1462,19 +1455,6 @@ void Q4Mtp::destroy() {
         I.h_spec_stage = nullptr;
         I.h_spec_stage_from_pool = false;
     }
-    if (I.d_screen_ids) {
-        if (I.screen_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::DeviceMutable, I.d_screen_ids); }
-        else cudaFree(I.d_screen_ids);
-        I.d_screen_ids = nullptr;
-    }
-    if (I.d_screen_idx) {
-        if (I.screen_from_pool) { if (global_pool().active()) global_pool().free_slice(ArenaKind::Scratch, I.d_screen_idx); }
-        else cudaFree(I.d_screen_idx);
-        I.d_screen_idx = nullptr;
-    }
-    I.screen_from_pool = false;
-    I.use_screen = false;
-    I.screen_rows = 0;
     if (I.arena) { mtp_free(I.arena, ArenaKind::Scratch); I.arena = nullptr; }
     if (I.warena) { mtp_free(I.warena, ArenaKind::DeviceMutable); I.warena = nullptr; }
     if (I.qarena) { mtp_free(I.qarena, ArenaKind::DeviceMutable); I.qarena = nullptr; I.qarena_bytes = 0; }
@@ -1501,7 +1481,6 @@ void Q4Mtp::set_pos_offset(int off) {
 int Q4Mtp::pos_offset() const { return p_->pos_off; }
 int Q4Mtp::max_ctx() const { return p_->max_ctx; }
 int Q4Mtp::stream_width() const { return p_->c.hcD(); }
-bool Q4Mtp::using_screen() const { return p_ && p_->screen_buf != nullptr; }
 gpu::SpecGpuSamplerWs* Q4Mtp::spec_gpu_ws() const { return (p_ && p_->spec_gpu_ws.blk_val) ? &p_->spec_gpu_ws : nullptr; }
 
 bool Q4Mtp::init_expert_model(const Q4File* target_file, EmbedDiskStore* embed_disk, const uint8_t* h_embed,
@@ -1562,10 +1541,9 @@ std::string Q4Mtp::report() const {
     const double w_mib = (p_->warena_bytes + p_->qarena_bytes) / 1048576.0;
     const char* fmt = p_->qarena_bytes == 0 ? (p_->mtp_bits == 16 ? "bf16" : "fp32") : (p_->mtp_bits == 4 ? "Q4-MALL" : "Q8");
     char hbuf[96] = "";
-    if (p_->use_screen) std::snprintf(hbuf, sizeof hbuf, ", screen head S4_K (%dK)", p_->screen_rows / 1024);
-    else if (p_->use_adaptive && p_->adaptive_rows > 0)
-        std::snprintf(hbuf, sizeof hbuf, ", adaptive head %s (%dK)", p_->use_adaptive_q4 ? "Q4_G64" : "S8_K", p_->adaptive_rows / 1024);
-    else if (p_->head_rows > 0 && p_->head_rows < p_->c.V) std::snprintf(hbuf, sizeof hbuf, ", prefix head S8_K (%dK)", p_->head_rows / 1024);
+    if (p_->use_adaptive && p_->adaptive_rows > 0)
+        std::snprintf(hbuf, sizeof hbuf, ", adaptive head %s (%dK)", p_->use_adaptive_q4 ? "Q4_G64" : "S8_K_T16", p_->adaptive_rows / 1024);
+    else if (p_->head_rows > 0 && p_->head_rows < p_->c.V) std::snprintf(hbuf, sizeof hbuf, ", prefix head S8_K_T16 (%dK)", p_->head_rows / 1024);
     std::snprintf(b, sizeof b, "MTP: weights %.1f MiB (%s), experts %.0f MiB, scratch + KV %.0f MiB%s, load %.1f s", w_mib, fmt, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
                   hbuf, p_->load_seconds);
     return b;
@@ -1712,45 +1690,24 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         // final hyper-connection mixer + the target's lm_head on the selected row
         hc_read(fhc, Rsel, 1, false, x);
         L::fwht128(x, xlast, 1, D, s);
-        if (use_screen && screen_rows > 0) {
-            gemv_dense(screen, xlast, 1, lg, screen_rows, s);
-            gpu::argmax_rows_q4(lg, 1, screen_rows, d_screen_idx, 2048, s);
-            gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
-        } else if (use_adaptive && d_head_ids && adaptive_rows > 0 && use_adaptive_q4 && av_head_q4 && av_head_sc && q8tmp) {
+        if (use_adaptive && d_head_ids && adaptive_rows > 0 && use_adaptive_q4 && av_head_q4 && av_head_sc && q8tmp) {
             // Contiguous in-place Q4_G64 adaptive draft head shadow (-48% DRAM BW/step, zero indirect row gathers)
             gpu::quant_q8(xlast, q8tmp, 1, tgt->head.cols, false, s);
             mtp_q4head::launch_q4head_gemv_q8(av_head_q4, av_head_sc, adaptive_rows, tgt->head.cols, q8tmp, 1, lg, s);
             gpu::argmax_rows_q4(lg, 1, adaptive_rows, d_head_idx, 2048, s);
             gather_token_kernel<<<1, 32, 0, s>>>(d_head_ids, d_head_idx, d_tok_out);
         } else if (use_adaptive && d_head_ids && adaptive_rows > 0 && tgt->head.p &&
-                   (tgt->head.code == 8 || tgt->head.code == ling32::kCodeS8KT16) && (tgt->head.cols & 255) == 0) {
-            // Adaptive sparse-indexed S8_K / S8_K_T16 draft head directly on tgt->head (0 duplicate head weights, 0 graph recaptures)
-            if (tgt->head.code == ling32::kCodeS8KT16) {
-                gpu::gemv_s8t16_q8_idx_halo(tgt->head.p, d_head_ids, adaptive_rows, tgt->head.rows, tgt->head.cols, xlast, 1, lg, adaptive_rows, s, q8tmp);
-            } else {
-                gpu::gemv_s8f_q8_idx_halo(tgt->head.p, d_head_ids, adaptive_rows, tgt->head.cols, xlast, 1, lg, adaptive_rows, s, q8tmp);
-            }
+                   tgt->head.code == ling32::kCodeS8KT16 && (tgt->head.cols & 255) == 0) {
+            gpu::gemv_s8t16_q8_idx_halo(tgt->head.p, d_head_ids, adaptive_rows, tgt->head.rows, tgt->head.cols, xlast, 1, lg, adaptive_rows, s, q8tmp);
             gpu::argmax_rows_q4(lg, 1, adaptive_rows, d_head_idx, 2048, s);
             gather_token_kernel<<<1, 32, 0, s>>>(d_head_ids, d_head_idx, d_tok_out);
-        } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
-            gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
-            gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
         } else if (head_rows > 0 && head_rows < c.V && tgt->head.p &&
-                   (tgt->head.code == 8 || (tgt->head.code == ling32::kCodeS8KT16 && (head_rows & 15) == 0)) &&
-                   (tgt->head.cols & 255) == 0) {
-            // draft head over the first head_rows token ids straight from S8_K or S8_K_T16
-            if (tgt->head.code == ling32::kCodeS8KT16) {
-                if (g_halo_dense_q8 && q8tmp) {
-                    L::quant_q8(xlast, q8tmp, 1, tgt->head.cols, false, s);
-                    gpu::gemv_s8t16_q8_pre_halo(tgt->head.p, head_rows, tgt->head.cols, q8tmp, 1, lg, head_rows, s, tgt->head.rows);
-                } else {
-                    gpu::gemv_s8t16_f32(tgt->head.p, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s, tgt->head.rows);
-                }
-            } else if (g_halo_dense_q8 && d_s8f_on() && q8tmp) {
+                   tgt->head.code == ling32::kCodeS8KT16 && (head_rows & 15) == 0 && (tgt->head.cols & 255) == 0) {
+            if (g_halo_dense_q8 && q8tmp) {
                 L::quant_q8(xlast, q8tmp, 1, tgt->head.cols, false, s);
-                gpu::gemv_s8f_q8_pre_halo(tgt->head.p, head_rows, tgt->head.cols, q8tmp, 1, lg, head_rows, s);
+                gpu::gemv_s8t16_q8_pre_halo(tgt->head.p, head_rows, tgt->head.cols, q8tmp, 1, lg, head_rows, s, tgt->head.rows);
             } else {
-                gpu::gemv_s8f(tgt->head.p, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
+                gpu::gemv_s8t16_f32(tgt->head.p, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s, tgt->head.rows);
             }
             gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
         } else {
@@ -1776,45 +1733,25 @@ void Q4Mtp::Impl::head_top4(int b, const float* R_rows, gpu::MtpDraftTop4Dev* ou
             }
         }
     };
-    if (use_screen && screen_rows > 0) {
-        run_head_mat([&](const float* xin, int nb, float* out) { gemv_dense(screen, xin, nb, out, screen_rows, st); }, screen_rows, d_screen_ids, true);
-    } else if (use_adaptive && d_head_ids && adaptive_rows > 0 && use_adaptive_q4 && av_head_q4 && av_head_sc && q8tmp) {
+    if (use_adaptive && d_head_ids && adaptive_rows > 0 && use_adaptive_q4 && av_head_q4 && av_head_sc && q8tmp) {
         run_head_mat([&](const float* xin, int nb, float* out) {
             gpu::quant_q8(xin, q8tmp, nb, tgt->head.cols, false, st);
             mtp_q4head::launch_q4head_gemv_q8(av_head_q4, av_head_sc, adaptive_rows, tgt->head.cols, q8tmp, nb, out, st);
         }, adaptive_rows, d_head_ids, false);
     } else if (use_adaptive && d_head_ids && adaptive_rows > 0 && tgt->head.p &&
-               (tgt->head.code == 8 || tgt->head.code == ling32::kCodeS8KT16) && (tgt->head.cols & 255) == 0) {
-        if (tgt->head.code == ling32::kCodeS8KT16) {
-            run_head_mat([&](const float* xin, int nb, float* out) {
-                gpu::gemv_s8t16_q8_idx_halo(tgt->head.p, d_head_ids, adaptive_rows, tgt->head.rows, tgt->head.cols, xin, nb, out, adaptive_rows, st, q8tmp);
-            }, adaptive_rows, d_head_ids, false);
-        } else {
-            run_head_mat([&](const float* xin, int nb, float* out) {
-                gpu::gemv_s8f_q8_idx_halo(tgt->head.p, d_head_ids, adaptive_rows, tgt->head.cols, xin, nb, out, adaptive_rows, st, q8tmp);
-            }, adaptive_rows, d_head_ids, false);
-        }
-    } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
-        run_head_mat([&](const float* xin, int nb, float* out) { gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xin, nb, out, head_rows, st); }, head_rows, nullptr, false);
+               tgt->head.code == ling32::kCodeS8KT16 && (tgt->head.cols & 255) == 0) {
+        run_head_mat([&](const float* xin, int nb, float* out) {
+            gpu::gemv_s8t16_q8_idx_halo(tgt->head.p, d_head_ids, adaptive_rows, tgt->head.rows, tgt->head.cols, xin, nb, out, adaptive_rows, st, q8tmp);
+        }, adaptive_rows, d_head_ids, false);
     } else if (head_rows > 0 && head_rows < c.V && tgt->head.p &&
-               (tgt->head.code == 8 || (tgt->head.code == ling32::kCodeS8KT16 && (head_rows & 15) == 0)) &&
-               (tgt->head.cols & 255) == 0) {
-        if (tgt->head.code == ling32::kCodeS8KT16) {
-            if (g_halo_dense_q8 && q8tmp) {
-                run_head_mat([&](const float* xin, int nb, float* out) {
-                    L::quant_q8(xin, q8tmp, nb, tgt->head.cols, false, st);
-                    gpu::gemv_s8t16_q8_pre_halo(tgt->head.p, head_rows, tgt->head.cols, q8tmp, nb, out, head_rows, st, tgt->head.rows);
-                }, head_rows, nullptr, false);
-            } else {
-                run_head_mat([&](const float* xin, int nb, float* out) { gpu::gemv_s8t16_f32(tgt->head.p, head_rows, tgt->head.cols, xin, nb, out, head_rows, st, tgt->head.rows); }, head_rows, nullptr, false);
-            }
-        } else if (g_halo_dense_q8 && d_s8f_on() && q8tmp) {
+               tgt->head.code == ling32::kCodeS8KT16 && (head_rows & 15) == 0 && (tgt->head.cols & 255) == 0) {
+        if (g_halo_dense_q8 && q8tmp) {
             run_head_mat([&](const float* xin, int nb, float* out) {
                 L::quant_q8(xin, q8tmp, nb, tgt->head.cols, false, st);
-                gpu::gemv_s8f_q8_pre_halo(tgt->head.p, head_rows, tgt->head.cols, q8tmp, nb, out, head_rows, st);
+                gpu::gemv_s8t16_q8_pre_halo(tgt->head.p, head_rows, tgt->head.cols, q8tmp, nb, out, head_rows, st, tgt->head.rows);
             }, head_rows, nullptr, false);
         } else {
-            run_head_mat([&](const float* xin, int nb, float* out) { gpu::gemv_s8f(tgt->head.p, head_rows, tgt->head.cols, xin, nb, out, head_rows, st); }, head_rows, nullptr, false);
+            run_head_mat([&](const float* xin, int nb, float* out) { gpu::gemv_s8t16_f32(tgt->head.p, head_rows, tgt->head.cols, xin, nb, out, head_rows, st, tgt->head.rows); }, head_rows, nullptr, false);
         }
     } else {
         run_head_mat([&](const float* xin, int nb, float* out) { gemv_dense(tgt->head, xin, nb, out, c.V, st); }, c.V, nullptr, false);
@@ -1902,8 +1839,8 @@ bool Q4Mtp::Impl::apply_vocab_updates_gpu(const SlotUpdate* upd, int n, std::str
 bool Q4Mtp::init_adaptive_vocab(int active_slots, const std::string& vocab_file, std::string& err) {
     Impl& I = *p_;
     if (!I.arena || !I.tgt) { err = "init_adaptive_vocab: MTP not initialized"; return false; }
-    if (!I.tgt->head.p || (I.tgt->head.code != 8 && I.tgt->head.code != ling32::kCodeS8KT16) || (I.tgt->head.cols & 255) != 0) {
-        err = "init_adaptive_vocab: target head must be file-form S8_K or S8_K_T16";
+    if (!I.tgt->head.p || I.tgt->head.code != ling32::kCodeS8KT16 || (I.tgt->head.cols & 255) != 0) {
+        err = "init_adaptive_vocab: target head must be S8_K_T16";
         return false;
     }
     const int max_m = std::min<int>(I.c.V, AdaptiveDraftVocab::kMaxActiveSlots);
@@ -2192,141 +2129,6 @@ void Q4Mtp::set_head_rows(int n) {
         p_->head_rows = n;
         p_->destroy_graphs();
     }
-}
-
-bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
-    Impl& I = *p_;
-    const TensorInfo* ti = f.man().find2("top64k_screen_ids_i32");
-    const TensorInfo* th = f.man().find2("dfly_screen_head_s4k");
-    if (!ti || !th) { err = "the target file has no Section 2 screen head (top64k_screen_ids_i32 / dfly_screen_head_s4k)"; return false; }
-    const int full_rows = static_cast<int>(ti->bytes / 4);
-    const size_t row_bytes = static_cast<size_t>(I.c.D / 256) * sk_bytes(4);
-    if (static_cast<uint64_t>(full_rows) * row_bytes != th->bytes) { err = "screen head: byte count does not match [rows, D] S4_K"; return false; }
-    int rows = full_rows;
-    if (I.halo) {
-        // STRATA_HALO_Q4: slice top-K rows (default 16384 = 16.75 MiB inside 32 MB MALL; 0 or 65536 = full 64K)
-        const int cap_rows = halo_q4_env_sub_int("STRATA_HALO_Q4_SCREEN_ROWS", 16384);
-        if (cap_rows > 0 && cap_rows < rows) rows = cap_rows;
-    }
-    const size_t id_bytes = static_cast<size_t>(rows) * 4;
-    const size_t head_bytes = static_cast<size_t>(rows) * row_bytes;
-    if (ti->bytes < id_bytes || th->bytes < head_bytes) { err = "screen head: truncated tensor"; return false; }
-    // T4: read ONLY the sliced top-`rows` bytes instead of the full 64K (67 MiB) screen tensor (-50.25 MiB peak host spike at 16K).
-    std::vector<uint8_t> raw_ids(id_bytes), raw_head(head_bytes);
-    const uint64_t sec2_off = f.section_offset(2);
-    if (!f.reader().read_at(sec2_off + ti->off, raw_ids.data(), id_bytes, err)) return false;
-    if (!f.reader().read_at(sec2_off + th->off, raw_head.data(), head_bytes, err)) return false;
-
-    // If embed_tokens lives on disk or host (not full GPU), rebuild I.emb_dev with the frequency-sorted top-`rows` tokens
-    // + a full-vocab device LUT so token IDs >= 32768 get real embeddings instead of clamping to token 0 (and shrink emb_dev 65.5 -> 32.75 MiB).
-    const bool rebuild_emb = (I.tgt != nullptr) && !I.tgt->embed.p && (I.tgt->embed_disk.active() || I.tgt->h_embed != nullptr);
-    const size_t emb_rb = rebuild_emb ? static_cast<size_t>(I.c.D / 256) * sk_bytes(I.tgt->embed.code ? I.tgt->embed.code : 8) : 0;
-    std::vector<int32_t> h_lut;
-    std::vector<uint8_t> h_emb;
-    if (rebuild_emb) {
-        const int V = I.c.V;
-        h_lut.assign(static_cast<size_t>(V), -1);
-        const int32_t* sids = reinterpret_cast<const int32_t*>(raw_ids.data());
-        int min_tok = V, max_tok = -1;
-        for (int i = 0; i < rows; ++i) {
-            const int tok = sids[i];
-            if (tok >= 0 && tok < V) {
-                if (h_lut[tok] < 0) h_lut[tok] = i;
-                if (tok < min_tok) min_tok = tok;
-                if (tok > max_tok) max_tok = tok;
-            }
-        }
-        // Allocate +1 zero sentinel row at index `rows` so any OOV token embeds as exact 0.0 instead of slot 0.
-        h_emb.assign(static_cast<size_t>(rows + 1) * emb_rb, 0);
-        if (min_tok <= max_tok) {
-            if (I.tgt->embed_disk.active()) {
-                constexpr int kChunk = 4096;
-                std::vector<uint8_t> tmp(static_cast<size_t>(kChunk) * emb_rb);
-                for (int r0 = min_tok; r0 <= max_tok; r0 += kChunk) {
-                    const int cnt = std::min(kChunk, max_tok + 1 - r0);
-                    bool any = false;
-                    for (int j = 0; j < cnt; ++j) {
-                        if (h_lut[r0 + j] >= 0) { any = true; break; }
-                    }
-                    if (!any) continue;
-                    if (!I.tgt->embed_disk.read_contiguous(r0, cnt, tmp.data(), err)) return false;
-                    for (int i = 0; i < rows; ++i) {
-                        const int tok = sids[i];
-                        if (tok >= r0 && tok < r0 + cnt) {
-                            std::memcpy(h_emb.data() + static_cast<size_t>(i) * emb_rb,
-                                        tmp.data() + static_cast<size_t>(tok - r0) * emb_rb, emb_rb);
-                        }
-                    }
-                }
-            } else {
-                for (int i = 0; i < rows; ++i) {
-                    const int tok = sids[i];
-                    if (tok >= 0 && tok < V) {
-                        std::memcpy(h_emb.data() + static_cast<size_t>(i) * emb_rb,
-                                    I.tgt->h_embed + static_cast<size_t>(tok) * emb_rb, emb_rb);
-                    }
-                }
-            }
-        }
-    }
-
-    const bool use_pool = I.from_pool && global_pool().active();
-    auto salloc = [&](void** ptr, size_t bytes, ArenaKind kind, const char* tag) -> bool {
-        if (use_pool) {
-            void* p = global_pool().alloc(kind, bytes, 256, tag, err);
-            if (!p) return false;
-            *ptr = p;
-            return true;
-        }
-        return cu_ok(cudaMalloc(ptr, bytes), tag, err);
-    };
-    auto sfree = [&](void* ptr, ArenaKind kind, bool from_pool_flag) {
-        if (!ptr) return;
-        if (from_pool_flag) { if (global_pool().active()) global_pool().free_slice(kind, ptr); }
-        else cudaFree(ptr);
-    };
-    // Free previous screen / naive emb_dev BEFORE allocating the smaller screen + freq-sorted emb_dev (zero peak RAM spike).
-    if (I.screen_buf) { sfree(I.screen_buf, ArenaKind::DeviceMutable, I.screen_from_pool); I.screen_buf = nullptr; }
-    if (I.d_screen_ids) { sfree(I.d_screen_ids, ArenaKind::DeviceMutable, I.screen_from_pool); I.d_screen_ids = nullptr; }
-    if (I.d_screen_idx) { sfree(I.d_screen_idx, ArenaKind::Scratch, I.screen_from_pool); I.d_screen_idx = nullptr; }
-    if (rebuild_emb) {
-        if (I.emb_dev) { sfree(I.emb_dev, ArenaKind::DeviceMutable, I.from_pool); I.emb_dev = nullptr; }
-        if (I.d_emb_lut) { sfree(I.d_emb_lut, ArenaKind::DeviceMutable, I.emb_lut_from_pool); I.d_emb_lut = nullptr; I.emb_lut_from_pool = false; }
-        I.emb_rows = 0;
-    }
-
-    I.screen_from_pool = use_pool;
-    if (!salloc(reinterpret_cast<void**>(&I.d_screen_ids), id_bytes, ArenaKind::DeviceMutable, "screen ids") ||
-        !cu_ok(cudaMemcpy(I.d_screen_ids, raw_ids.data(), id_bytes, cudaMemcpyHostToDevice), "screen ids H2D", err) ||
-        !salloc(reinterpret_cast<void**>(&I.d_screen_idx), 8, ArenaKind::Scratch, "screen idx"))
-        return false;
-    if (!salloc(&I.screen_buf, head_bytes, ArenaKind::DeviceMutable, "screen head") ||
-        !cu_ok(cudaMemcpy(I.screen_buf, raw_head.data(), head_bytes, cudaMemcpyHostToDevice), "screen head H2D", err))
-        return false;
-    if (rebuild_emb) {
-        I.emb_lut_from_pool = use_pool;
-        if (!salloc(reinterpret_cast<void**>(&I.emb_dev), h_emb.size(), ArenaKind::DeviceMutable, "MTP freq-sorted emb") ||
-            !cu_ok(cudaMemcpy(I.emb_dev, h_emb.data(), h_emb.size(), cudaMemcpyHostToDevice), "MTP freq-sorted emb H2D", err) ||
-            !salloc(reinterpret_cast<void**>(&I.d_emb_lut), h_lut.size() * sizeof(int32_t), ArenaKind::DeviceMutable, "MTP emb LUT") ||
-            !cu_ok(cudaMemcpy(I.d_emb_lut, h_lut.data(), h_lut.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "MTP emb LUT H2D", err))
-            return false;
-        I.emb_rows = rows;
-    }
-    I.screen.p = static_cast<const uint8_t*>(I.screen_buf);
-    I.screen.code = 4;
-    I.screen.rows = rows;
-    I.screen.cols = I.c.D;
-    I.screen_rows = rows;
-    I.use_screen = true;
-    I.destroy_graphs();
-    if (I.halo) {
-        if (rebuild_emb)
-            std::printf("MTP screen head: %d / %d rows S4_K (%.2f MiB), freq-sorted emb %d rows (%.2f MiB)\n",
-                        rows, full_rows, head_bytes / 1048576.0, rows, h_emb.size() / 1048576.0);
-        else
-            std::printf("MTP screen head: %d / %d rows S4_K (%.2f MiB)\n", rows, full_rows, head_bytes / 1048576.0);
-    }
-    return true;
 }
 
 template <class BodyFn>
@@ -2677,8 +2479,8 @@ bool Q4Mtp::bench_draft(Q4Engine& eng, int reps, std::string& report_out, std::s
     if (!I.arena) { err = "bench_draft: MTP not initialized"; return false; }
     const int eff_reps = std::max(1, reps);
     const int V = std::max(1, eng.vocab());
-    const int active_vocab = I.use_adaptive ? I.adaptive_rows : (I.use_screen ? I.screen_rows : (I.head_rows > 0 ? I.head_rows : I.c.V));
-    const char* mode_str = I.use_adaptive ? (I.use_adaptive_q4 ? "adaptive_q4" : "adaptive") : (I.use_screen ? "screen" : "prefix");
+    const int active_vocab = I.use_adaptive ? I.adaptive_rows : (I.head_rows > 0 ? I.head_rows : I.c.V);
+    const char* mode_str = I.use_adaptive ? (I.use_adaptive_q4 ? "adaptive_q4" : "adaptive") : "prefix";
 
     auto emit_stats = [&](const char* op, int b, int n, std::vector<double>& times) {
         double sum = 0.0;
@@ -3094,16 +2896,12 @@ void SpecDecoder::set_dynamic(const DynamicMtpCfg& cfg) {
             cost.refresh_base_ms = cost.draft_base_ms;
         }
     } else {
-        cost.set_screen_head(mtp_.using_screen(), mtp_.trunk_bits());
+        cost.set_screen_head(false, mtp_.trunk_bits());
     }
     cost.set_n1_gpu_fused(true);
     policy_ = DynamicMtpPolicy(pcfg, cost);
     if (mtp_.using_adaptive_vocab()) {
         policy_.calibrator().set_adaptive_vocab(mtp_.adaptive_vocab_rows(), eng_.vocab());
-    } else if (mtp_.using_screen()) {
-        // 16K S4_K screen head omits tail vocab mass from softmax denominator; gently adjust Platt bias.
-        policy_.calibrator().platt_b_greedy = -0.25f;
-        policy_.calibrator().platt_b_t1 = -0.55f;
     }
     have_root_draft_ = false;
     precaptured_ = false;
@@ -3314,16 +3112,20 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 if (!mtp_.step_single_and_seed_dev(eng_.streams_dev(), eng_.argmax_dev(), pos0, next_tok, root_draft_, err)) return false;
                 round_was_cold = mtp_.last_graph_was_cold();
             } else if (use_gpu_sample) {
-                // Zero 993 KiB D2H + zero CPU make_dist: compute logits on GPU, sample N=1 on GPU, run graphed MTP step+seed!
+                // Zero 993 KiB D2H + zero I.lg traffic when fused Stage-1 applies: compute Stage-1 directly into gpu_ws!
                 const int cs_k = (!round_sp.has_penalty() && round_sp.top_k >= 1 && round_sp.top_k <= 64) ? round_sp.top_k : 0;
+                const bool s1_ok = (cs_k > 0 && gpu_ws.ensure(0));
                 eng_.set_lm_head_cs_topk(cs_k);
+                if (s1_ok) eng_.set_lm_head_stage1(gpu_ws.blk_val, gpu_ws.blk_idx, cs_k);
                 const bool fwd_ok = eng_.forward(&root_tok, 1, 1, nullptr, err, nullptr);
+                eng_.set_lm_head_stage1(nullptr, nullptr, 0);
                 eng_.set_lm_head_cs_topk(0);
                 if (!fwd_ok) return false;
                 double u_rand[32] = {};
                 std::uniform_real_distribution<double> udist(0.0, 1.0);
                 u_rand[gpu::SpecGpuSamplerWs::kMaxN] = udist(rng);
-                if (gpu::spec_sample_window_gpu(gpu_ws, eng_.logits_dev(), V, 1, &root_tok,
+                const float* lg_ptr = eng_.last_lm_head_fused() ? nullptr : eng_.logits_dev();
+                if (gpu::spec_sample_window_gpu(gpu_ws, lg_ptr, V, 1, &root_tok,
                                                 round_sp.temperature, round_sp.top_k, round_sp.top_p, round_sp.min_p,
                                                 round_sp.has_penalty(), round_sp.pen_repeat, round_sp.pen_freq, round_sp.pen_present,
                                                 round_sp.pen_last_n, round_sp.pen_from, seq, scratch, pen_host, u_rand,
@@ -3366,7 +3168,14 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 em.flush_pending_la(8);
                 if (!mtp_.refresh_and_sync_linear(eng_.spec_dev(), N, keep, next_tok, root_draft_, err)) return false;
             } else {
-                if (!eng_.spec_launch(tr.token_id, N, err, true)) return false;
+                const int fused_k = (use_gpu_sample && !round_sp.has_penalty() &&
+                                     round_sp.top_k >= 1 && round_sp.top_k <= 64 && gpu_ws.ensure(0))
+                                        ? round_sp.top_k
+                                        : 0;
+                if (fused_k > 0) eng_.set_lm_head_stage1(gpu_ws.blk_val, gpu_ws.blk_idx, fused_k);
+                const bool launch_ok = eng_.spec_launch(tr.token_id, N, err, true);
+                if (fused_k > 0) eng_.set_lm_head_stage1(nullptr, nullptr, 0);
+                if (!launch_ok) return false;
                 em.flush_pending_la(8);
                 bool gpu_done = false;
                 if (use_gpu_sample) {
@@ -3374,7 +3183,8 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     std::uniform_real_distribution<double> udist(0.0, 1.0);
                     for (int j = 0; j < N - 1; ++j) u_rand[j] = udist(rng);
                     for (int j = 0; j < N; ++j) u_rand[gpu::SpecGpuSamplerWs::kMaxN + j] = udist(rng);
-                    if (gpu::spec_sample_window_gpu(gpu_ws, eng_.logits_dev(), V, N, tr.token_id,
+                    const float* lg_ptr = eng_.last_lm_head_fused() ? nullptr : eng_.logits_dev();
+                    if (gpu::spec_sample_window_gpu(gpu_ws, lg_ptr, V, N, tr.token_id,
                                                     round_sp.temperature, round_sp.top_k, round_sp.top_p, round_sp.min_p,
                                                     round_sp.has_penalty(), round_sp.pen_repeat, round_sp.pen_freq, round_sp.pen_present,
                                                     round_sp.pen_last_n, round_sp.pen_from, seq, scratch, pen_host, u_rand,
@@ -3413,14 +3223,22 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 em.flush_pending_la(8);
                 if (!mtp_.refresh_and_sync_tree(eng_.spec_dev(), td, N, keep, win_slots, next_tok, root_draft_, err)) return false;
             } else {
-                if (!eng_.spec_launch_tree(tr.token_id, tr.parent, tr.depth, tr.gdn_save, tr.gdn_load, &tr.anc[0][0], N, err, true)) return false;
+                const int fused_k = (use_gpu_sample && !round_sp.has_penalty() &&
+                                     round_sp.top_k >= 1 && round_sp.top_k <= 64 && gpu_ws.ensure(0))
+                                        ? round_sp.top_k
+                                        : 0;
+                if (fused_k > 0) eng_.set_lm_head_stage1(gpu_ws.blk_val, gpu_ws.blk_idx, fused_k);
+                const bool launch_ok = eng_.spec_launch_tree(tr.token_id, tr.parent, tr.depth, tr.gdn_save, tr.gdn_load, &tr.anc[0][0], N, err, true);
+                if (fused_k > 0) eng_.set_lm_head_stage1(nullptr, nullptr, 0);
+                if (!launch_ok) return false;
                 em.flush_pending_la(8);
                 bool gpu_done = false;
                 if (use_gpu_sample) {
                     double u_rand[16] = {};
                     std::uniform_real_distribution<double> udist(0.0, 1.0);
                     for (int j = 0; j < 16; ++j) u_rand[j] = udist(rng);
-                    if (gpu::spec_sample_tree_gpu(gpu_ws, eng_.logits_dev(), V, N, tr.token_id,
+                    const float* lg_ptr = eng_.last_lm_head_fused() ? nullptr : eng_.logits_dev();
+                    if (gpu::spec_sample_tree_gpu(gpu_ws, lg_ptr, V, N, tr.token_id,
                                                   td.parent, td.anc, td.depth,
                                                   round_sp.temperature, round_sp.top_k, round_sp.top_p, round_sp.min_p,
                                                   round_sp.has_penalty(), round_sp.pen_repeat, round_sp.pen_freq, round_sp.pen_present,

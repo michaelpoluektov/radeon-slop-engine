@@ -43,7 +43,7 @@ void launch_moe_code(int bn, const MoeWmmaArgs& a, cudaStream_t s) {
             nullptr, a.rows, a.K, 0, nullptr, 0, 0, 0, 0, 0,
             a.sec4, a.desc, a.layer_base, a.slab_ptrs, a.perm,
             a.b_te, a.b_toff, a.b_ntiles, a.slot, a.top_k, a.I, a.out_bf16,
-            a.e8p_tab, a.trit_tab, a.x1, nullptr, a.xs, a.sxd_is_inv);
+            a.e8p_tab, a.trit_tab, a.x1, nullptr, a.xs);
     };
     switch (bn) {
     case 128: go(std::integral_constant<int, 128>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}); break;

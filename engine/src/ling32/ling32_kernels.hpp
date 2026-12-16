@@ -121,13 +121,8 @@ void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t 
 // y = x @ H128 per 128-block, float out (the float-activation form of the routed experts' input).
 void fwht128(const float* x, float* y, int M, int K, cudaStream_t s);
 
-// out[t][row] (+)= dot(W_row, act_t) for W an S4_K / S5_K / S6_K / S8_K matrix [rows, K] (K % 256 == 0, row-contiguous superblocks),
-// t < N.  act is Q8Blk [N][K/64] (act_q8) or float [N][K].  code = 4, 5, 6 or 8.
-// Packed S8_K for decode: repack_s8 turns the superblock layout into q int8 [rows][K] + fp32 group scales [rows][K / 64]; gemv_s8p is the GEMV over it (float activations, N < tensor-core threshold)
-void repack_s8(const uint8_t* W, int rows, int K, int8_t* q, float* sc, cudaStream_t s);
-void gemv_s8p(const int8_t* q, const float* sc, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s);
-// Packed S8_K (single-token decode, float activations): repack once at load, then gemv_s8p1 is bit-identical to gemv_sk and reads the weights with aligned wide loads
-void gemv_s8p1(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, bool accumulate, cudaStream_t s);
+// out[t][row] (+)= dot(W_row, act_t) for W an S3_K / S4_K / S5_K / S6_K matrix [rows, K] (K % 256 == 0, row-contiguous superblocks),
+// t < N.  act is Q8Blk [N][K/64] (act_q8) or float [N][K].  code = 3, 4, 5 or 6.
 // Tensor-core GEMM (wmma, fp16 tiles, fp32 accumulate) for float activations; gemv_sk routes there when N >= g_tc_min_n (> 0).
 extern int g_tc_min_n;
 extern int g_tc_mode;
@@ -213,8 +208,6 @@ void alflb_route(const float* logits, const float* add_bias, const float* sel_bi
 void prune_experts(int* ridx, float* rw, int N, int top_k, float tau, cudaStream_t s);
 
 // ---- SwiGLU with the per-layer clamp (lim <= 0: none)
-// out[t][r] = swiglu(gate_r . x_t, up_r . x_t) over two S8_K matrices in one pass; float activations, N <= 16 per launch group
-void gemv2_swiglu_s8(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, const float* act, int N, float lim, bool post_silu, float* out, int out_stride, cudaStream_t s);
 void swiglu(const float* g, int g_stride, const float* u, int u_stride, float lim, bool post_silu, float* out, int out_stride, int N, int I, cudaStream_t s);
 
 // ---- routed experts (pair p = token * top_k + slot).  act: Q8Blk [N][D/64] / float [N][D].

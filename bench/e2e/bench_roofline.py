@@ -11,7 +11,7 @@ Covers:
     (8 pow2 + 21 non-pow2) using a single engine load + SLOT_FORK from one 4K slot,
     with a mid-sweep breather after N=512 and an optional --chunk 2048 spot-check.
   - Burst 3 (Suite 3a): Standalone MTP drafting microbench (--bench-draft) for
-    STRATA_HALO_Q4_MTP_BITS=4 (default Q4_G64 trunk) vs =8 (Q8 trunk A/B) and optional --mtp-screen.
+    STRATA_HALO_Q4_MTP_BITS=4 (default Q4_G64 trunk) vs =8 (Q8 trunk A/B).
   - Burst 4 (Suite 3b): E2E speculative decode A/B (Plain B=1, Linear --no-mtp-tree,
     Tree --mtp-tree, and Q4 vs Q8 trunk A/B) across T=0, T=1.0 K=20, and Phase-Temp 1.0->0.3.
 
@@ -551,8 +551,6 @@ def run_burst3_draft(args: argparse.Namespace, base_env: dict[str, str]) -> dict
         ("q4_adaptive", {"STRATA_HALO_Q4_MTP_BITS": "4"}, []),
         ("q8_adaptive", {"STRATA_HALO_Q4_MTP_BITS": "8"}, []),
     ]
-    if args.include_screen:
-        configs.append(("q4_screen", {"STRATA_HALO_Q4_MTP_BITS": "4"}, ["--mtp-screen"]))
 
     for key, env_ov, extra in configs:
         cd = wait_cooldown(f"burst3-{key}", args.cool_temp, args.cool_power, enabled=not args.no_cooldown)
@@ -693,9 +691,9 @@ def run_burst4_e2e_ab(args: argparse.Namespace, fix: dict[str, Any], base_env: d
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Thermally-safe 4-burst roofline & drafting benchmark runner (Suites 1-3)")
     ap.add_argument("--exe", default="/workspace/build/engine/qwen4-engine")
-    ap.add_argument("--model", default="/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-Compact-v3.strata")
+    ap.add_argument("--model", default="/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-Compact-v3-g11opt.strata")
     ap.add_argument("--ple", default="/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q4.gguf")
-    ap.add_argument("--mtp", default="/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-MTP.strata")
+    ap.add_argument("--mtp", default="/workspace/refs/models/qwen4-35b-a3b/Qwen4-35B-A3B-MTP-g11opt.strata")
     ap.add_argument("--fixtures", default=str(_THIS_DIR / "fixtures.json"))
     ap.add_argument("--out", required=True, help="Output JSON path (directly consumable by plot_roofline.py)")
     ap.add_argument("--bursts", default="1,2,3,4", help="Comma-separated burst numbers to run (1..4)")
@@ -704,7 +702,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--draft-reps", type=int, default=10)
     ap.add_argument("--e2e-gen", type=int, default=128)
     ap.add_argument("--skip-chunk2k", action="store_true")
-    ap.add_argument("--include-screen", action="store_true")
     ap.add_argument("--cool-temp", type=float, default=58.0, help="Cooldown target temp1_input (C)")
     ap.add_argument("--cool-power", type=float, default=8.0, help="Cooldown target idle power (W)")
     ap.add_argument("--no-cooldown", action="store_true")

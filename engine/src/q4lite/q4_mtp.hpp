@@ -87,10 +87,8 @@ public:
     const float* streams() const;       // device [n][hc*D] of the last call (the drafter's own residual streams)
     const float* last_stream() const;   // the last row of streams(): the input of the next draft step
 
-    bool load_screen(const Q4File& target, std::string& err);   // draft over the token ids of the target file's Section 2 screen head (S4_K)
-    bool using_screen() const;                                  // true when Section 2 S4_K screen head is active
     // Adaptive draft vocabulary (default: in-place GPU-maintained Q4_G64 shadow in StaticPool::Weights, -48% draft-head BW;
-    // set STRATA_HALO_Q4_MTP_HEAD_Q4=0 for 0 MiB indexed S8_K/S8_K_T16 direct reads on tgt->head; 0 graph recaptures).
+    // set STRATA_HALO_Q4_MTP_HEAD_Q4=0 for 0 MiB indexed S8_K_T16 direct reads on tgt->head; 0 graph recaptures).
     // Must be called after init(..., defer_emb_dev=true) and before global_pool().seal().
     bool init_adaptive_vocab(int active_slots, const std::string& vocab_file, std::string& err);
     bool using_adaptive_vocab() const;

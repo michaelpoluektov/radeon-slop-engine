@@ -499,7 +499,6 @@ void launch_dense_wmma_shard(int code, int bn, const uint8_t* W, int rows, int K
                              size_t zstride, int nz, cudaStream_t s) {
     const int px = dense_panel_x(code, rows, K, N, bn);
     if (code == pm::kCodeS8KT16) detail::pm_launch_dense_wmma_s8t16(bn, W, rows, K, N, x1, xs, out, out_stride, zstride, nz, px, s);
-    else if (code == 8) detail::pm_launch_dense_wmma_s8(bn, W, rows, K, N, x1, xs, out, out_stride, zstride, nz, px, s);
     else if (code == 3) detail::pm_launch_dense_wmma_lowbit(code, bn, W, rows, K, N, x1, xs, out, out_stride, zstride, nz, px, s);
     else detail::pm_launch_dense_wmma_midbit(code, bn, W, rows, K, N, x1, xs, out, out_stride, zstride, nz, px, s);
 }
@@ -523,7 +522,7 @@ void tc8_v3_launch_phase(const GroupWork& w, const uint8_t* sec4, const ExpertDe
                          const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, int I,
                          int sub_stride, unsigned mask, const int* code_cnt,
                          const int8_t* x1, const float* xs, uint16_t* out_b,
-                         bool dn, bool fused_gu, int dot4_max, cudaStream_t s, bool sxd_is_inv = false) {
+                         bool dn, bool fused_gu, int dot4_max, cudaStream_t s) {
     q4kfd::ConcurrentScope conc(s);
     const int max_hits = P / std::max(1, top_k);
     const unsigned gx_wmma = static_cast<unsigned>(fused_gu ? (I / 32) : ((rows + 63) / 64));
@@ -545,7 +544,6 @@ void tc8_v3_launch_phase(const GroupWork& w, const uint8_t* sec4, const ExpertDe
         a.top_k = top_k; a.rows = rows; a.K = K; a.I = I;
         a.x1 = x1; a.xs = xs; a.out_bf16 = out_b;
         a.e8p_tab = e8p; a.trit_tab = trit;
-        a.sxd_is_inv = sxd_is_inv ? 1 : 0;
 
         // Slot 0: c in [1..dot4_max] -> unified strip-mined v_dot4
         if (dot4_max > 0) {
@@ -599,14 +597,8 @@ bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, const int8
     if (g_pf_i8_dense <= 0) return false;
     const int halo_m = halo_q4_mode(dev);
 
-    if (rows <= 8) {
-        if (split_mode == 0 && halo_m >= 1 && code == 8 && N >= 9) {
-            detail::pm_launch_halo_s8_rows_tok(W, rows, K, N, static_cast<const float*>(x_in), out, out_stride, s);
-            return true;
-        }
-        return false;
-    }
-    if (code != 3 && code != 4 && code != 5 && code != 6 && code != 8 && code != pm::kCodeS8KT16) return false;
+    if (rows <= 8) return false;
+    if (code != 3 && code != 4 && code != 5 && code != 6 && code != pm::kCodeS8KT16) return false;
     if (code == pm::kCodeS8KT16 && (rows & 15) != 0) return false;
     if (!grouped_tc_available(dev)) return false;
     if (split_mode >= 2 && halo_m == 0) return false;
@@ -795,8 +787,8 @@ void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
 }
 
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I,
-             float lim, bool post_silu, void* out, bool out_q8, cudaStream_t s, const uint8_t* const* slab_ptrs, bool sxd_is_inv) {
-    detail::pm_launch_moe_act(out_q8, sec4, desc, layer_base, idx, gu, N, top_k, I, lim, post_silu, out, slab_ptrs, s, sxd_is_inv);
+             float lim, bool post_silu, void* out, bool out_q8, cudaStream_t s, const uint8_t* const* slab_ptrs) {
+    detail::pm_launch_moe_act(out_q8, sec4, desc, layer_base, idx, gu, N, top_k, I, lim, post_silu, out, slab_ptrs, s);
 }
 
 void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I,
@@ -1001,7 +993,7 @@ bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, in
 bool grouped_tc_moe_v3_bf16(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs,
                             const int* d_idx, int N, int top_k, int D, int I, const float* d_xr, uint16_t* d_act_bf16, uint16_t* d_ye_bf16,
                             unsigned gu_mask, unsigned dn_mask, cudaStream_t s,
-                            const int* gu_code_cnt, const int* dn_code_cnt, bool reuse_dense_xr, bool sxd_is_inv) {
+                            const int* gu_code_cnt, const int* dn_code_cnt, bool reuse_dense_xr) {
 #if defined(STRATA_USE_HIP)
     if (!halo_q4_is_gfx1103() || !halo_q4_fast() || w.n_exp > 256 || !desc || !w.code_tile_e || !w.code_tile_j || !w.code_ntiles)
         return false;
@@ -1047,7 +1039,7 @@ bool grouped_tc_moe_v3_bf16(GroupWork& w, const uint8_t* sec4, const ExpertDesc*
     k_build_moe_buckets<false><<<1, 256, 0, s>>>(w.exp_start, w.exp_cnt, w.n_exp, desc, layer_base, slab_ptrs,
                                                  w.code_tile_e, w.code_tile_j, sub_stride, w.code_ntiles, gu_mask, dot4_max);
     tc8_v3_launch_phase(w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, I, sub_stride, gu_mask, gu_code_cnt,
-                        gu_x1, gu_xs, d_act_bf16, false, true, dot4_max, s, sxd_is_inv);
+                        gu_x1, gu_xs, d_act_bf16, false, true, dot4_max, s);
 
     // 4) Fused FWHT-128 + 1-slice INT8 quant: d_act_bf16 [P, I] -> w.xh [P, I] + w.xs [P, I/64]
     detail::pm_launch_fwht128_split_i8_bf16(d_act_bf16, P, I, reinterpret_cast<int8_t*>(w.xh), w.xs, s);
@@ -1061,7 +1053,7 @@ bool grouped_tc_moe_v3_bf16(GroupWork& w, const uint8_t* sec4, const ExpertDesc*
 #else
     (void)w; (void)sec4; (void)desc; (void)layer_base; (void)slab_ptrs; (void)d_idx; (void)N; (void)top_k; (void)D; (void)I;
     (void)d_xr; (void)d_act_bf16; (void)d_ye_bf16; (void)gu_mask; (void)dn_mask; (void)s;
-    (void)gu_code_cnt; (void)dn_code_cnt; (void)reuse_dense_xr; (void)sxd_is_inv;
+    (void)gu_code_cnt; (void)dn_code_cnt; (void)reuse_dense_xr;
     return false;
 #endif
 }
