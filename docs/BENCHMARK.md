@@ -146,20 +146,20 @@ Measured via `--bench-window` (`--reps 10`, `--ple-io direct`, `untracked_allocs
 
 *(Compared against the pre-Commit-8 dynamic baseline on the identical 4-prompt suite: Commit 8's adaptive `16K` S8_K draft vocab + `lm_head` `N=5..7` GEMV + zero-spill radix sampler lifted `T=1.0 K=20` by **`+19.6%` agg / `+27.1%` gm** and `T=1.0 K=64` by **`+24.0%` agg / `+34.9%` gm** while saving `-65 MiB` pool RAM. Opt-in `--mtp-tree` at `8K` ctx hits `14,611 MiB` pool / `14.41 GiB` true OS RAM and up to `119.59 tok/s` greedy `code_edit`.)*
 
-#### B. Multilingual Adaptive `16K` S8_K Draft Vocab (`--mtp-vocab-file` 64 KiB Snapshot, Commit 8)
+#### B. High-OOV / Multilingual Adaptive `16K` S8_K Draft Vocab (`--mtp-vocab-file` Snapshot, Commit 8)
 
-Tokens `>= 32,768` were completely blind to the old naive `0..32767` Q4 draft head (`78%` of Chinese tokens, `35%` of Norwegian tokens). With Commit 8's sparse `16K` adaptive `S8_K` vocab (Turn-1 post-prefill warm-seed + committed-LRU OOV promotion + optional `64 KiB` snapshot):
+Tokens `>= 32,768` were completely blind to the old naive `0..32767` Q4 draft head (`78%` OOV on high-ID non-ASCII corpora, `35%` OOV on moderate-OOV multilingual corpora). With Commit 8's sparse `16K` adaptive `S8_K` vocab (Turn-1 post-prefill warm-seed + committed-LRU OOV promotion + persisted snapshot):
 
 | Workload | Pre-Commit-8 (32K Q4) | Commit 8 Adaptive 16K S8_K | Delta |
 | --- | ---: | ---: | ---: |
-| **Chinese `T=0`** (Turn 1 → Turn 2 → Snapshot Turn 1) | `21.68` / `28.05` / `21.68` | **`23.85`** / **`29.29`** / **`28.94`** | **`+10.0%`** / `+4.4%` / **`+33.5%`** |
-| **Chinese `T=1.0, K=64`** (Turn 1 → Turn 2) | `20.52` / `24.33` | **`23.70`** / **`32.42`** | **`+15.5%`** / **`+33.3%`** |
-| **Norwegian `T=0`** (Turn 2) | `24.78` | **`29.66`** | **`+19.7%`** |
-| **Norwegian `T=1.0, K=64`** (Turn 1 → Turn 2) | `20.98` / `24.38` | **`21.69`** / **`27.48`** | `+3.4%` / **`+12.7%`** |
+| **High-OOV non-ASCII `T=0`** (Turn 1 → Turn 2 → Snapshot Turn 1) | `21.68` / `28.05` / `21.68` | **`23.85`** / **`29.29`** / **`28.94`** | **`+10.0%`** / `+4.4%` / **`+33.5%`** |
+| **High-OOV non-ASCII `T=1.0, K=64`** (Turn 1 → Turn 2) | `20.52` / `24.33` | **`23.70`** / **`32.42`** | **`+15.5%`** / **`+33.3%`** |
+| **Multilingual domain shift `T=0`** (Turn 2) | `24.78` | **`29.66`** | **`+19.7%`** |
+| **Multilingual domain shift `T=1.0, K=64`** (Turn 1 → Turn 2) | `20.98` / `24.38` | **`21.69`** / **`27.48`** | `+3.4%` / **`+12.7%`** |
 
 #### C. Phase-Dependent Temperature Switching (`T=1.0 / 0.3 / 0.7`, Commit 10)
 
-Empirical 156-run study (`29.0 W / 72–73°C` steady STAPM) establishing why `<think>` stays at `T=1.0` (only `T=1.0` passed `4/4` math logic without arithmetic traps or `8×–10×` overthinking blowups, and `presence_penalty=1.5` incurred a `-11.4% to -15.7%` MTP draft-target rejection tax) while dropping to `T=0.3` outside `<think>` accelerates every post-`</think>` phase with `100%` pass rate and `0` loops/CJK drift:
+Empirical 156-run study (`29.0 W / 72–73°C` steady STAPM) establishing why `<think>` stays at `T=1.0` (only `T=1.0` passed `4/4` math logic without arithmetic traps or `8×–10×` overthinking blowups, and `presence_penalty=1.5` incurred a `-11.4% to -15.7%` MTP draft-target rejection tax) while dropping to `T=0.3` outside `<think>` accelerates every post-`</think>` phase with `100%` pass rate and `0` loops/language drift:
 
 | Phase / Mode | Active Sampling (`DECODE`) | Measured Throughput (`29 W` STAPM ABBA) | Gain vs Uniform `T=1.0` |
 | --- | --- | ---: | ---: |
@@ -316,7 +316,7 @@ Prior phase measurements and pre-KFD ROCm baselines are not retained in the work
 | `480e983` *(C5)* | Zero-perf-cost scratch aliasing (`F1–F8`, `-126..130 MiB` pool) & transient peak streaming (`T1–T5`: Vision host peak `883 → 41 MiB`, MTP Sec4 `-492 MiB`, initial `SnapGuard`) |
 | `58da849` *(C6)* | Zero post-`READY` host heap allocs (`FixedVec`/`FixedRing`, zero-copy IPC, persistent snapshot workers) + global `operator new` guard (`host_untracked_allocs=0`, `Q4_TRAP_HOST_ALLOC=1`) |
 | `fa95556` *(C7)* | Engine-dictated defaults (`--kv int8`, `--pool-mib 18432`, `--max-ctx 32768`, `--chunk 1024`, bare `--mtp` -> dynamic linear + `--lookup 4`) & removal of legacy `--spec`/`--mtp-conf`/`--lookup-max-t`/18 stub flags (`-905` LOC) |
-| `ee02367` *(C8)* | Adaptive `16K` sparse `S8_K` draft vocab (`0 MiB` head copy, `-65 MiB` pool, `--mtp-vocab-file`, Chinese `+33.5%` / Norwegian `+19.7%`), target `lm_head` `N=5..7` GEMV, zero-spill O(1)-in-`K` radix GPU sampler |
+| `ee02367` *(C8)* | Adaptive `16K` sparse `S8_K` draft vocab (`0 MiB` head copy, `-65 MiB` pool, `--mtp-vocab-file`, `+19.7%` to `+33.5%` on high-OOV / multilingual workloads), target `lm_head` `N=5..7` GEMV, zero-spill O(1)-in-`K` radix GPU sampler |
 | `d8a2f7b` *(C9)* | Lossless occupancy/spill fixes & dead/EXACT-only kernel pruning (`-1,358` LOC, `1,075 KiB` `.hip_fatbin`, `672` kernels, `1` VGPR-spilling / `4` private-scratch kernels, LDS-cached `block_topk_lds_kernel`) |
 | `c8e9f8a` *(C10)* | Phase-dependent `DECODE` temperature FSM (`post_temp`, `think_start_id`, `think_end_id`, `in_think`) & automatic temperature-optimal `DynamicMtpPolicy` (`VerifyCostModel` C8 terms, smooth `T^1.5` `DraftCalibrator`) |
 | `1e9bd4f` *(C11)* | Pre-allocate fixed `4 MiB` (`kSnapChunkBytes`) streaming snapshot buffer before `seal()` (replacing `33–44 MiB` `SnapGuard`; `3.96 MiB` binary, zero post-`READY` snapshot allocs) |

@@ -20,7 +20,7 @@
 | **B1** | Grouped Q8 MoE dedup (`eff_grp_min=2`) + `B=1` tail routing + hoist `ensure_slot_writable_range` | B=2 | **Done** | `b3ecea5` |
 | **B2** | Direct `/dev/kfd` + HSA AQL runtime + `B=2..16` parameterized AQL replay + concurrent `BARRIER=0` AQL | B=2 / RAM | **Done** | `f94bd3a`, `68607fa`, `3e39aff`, `54c4397` (5 `DT_NEEDED` libs, zero ROCm) |
 | **B3** | `batch_ple_split` + packed `k_halo_batch_pos_steps` (`attn_decode_batch_slots` fusion open) | B=2 | **Partial** | `b3ecea5` (core done; shared-prefix union-KV optional) |
-| **S1** | Opt-in Section 2 screen head (`--mtp-screen`) + **default adaptive sparse `S8_K` draft vocab** (`0 MiB` head copy; Phase-2 expands default `16K → 24,576` with zero-alloc `Q4AVEMA2` persistent Global EMA + `$STATE_DIRECTORY` auto-wiring) | Spec | **Done** | `b3ecea5`, `ee02367` + Phase-2 (`-65 MiB` base, Chinese `+33.5%`, Norwegian `+19.7%`, eliminates Turn-1 cold-start & 32K aging collapse) |
+| **S1** | Opt-in Section 2 screen head (`--mtp-screen`) + **default adaptive sparse `S8_K` draft vocab** (`0 MiB` head copy; Phase-2 expands default `16K → 24,576` with zero-alloc `Q4AVEMA2` persistent Global EMA + `$STATE_DIRECTORY` auto-wiring) | Spec | **Done** | `b3ecea5`, `ee02367` + Phase-2 (`-65 MiB` base, `+19.7%` to `+33.5%` on high-OOV / multilingual workloads, eliminates Turn-1 cold-start & 32K aging collapse) |
 | **S2** | Sampled `win_ple_split` + GPU IQ4_NL dequant + **zero-spill O(1)-in-`K` radix GPU sampler** + target `lm_head` `N=5..7` GEMV | Spec | **Done** | `b3ecea5`, `ee02367` (`0.25–0.26 ms` @ `K=20/64`, `priv=0 spill=0`) |
 | **S3** | Bandwidth-aware dynamic MTP (`M<=16`, Dinkelbach frontier, opt-in `--mtp-tree`, `TierC` `ExpertCostModel` via Sec 2 `embed_lookahead_L0_L5_s8k`, mid-tree SAM↔MTP `graft_suffix_chain`), `M=1..16` hybrid MoE verify, RecoverSSM Cached-`u_t`, phase-dependent `DECODE` temperature + temp-adaptive MTP, ShadowSAM + `.tok` suffix persistence | Spec | **Done** | `9982c20`, `eb59d66`, `fd80538`, `fa95556`, `c8e9f8a` + Phase-2 (`N=6/8/16`: `68.4/74.1/93.9 ms`, `46.8–49.2` greedy / `45.9–46.9` `T=1.0`, `+7.4%` E2E phase-temp) |
 | **C1–C3** | Dead-code, legacy CLI & spill/dead-kernel pruning + `Q4RuntimeConfig` + LDS-cached `block_topk_lds_kernel` + Phase-2 performance-model kernel unification (`QuantGemvEngine`, `QuantWmmaEngine`, `QsaAttnEngine`, `GdnEngine`, `QsaSelectEngine`, `tools/audit_hsaco.py`) | Cleanup / Perf | **Done** | `898c6b8`, `fa95556`, `d8a2f7b` (`3.96 MiB` @ `1e9bd4f`, `672` kernels, `1` VGPR spill / `4` priv-scratch) + Phase-2 Wave 1/2 (`0` spills, `<=210` kernels, balanced parallel TU builds) |
@@ -54,7 +54,7 @@ Inspecting the actual binary sections (`StrataSectionEntry`, [strata_reader.hpp:
 
 **Section 2 Preknowing Assets Bundled Inside `Compact-v3.strata`:**
 - `embed_lookahead_L0_L5_s8k` (`3.07 MiB`, **USED BY DEFAULT** by Commit 3's `TierC` `ExpertCostModel` for `50.8%` L0 top-8 expert recall!)
-- `top64k_screen_ids_i32` (`256 KiB`, 65,536 token IDs — **note:** empirically `65.2%` CJK/high-ID `[131K..248K)`, hitting only `78.3–81.0%` on English/code prompts; do **not** seed English/code adaptive vocab cold-start from this table; use only for opt-in `--mtp-screen`)
+- `top64k_screen_ids_i32` (`256 KiB`, 65,536 token IDs — **note:** empirically `65.2%` high-ID `[131K..248K)` non-ASCII skew, hitting only `78.3–81.0%` on code/technical prompts; do **not** seed general adaptive vocab cold-start from this table; use only for opt-in `--mtp-screen`)
 - `dfly_screen_head_s4k` (`67.0 MiB` total for 65,536 rows of `S4_K` [1,072 B/row]: opt-in via `--mtp-screen`)
 - `ple_hot_seed_ids_u32` (`1.00 MiB`, 262,144 hot PLE row IDs) + `ple_hot_seed_q8_0` (`34.0 MiB` Q8_0 pre-quantized PLE rows; kept off by default due to `win_ple_split` overlap & exactness)
 - Plus unused lookahead/prefetch hint tables (`~59 MiB` on disk, never loaded into RAM).
@@ -173,10 +173,10 @@ Because $T_{\text{verify}}(N)$ grows by **`+6–8 ms` per extra token** (unlike 
 ### 2.2 Proposal S1: Adaptive `16K` Sparse `S8_K` Draft Vocab & Opt-In Section 2 Screen Head *(Superseded & Shipped in `b3ecea5` + `ee02367`)*
 
 - **Historical Problem (Fixed):**
-  - Previously, default MTP allocated a duplicate `36 MiB` `Q4_G64` head covering only naive token IDs `0..32767` (blind to high-ID code/JSON/CJK/Norwegian tokens) and clamped `I.emb_dev` IDs `>= 32768` to `0`.
+  - Previously, default MTP allocated a duplicate `36 MiB` `Q4_G64` head covering only naive token IDs `0..32767` (blind to high-ID code/JSON/non-English/domain-specific tokens) and clamped `I.emb_dev` IDs `>= 32768` to `0`.
 - **Shipped Resolution (`b3ecea5` + `ee02367`):**
   - Opt-in `--mtp-screen` loads Section 2 `dfly_screen_head_s4k` + `top64k_screen_ids_i32` with `d_emb_lut` high-ID mapping (`b3ecea5`).
-  - Default bare `--mtp` now uses Commit 8's **adaptive `16K` sparse-indexed `S8_K` draft vocabulary** (`q4_adaptive_vocab.hpp` + `k_s8f_q8_halo_idx`): reads `tgt->head[d_head_ids[r]]` directly (**`0 MiB` extra head copy**, removing the duplicate `36 MiB` `Q4_G64` head completely and saving **`-65 MiB`** pool RAM alongside shrunken `emb_dev`), warm-seeds after prefill, promotes committed-LRU OOV tokens with zero NVMe stalls, supports `64 KiB` persistence via `--mtp-vocab-file`, and accelerates Chinese (`+33.5%`) and Norwegian (`+19.7%`).
+  - Default bare `--mtp` now uses Commit 8's **adaptive sparse-indexed `S8_K` draft vocabulary** (`q4_adaptive_vocab.hpp` + `k_s8f_q8_halo_idx`): reads `tgt->head[d_head_ids[r]]` directly (**`0 MiB` extra head copy**, removing the duplicate `36 MiB` `Q4_G64` head completely and saving **`-65 MiB`** pool RAM alongside shrunken `emb_dev`), warm-seeds after prefill, promotes committed-LRU OOV tokens with zero NVMe stalls, supports persistence via `--mtp-vocab-file`, and accelerates high-OOV / multilingual workloads by **`+19.7%` to `+33.5%`**.
 
 ### 2.3 Proposal S2: Complete `ple_split` NVMe Overlap for Sampled Verify + GPU IQ4_NL Dequant + Pooled GPU Spec Sampler + Hybrid `ple_hot_seed`
 

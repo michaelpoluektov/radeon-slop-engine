@@ -83,7 +83,7 @@ Both profiles below fit **100% resident (zero expert spill)** inside the live ho
    - `embed_lookahead_L0_L5` (`3.07 MiB`, feeds `TierC` `ExpertCostModel`),
    - `expert_profile_strp` (`160 KiB`, slab ordering & hotness),
    - `lm_head_row_norms_fp16` (`485 KiB`, enables exact Cauchy-Schwarz branch-and-bound `lm_head` pruning per `PERF_RESEARCH.md` A3),
-   - Optional domain-balanced `top64k_freq_ids` (`256 KiB` — unlike `Compact-v3`'s CJK-skewed `top64k_screen_ids_i32`, calibrate on balanced code/English/multilingual traffic!).
+   - Optional domain-balanced `top64k_freq_ids` (`256 KiB` — unlike `Compact-v3`'s high-ID `[131K..248K)` non-ASCII skewed `top64k_screen_ids_i32`, calibrate on balanced code/prose/multilingual traffic!).
    - Drop unused `~59 MiB` lookahead tables and `67 MiB` redundant `dfly_screen_head_s4k` copy.
 4. **End-to-End Quantization Pipeline:**
    1. **Offline Rotations:** Apply **SpinQuant** Cayley-optimized per-head $R_2$ (folded offline at 0% runtime cost) + **FWHT-128** block Hadamard rotation + per-channel MACaQ smoothing (stored as `fp16 inv_sxd`).

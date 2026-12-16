@@ -18,7 +18,7 @@ Covers:
   4. Snapshot roundtrip (`GDN_SAVE` + `.tok` suffix companion + `KV_SAVE` -> `SLOT_RESET`
      -> `GDN_LOAD` + `KV_LOAD`) at 4K context with `4 MiB` fixed streaming `snap_buf`.
   5. Long-context decode (`4K`, optional `16K`, `gen=128`) warming `DynamicMtpPolicy`.
-  6. Multilingual / OOV Norwegian cold -> warm `Q4AVEMA2` (`496,704 B`) restart check.
+  6. High-OOV domain-shift cold -> warm `Q4AVEMA2` (`496,704 B`) restart check.
   7. Realistic `B=2` (`--parallel 2`, `SLOT_FORK` shared 3K prefix + divergent decode
      + single-slot `B=1` `DECODE spec=1` check).
 
@@ -502,20 +502,20 @@ def main(argv: list[str] | None = None) -> int:
             }
             print(f"  ctx16k_dec128: pp={pf_16k['tok_s']:.1f} tok/s | dec128={dec_16k['decode_tps']:.2f} tok/s", flush=True)
 
-        # 5. OOV Norwegian Cold -> Turn 2 (trains Q4AVEMA2 Global EMA)
+        # 5. High-OOV Domain-Shift Cold -> Turn 2 (trains Q4AVEMA2 Global EMA)
         cli.slot_reset(0)
-        n1 = hc["oov_norwegian_turn1"]
-        n2 = hc["oov_norwegian_turn2"]
+        n1 = hc["oov_domain_shift_turn1"]
+        n2 = hc["oov_domain_shift_turn2"]
         pf_n1 = cli.prefill(0, n1["ids"])
         dec_n1 = cli.decode(0, 96, temp=n1["temp"], top_p=n1["top_p"], top_k=n1["top_k"], seed=47, spec=1)
         cli.slot_reset(0)
         pf_n2 = cli.prefill(0, n2["ids"])
         dec_n2 = cli.decode(0, 96, temp=n2["temp"], top_p=n2["top_p"], top_k=n2["top_k"], seed=48, spec=1)
-        res["cases"]["oov_norwegian_cold"] = {
+        res["cases"]["oov_domain_shift_cold"] = {
             "turn1_decode": {k: v for k, v in dec_n1.items() if k != "ids"},
             "turn2_decode": {k: v for k, v in dec_n2.items() if k != "ids"},
         }
-        print(f"  oov_norwegian: cold_t1={dec_n1['decode_tps']:.2f} -> t2={dec_n2['decode_tps']:.2f} tok/s", flush=True)
+        print(f"  oov_domain   : cold_t1={dec_n1['decode_tps']:.2f} -> t2={dec_n2['decode_tps']:.2f} tok/s", flush=True)
 
         final_stats = cli.stats()
         mem_end = cli.sample_mem_checked()
@@ -542,10 +542,10 @@ def main(argv: list[str] | None = None) -> int:
         wait_cooldown("burst5-oov-warm", args.cool_temp, args.cool_power, enabled=not args.no_cooldown)
         cli_w = HarnessClient(cmd_b1, base_env, log_dir / "harness_oov_warm.stderr.log")
         try:
-            n1 = hc["oov_norwegian_turn1"]
+            n1 = hc["oov_domain_shift_turn1"]
             cli_w.prefill(0, n1["ids"])
             dec_w = cli_w.decode(0, 96, temp=n1["temp"], top_p=n1["top_p"], top_k=n1["top_k"], seed=47, spec=1)
-            res["cases"]["oov_norwegian_warm_restart"] = {k: v for k, v in dec_w.items() if k != "ids"}
+            res["cases"]["oov_domain_shift_warm_restart"] = {k: v for k, v in dec_w.items() if k != "ids"}
             print(f"  oov_warm_t1  : {dec_w['decode_tps']:.2f} tok/s (from persisted Q4AVEMA2)", flush=True)
         finally:
             cli_w.close()
