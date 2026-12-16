@@ -1,17 +1,12 @@
-// src/q4lite/q4_qsa_two_pass.cuh - STRATA_HALO_Q4 (fast form, Strix Halo gfx1151):
+// src/q4lite/q4_qsa_two_pass.cuh - STRATA_HALO_Q4:
 //   Two-Pass Hierarchical INT8 QSA Block Scorer + Single-Pass VGPR Top-K (32K..256K+ context).
 //
-//   - Fine block summary: HaloIxBlockI8 (128 int8 + 1 float scale = 132 B per 4-token block = 33 B/tok/layer)
-//   - Coarse 16-block (64-token) bounding-box envelope: HaloIxSuperEnvI8 (k_max[128] + k_min[128] + float scale = 260 B/64 tok)
-//     Constructed with ceil(hi/scale) / floor(lo/scale) so scale * k_min[d] <= ix_pooled[b,d] <= scale * k_max[d] holds
-//     for every block b in the super-block -> Pass 1 computes a mathematically guaranteed upper bound over 16-block groups!
-//   - Pass 1 evaluates only n_blocks/16 super-blocks (<= 4,096 at 256K) and picks the top K_SB (default 256 = 4,096 fine
-//     blocks = 8x the 512-block QSA budget) via single-pass VGPR radix select.
-//   - Pass 2 evaluates ONLY those K_SB * 16 candidate blocks using v_dot4_i32_iu8 (__dp4a) and runs single-pass VGPR
-//     radix top-512 in strictly ascending block order (0 global re-reads, 0 wide-radix passes, 0 VGPR spills).
-//
-// Included by q4_attn.cu only. Never executed when STRATA_HALO_Q4 is off or STRATA_HALO_Q4_EXACT=1.
+// Refactored to delegate INT8 block-quant/super-envelope updates and 256-thread VGPR radix selection
+// to strata/kernels/pm/qsa_attn_engine.cuh, and to short-circuit cleanly under captured graphs when
+// live pos <= 8192 (n_kv <= width or q_nsb <= k_sb).
 #pragma once
+
+#include "strata/kernels/pm/qsa_attn_engine.cuh"
 
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -23,8 +18,8 @@ inline constexpr int kIxDim = 128;
 inline constexpr int kIxHeads = 4;
 inline constexpr int kIxBlock = 4;
 inline constexpr int kSbBlocks = 16;          // 16 fine blocks = 64 tokens per super-block
-inline constexpr int kCandSbDefault = 128;    // 128 * 16 = 2,048 fine blocks (4x the 512-block QSA budget; TWO_PASS_SB overrides)
-inline constexpr int kCandSbMax = 512;        // 512 * 16 = 8,192 fine blocks (fits in 32 VGPRs/thread with 256 threads)
+inline constexpr int kCandSbDefault = 128;    // 128 * 16 = 2,048 fine blocks (4x the 512-block QSA budget)
+inline constexpr int kCandSbMax = 512;        // 512 * 16 = 8,192 fine blocks (32 VGPRs/thread with 256 threads)
 inline constexpr int kMaxSbSupported = 8192;  // up to 524,288 tokens (32 VGPRs/thread in Pass 1)
 
 struct alignas(4) HaloIxBlockI8 {
@@ -109,16 +104,11 @@ __global__ void __launch_bounds__(128) k_halo_ix_quant_blocks(const float* __res
 #pragma unroll
     for (int o = 16; o >= 1; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-    auto qclamp = [](float x) -> int8_t {
-        int q = static_cast<int>(rintf(x));
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-        return static_cast<int8_t>(q);
-    };
     int8_t* dst = out[b].k + lane * 4;
-    dst[0] = qclamp(v.x * inv);
-    dst[1] = qclamp(v.y * inv);
-    dst[2] = qclamp(v.z * inv);
-    dst[3] = qclamp(v.w * inv);
+    dst[0] = strata::kernels::pm::pm_ix_qclamp(v.x * inv);
+    dst[1] = strata::kernels::pm::pm_ix_qclamp(v.y * inv);
+    dst[2] = strata::kernels::pm::pm_ix_qclamp(v.z * inv);
+    dst[3] = strata::kernels::pm::pm_ix_qclamp(v.w * inv);
     if (lane == 0) out[b].scale = am / 127.0f;
 }
 
@@ -127,152 +117,53 @@ __global__ void __launch_bounds__(128) k_halo_ix_update_env(const float* __restr
                                                             HaloIxSuperEnvI8* __restrict__ env) {
     __shared__ float s_am[4];
     const int sb = sb0 + static_cast<int>(blockIdx.x);
-    const int d = threadIdx.x;   // 0..127
-    const int b_lo = sb * kSbBlocks;
-    const int b_hi = min(b_lo + kSbBlocks, n_valid);
-    float lo = 1e30f, hi = -1e30f;
-    for (int b = b_lo; b < b_hi; ++b) {
-        const float v = ix_pooled[static_cast<size_t>(b) * kIxDim + d];
-        lo = fminf(lo, v);
-        hi = fmaxf(hi, v);
-    }
-    if (b_lo >= b_hi) { lo = 0.0f; hi = 0.0f; }
-    float am = fmaxf(fabsf(lo), fabsf(hi));
-#pragma unroll
-    for (int o = 16; o >= 1; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-    if ((d & 31) == 0) s_am[d >> 5] = am;
-    __syncthreads();
-    am = fmaxf(fmaxf(s_am[0], s_am[1]), fmaxf(s_am[2], s_am[3]));
-    const float sc = am > 0.0f ? am / 127.0f : 0.0f;
-    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-    int qhi = am > 0.0f ? static_cast<int>(ceilf(hi * inv)) : 0;
-    int qlo = am > 0.0f ? static_cast<int>(floorf(lo * inv)) : 0;
-    qhi = qhi < -127 ? -127 : (qhi > 127 ? 127 : qhi);
-    qlo = qlo < -127 ? -127 : (qlo > 127 ? 127 : qlo);
-    env[sb].k_max[d] = static_cast<int8_t>(qhi);
-    env[sb].k_min[d] = static_cast<int8_t>(qlo);
-    if (d == 0) env[sb].scale = sc;
+    const int d = static_cast<int>(threadIdx.x);
+    strata::kernels::pm::pm_ix_update_env_128(ix_pooled, sb, n_valid, d, s_am, env[sb].k_max, env[sb].k_min, &env[sb].scale);
 }
 
-// Graph-capturable 1-CTA sync after single-token decode (or window commit): keeps ix_i8 and ix_env 100% consistent
-// across multi-turn decode -> prefill transitions! Runs in ~0.5 us on 1 out of 4 tokens (instant exit otherwise).
-__global__ void __launch_bounds__(128) k_halo_ix_sync_dev_step(const float* __restrict__ ix_pooled,
-                                                               const int32_t* __restrict__ step_nkv_ptr,
-                                                               HaloIxBlockI8* __restrict__ ix_i8,
-                                                               HaloIxSuperEnvI8* __restrict__ env) {
+// Unified graph-capturable 1-CTA sync (replaces k_halo_ix_sync_dev_step AND k_halo_ix_sync_dev_win!):
+//   - keep_ptr == nullptr: single-token decode mode (pos_or_nkv_ptr points to step_nkv)
+//   - keep_ptr != nullptr: speculative window commit mode (pos_or_nkv_ptr points to step0_pos, keep_ptr = keep count)
+__global__ void __launch_bounds__(128) k_halo_ix_sync_dev(const float* __restrict__ ix_pooled,
+                                                          const int32_t* __restrict__ pos_or_nkv_ptr,
+                                                          const int32_t* __restrict__ keep_ptr,
+                                                          HaloIxBlockI8* __restrict__ ix_i8,
+                                                          HaloIxSuperEnvI8* __restrict__ env) {
     __shared__ float s_am[4];
-    const int n_kv = *step_nkv_ptr;
-    if (n_kv <= 0 || (n_kv & 3) != 0) return;   // block-uniform: only when a 4-token block just finalized
-    const int n_valid = n_kv >> 2;
-    const int b = n_valid - 1;
-    const int d = threadIdx.x;   // 0..127
-    // 1. Quantize newly finalized block b
-    {
-        const float v = ix_pooled[static_cast<size_t>(b) * kIxDim + d];
-        float am = fabsf(v);
-#pragma unroll
-        for (int o = 16; o >= 1; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-        if ((d & 31) == 0) s_am[d >> 5] = am;
-        __syncthreads();
-        am = fmaxf(fmaxf(s_am[0], s_am[1]), fmaxf(s_am[2], s_am[3]));
-        const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-        int q = static_cast<int>(rintf(v * inv));
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-        ix_i8[b].k[d] = static_cast<int8_t>(q);
-        if (d == 0) ix_i8[b].scale = am / 127.0f;
+    int b0 = 0, b1 = 0;
+    if (keep_ptr == nullptr) {
+        const int n_kv = *pos_or_nkv_ptr;
+        if (n_kv <= 0 || (n_kv & 3) != 0) return;
+        b1 = n_kv >> 2;
+        b0 = b1 - 1;
+    } else {
+        const int keep = *keep_ptr;
+        if (keep <= 0) return;
+        const int p0 = *pos_or_nkv_ptr;
+        b0 = p0 >> 2;
+        b1 = (p0 + keep) >> 2;
+        if (b1 <= b0) return;
     }
-    // 2. Update its super-block envelope
-    {
-        const int sb = b >> 4;
-        const int b_lo = sb * kSbBlocks;
-        const int b_hi = min(b_lo + kSbBlocks, n_valid);
-        float lo = 1e30f, hi = -1e30f;
-        for (int bi = b_lo; bi < b_hi; ++bi) {
-            const float v = ix_pooled[static_cast<size_t>(bi) * kIxDim + d];
-            lo = fminf(lo, v);
-            hi = fmaxf(hi, v);
-        }
-        float am = fmaxf(fabsf(lo), fabsf(hi));
-#pragma unroll
-        for (int o = 16; o >= 1; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-        if ((d & 31) == 0) s_am[d >> 5] = am;
-        __syncthreads();
-        am = fmaxf(fmaxf(s_am[0], s_am[1]), fmaxf(s_am[2], s_am[3]));
-        const float sc = am > 0.0f ? am / 127.0f : 0.0f;
-        const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-        int qhi = am > 0.0f ? static_cast<int>(ceilf(hi * inv)) : 0;
-        int qlo = am > 0.0f ? static_cast<int>(floorf(lo * inv)) : 0;
-        qhi = qhi < -127 ? -127 : (qhi > 127 ? 127 : qhi);
-        qlo = qlo < -127 ? -127 : (qlo > 127 ? 127 : qlo);
-        env[sb].k_max[d] = static_cast<int8_t>(qhi);
-        env[sb].k_min[d] = static_cast<int8_t>(qlo);
-        if (d == 0) env[sb].scale = sc;
-    }
-}
-
-// Graph-capturable multi-block sync after speculative window commit (up to 16 tokens -> up to 5 blocks)
-__global__ void __launch_bounds__(128) k_halo_ix_sync_dev_win(const float* __restrict__ ix_pooled,
-                                                              const int32_t* __restrict__ step0_pos_ptr,
-                                                              const int32_t* __restrict__ keep_ptr,
-                                                              HaloIxBlockI8* __restrict__ ix_i8,
-                                                              HaloIxSuperEnvI8* __restrict__ env) {
-    __shared__ float s_am[4];
-    const int keep = *keep_ptr;
-    if (keep <= 0) return;
-    const int p0 = *step0_pos_ptr;
-    const int b0 = p0 >> 2;
-    const int b1 = (p0 + keep) >> 2;
-    if (b1 <= b0) return;
-    const int d = threadIdx.x;   // 0..127
+    const int d = static_cast<int>(threadIdx.x);
     for (int b = b0; b < b1; ++b) {
-        const float v = ix_pooled[static_cast<size_t>(b) * kIxDim + d];
-        float am = fabsf(v);
-#pragma unroll
-        for (int o = 16; o >= 1; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-        if ((d & 31) == 0) s_am[d >> 5] = am;
-        __syncthreads();
-        am = fmaxf(fmaxf(s_am[0], s_am[1]), fmaxf(s_am[2], s_am[3]));
-        const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-        int q = static_cast<int>(rintf(v * inv));
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-        ix_i8[b].k[d] = static_cast<int8_t>(q);
-        if (d == 0) ix_i8[b].scale = am / 127.0f;
+        strata::kernels::pm::pm_ix_quant_block_128(ix_pooled, b, d, s_am, ix_i8[b].k, &ix_i8[b].scale);
         __syncthreads();
     }
-    const int sb0 = b0 >> 4, sb1 = ((b1 - 1) >> 4) + 1;
+    const int sb0 = b0 >> 4;
+    const int sb1 = ((b1 - 1) >> 4) + 1;
     for (int sb = sb0; sb < sb1; ++sb) {
-        const int b_lo = sb * kSbBlocks;
-        const int b_hi = min(b_lo + kSbBlocks, b1);
-        float lo = 1e30f, hi = -1e30f;
-        for (int bi = b_lo; bi < b_hi; ++bi) {
-            const float v = ix_pooled[static_cast<size_t>(bi) * kIxDim + d];
-            lo = fminf(lo, v);
-            hi = fmaxf(hi, v);
-        }
-        float am = fmaxf(fabsf(lo), fabsf(hi));
-#pragma unroll
-        for (int o = 16; o >= 1; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-        if ((d & 31) == 0) s_am[d >> 5] = am;
-        __syncthreads();
-        am = fmaxf(fmaxf(s_am[0], s_am[1]), fmaxf(s_am[2], s_am[3]));
-        const float sc = am > 0.0f ? am / 127.0f : 0.0f;
-        const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-        int qhi = am > 0.0f ? static_cast<int>(ceilf(hi * inv)) : 0;
-        int qlo = am > 0.0f ? static_cast<int>(floorf(lo * inv)) : 0;
-        qhi = qhi < -127 ? -127 : (qhi > 127 ? 127 : qhi);
-        qlo = qlo < -127 ? -127 : (qlo > 127 ? 127 : qlo);
-        env[sb].k_max[d] = static_cast<int8_t>(qhi);
-        env[sb].k_min[d] = static_cast<int8_t>(qlo);
-        if (d == 0) env[sb].scale = sc;
+        strata::kernels::pm::pm_ix_update_env_128(ix_pooled, sb, b1, d, s_am, env[sb].k_max, env[sb].k_min, &env[sb].scale);
         __syncthreads();
     }
 }
 
-// Quantize nb queries [nb, 4, 128] FP32 -> INT8 + per-head scale
-__global__ void __launch_bounds__(128) k_halo_qsa_quant_q(const float* __restrict__ qi_f32, int nb,
+// Quantize nb queries [nb, 4, 128] FP32 -> INT8 + per-head scale (early-exits when n_kv <= width!)
+__global__ void __launch_bounds__(128) k_halo_qsa_quant_q(const float* __restrict__ qi_f32,
+                                                          const int32_t* __restrict__ steps, int nb,
                                                           int8_t* __restrict__ q_i8, float* __restrict__ q_scale) {
     const int qi = static_cast<int>(blockIdx.x);
     if (qi >= nb) return;
+    if (steps[static_cast<size_t>(qi) * 4 + 1] <= steps[static_cast<size_t>(qi) * 4 + 3]) return;
     const int h = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const size_t base = (static_cast<size_t>(qi) * kIxHeads + h) * kIxDim;
@@ -281,25 +172,20 @@ __global__ void __launch_bounds__(128) k_halo_qsa_quant_q(const float* __restric
 #pragma unroll
     for (int o = 16; o >= 1; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-    auto qclamp = [](float x) -> int8_t {
-        int q = static_cast<int>(rintf(x));
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-        return static_cast<int8_t>(q);
-    };
     int8_t* dst = q_i8 + base + lane * 4;
-    dst[0] = qclamp(v.x * inv);
-    dst[1] = qclamp(v.y * inv);
-    dst[2] = qclamp(v.z * inv);
-    dst[3] = qclamp(v.w * inv);
+    dst[0] = strata::kernels::pm::pm_ix_qclamp(v.x * inv);
+    dst[1] = strata::kernels::pm::pm_ix_qclamp(v.y * inv);
+    dst[2] = strata::kernels::pm::pm_ix_qclamp(v.z * inv);
+    dst[3] = strata::kernels::pm::pm_ix_qclamp(v.w * inv);
     if (lane == 0) q_scale[static_cast<size_t>(qi) * kIxHeads + h] = am / 127.0f;
 }
 
-// Pass 1: Guaranteed upper-bound score over 16-block super-blocks (8 super-blocks x 8 queries per CTA -> 8x less ix_env DRAM!)
+// Pass 1: Guaranteed upper-bound score over 16-block super-blocks (early-exits when all queries have q_nsb <= k_sb or n_kv <= width!)
 __global__ void __launch_bounds__(256) k_halo_qsa_pass1_sb_upper(const int8_t* __restrict__ q_i8,
                                                                  const float* __restrict__ q_scale,
                                                                  const HaloIxSuperEnvI8* __restrict__ env,
                                                                  const int32_t* __restrict__ steps,
-                                                                 int nb, int n_sb, int sb_stride,
+                                                                 int nb, int n_sb, int sb_stride, int k_sb,
                                                                  float* __restrict__ sb_scores) {
     const int qi0 = static_cast<int>(blockIdx.y) * 8;
     const int warp = threadIdx.x >> 5;
@@ -307,16 +193,22 @@ __global__ void __launch_bounds__(256) k_halo_qsa_pass1_sb_upper(const int8_t* _
     const int sb = static_cast<int>(blockIdx.x) * 8 + warp;
     if (sb >= n_sb) return;
     const int sb_tok0 = sb * kSbBlocks;
-    // Check max n_bid across the 8 queries (if all queries are before sb_tok0, skip loading env[sb])
     int max_nbid = 0;
+    bool any_needs_pass1 = false;
 #pragma unroll
     for (int dq = 0; dq < 8; ++dq) {
         const int qi = qi0 + dq;
         if (qi < nb) {
+            const int n_kv = steps[static_cast<size_t>(qi) * 4 + 1];
             const int n_bid = steps[static_cast<size_t>(qi) * 4 + 2];
-            if (n_bid > max_nbid) max_nbid = n_bid;
+            const int width = steps[static_cast<size_t>(qi) * 4 + 3];
+            if (n_kv > width && ((n_bid + kSbBlocks - 1) / kSbBlocks) > k_sb) {
+                any_needs_pass1 = true;
+                if (n_bid > max_nbid) max_nbid = n_bid;
+            }
         }
     }
+    if (!any_needs_pass1) return;
     if (sb_tok0 >= max_nbid) {
         if (lane == 0) {
 #pragma unroll
@@ -363,7 +255,7 @@ __global__ void __launch_bounds__(256) k_halo_qsa_pass1_sb_upper(const int8_t* _
     }
 }
 
-// Pass 1 Top-K_SB: Single-pass VGPR radix selection of top k_sb super-blocks in strictly ascending order
+// Pass 1 Top-K_SB: Single-pass VGPR radix selection of top k_sb super-blocks (uses shared pm_radix_select_256)
 __global__ void __launch_bounds__(256) k_halo_qsa_pass1_top_sb(const float* __restrict__ sb_scores,
                                                                const int32_t* __restrict__ steps,
                                                                int sb_stride, int k_sb,
@@ -372,10 +264,10 @@ __global__ void __launch_bounds__(256) k_halo_qsa_pass1_top_sb(const float* __re
     __shared__ int s_a[256], s_b[256];
     __shared__ int s_digit, s_above;
     const int qi = static_cast<int>(blockIdx.x);
-    const int t = threadIdx.x;
-    const int n_kv = steps[static_cast<size_t>(qi) * 4 + 1];    // kStepNKv = 1
-    const int n_bid = steps[static_cast<size_t>(qi) * 4 + 2];   // kStepNBid = 2
-    const int width = steps[static_cast<size_t>(qi) * 4 + 3];   // kStepWidth = 3
+    const int t = static_cast<int>(threadIdx.x);
+    const int n_kv = steps[static_cast<size_t>(qi) * 4 + 1];
+    const int n_bid = steps[static_cast<size_t>(qi) * 4 + 2];
+    const int width = steps[static_cast<size_t>(qi) * 4 + 3];
     int32_t* out = cand_sb + static_cast<size_t>(qi) * k_sb;
     const int q_nsb = (n_bid + kSbBlocks - 1) / kSbBlocks;
     if (n_kv <= width || q_nsb <= k_sb) {
@@ -389,66 +281,14 @@ __global__ void __launch_bounds__(256) k_halo_qsa_pass1_top_sb(const float* __re
     uint32_t keys[32];
     for (int i = 0; i < cnt; ++i) keys[i] = tp_order_key(sc[s0 + i]);
 
-    uint32_t prefix = 0;
-    int above = 0;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[t] = 0;
-        __syncthreads();
-        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-        for (int i = 0; i < cnt; ++i) {
-            const uint32_t k = keys[i];
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], 1);
-        }
-        __syncthreads();
-        if (t == 0) {
-            int cum = above, d = 255;
-            for (; d > 0; --d) {
-                if (cum + hist[d] >= k_sb) break;
-                cum += hist[d];
-            }
-            s_digit = d;
-            s_above = cum;
-        }
-        __syncthreads();
-        prefix |= static_cast<uint32_t>(s_digit) << shift;
-        above = s_above;
-        __syncthreads();
-    }
-    const uint32_t thr = prefix;
-    const int eq_budget = k_sb - above;
-    int gt = 0, eq = 0;
+    const auto res = strata::kernels::pm::pm_radix_select_256<false>(
+        keys, nullptr, cnt, k_sb, t, hist, s_a, s_b, s_digit, s_above);
+    int wpos = res.wpos;
+    int eq_left = res.my_eq;
     for (int i = 0; i < cnt; ++i) {
-        if (keys[i] > thr) ++gt;
-        else if (keys[i] == thr) ++eq;
-    }
-    s_a[t] = gt;
-    s_b[t] = eq;
-    __syncthreads();
-    if (t == 0) {
-        int ag = 0, ae = 0;
-        for (int i = 0; i < 256; ++i) {
-            const int g = s_a[i], e = s_b[i];
-            s_a[i] = ag; s_b[i] = ae;
-            ag += g; ae += e;
-        }
-    }
-    __syncthreads();
-    int my_eq = max(0, min(eq, eq_budget - s_b[t]));
-    const int sel = gt + my_eq;
-    __syncthreads();
-    s_a[t] = sel;
-    __syncthreads();
-    if (t == 0) {
-        int a = 0;
-        for (int i = 0; i < 256; ++i) { const int c = s_a[i]; s_a[i] = a; a += c; }
-    }
-    __syncthreads();
-    int wpos = s_a[t];
-    int eq_left = my_eq;
-    for (int i = 0; i < cnt; ++i) {
-        if (keys[i] > thr) {
+        if (keys[i] > res.thr) {
             out[wpos++] = s0 + i;
-        } else if (keys[i] == thr && eq_left > 0) {
+        } else if (keys[i] == res.thr && eq_left > 0) {
             out[wpos++] = s0 + i;
             --eq_left;
         }
@@ -502,7 +342,7 @@ __global__ void __launch_bounds__(256) k_halo_qsa_pass2_fine_vdot4(const int8_t*
     }
 }
 
-// Pass 2 Single-Pass VGPR Top-512: selects top target_blocks complete blocks + appends tail cells (strictly ascending)
+// Pass 2 Single-Pass VGPR Top-512: selects top target_blocks complete blocks + tail cells (uses shared pm_radix_select_256)
 __global__ void __launch_bounds__(256) k_halo_qsa_pass2_topk_vgpr(const float* __restrict__ fine_scores,
                                                                   const int32_t* __restrict__ fine_bids,
                                                                   const int32_t* __restrict__ steps,
@@ -512,7 +352,7 @@ __global__ void __launch_bounds__(256) k_halo_qsa_pass2_topk_vgpr(const float* _
     __shared__ int s_a[256], s_b[256];
     __shared__ int s_digit, s_above;
     const int qi = static_cast<int>(blockIdx.x);
-    const int t = threadIdx.x;
+    const int t = static_cast<int>(threadIdx.x);
     const int n_kv = steps[static_cast<size_t>(qi) * 4 + 1];
     const int n_bid = steps[static_cast<size_t>(qi) * 4 + 2];
     const int width = steps[static_cast<size_t>(qi) * 4 + 3];
@@ -522,7 +362,7 @@ __global__ void __launch_bounds__(256) k_halo_qsa_pass2_topk_vgpr(const float* _
         return;
     }
     const int tail = n_kv & 3;
-    const int target_blocks = (width - tail) >> 2;   // 512 complete blocks = 2,048 cells
+    const int target_blocks = (width - tail) >> 2;
     const float* fs = fine_scores + static_cast<size_t>(qi) * fine_cap;
     const int32_t* fb = fine_bids + static_cast<size_t>(qi) * fine_cap;
     const int per = (fine_cap + 255) / 256;
@@ -537,74 +377,20 @@ __global__ void __launch_bounds__(256) k_halo_qsa_pass2_topk_vgpr(const float* _
         keys[i] = bid >= 0 ? tp_order_key(fs[s0 + i]) : 0u;
     }
 
-    uint32_t prefix = 0;
-    int above = 0;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[t] = 0;
-        __syncthreads();
-        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-        for (int i = 0; i < cnt; ++i) {
-            if (bids[i] < 0) continue;
-            const uint32_t k = keys[i];
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], 1);
-        }
-        __syncthreads();
-        if (t == 0) {
-            int cum = above, d = 255;
-            for (; d > 0; --d) {
-                if (cum + hist[d] >= target_blocks) break;
-                cum += hist[d];
-            }
-            s_digit = d;
-            s_above = cum;
-        }
-        __syncthreads();
-        prefix |= static_cast<uint32_t>(s_digit) << shift;
-        above = s_above;
-        __syncthreads();
-    }
-    const uint32_t thr = prefix;
-    const int eq_budget = target_blocks - above;
-    int gt = 0, eq = 0;
-    for (int i = 0; i < cnt; ++i) {
-        if (bids[i] < 0) continue;
-        if (keys[i] > thr) ++gt;
-        else if (keys[i] == thr) ++eq;
-    }
-    s_a[t] = gt;
-    s_b[t] = eq;
-    __syncthreads();
-    if (t == 0) {
-        int ag = 0, ae = 0;
-        for (int i = 0; i < 256; ++i) {
-            const int g = s_a[i], e = s_b[i];
-            s_a[i] = ag; s_b[i] = ae;
-            ag += g; ae += e;
-        }
-    }
-    __syncthreads();
-    int my_eq = max(0, min(eq, eq_budget - s_b[t]));
-    const int sel = gt + my_eq;
-    __syncthreads();
-    s_a[t] = sel;
-    __syncthreads();
-    if (t == 0) {
-        int a = 0;
-        for (int i = 0; i < 256; ++i) { const int c = s_a[i]; s_a[i] = a; a += c; }
-    }
-    __syncthreads();
-    int wpos = s_a[t] * 4;
-    int eq_left = my_eq;
+    const auto res = strata::kernels::pm::pm_radix_select_256<true>(
+        keys, bids, cnt, target_blocks, t, hist, s_a, s_b, s_digit, s_above);
+    int wpos = res.wpos * 4;
+    int eq_left = res.my_eq;
     for (int i = 0; i < cnt; ++i) {
         const int32_t bid = bids[i];
         if (bid < 0) continue;
-        if (keys[i] > thr) {
+        if (keys[i] > res.thr) {
             out[wpos + 0] = bid * 4 + 0;
             out[wpos + 1] = bid * 4 + 1;
             out[wpos + 2] = bid * 4 + 2;
             out[wpos + 3] = bid * 4 + 3;
             wpos += 4;
-        } else if (keys[i] == thr && eq_left > 0) {
+        } else if (keys[i] == res.thr && eq_left > 0) {
             out[wpos + 0] = bid * 4 + 0;
             out[wpos + 1] = bid * 4 + 1;
             out[wpos + 2] = bid * 4 + 2;
@@ -638,9 +424,9 @@ inline bool halo_qsa_two_pass_select(const HaloIxBlockI8* ix_i8, const HaloIxSup
     const int n_sb = (active_blocks + kSbBlocks - 1) / kSbBlocks;
     if (n_sb <= k_sb || n_sb > tp.max_sb || n_sb > kMaxSbSupported) return false;
     const int fine_cap = k_sb * kSbBlocks;
-    k_halo_qsa_quant_q<<<static_cast<unsigned>(nb), 128, 0, stream>>>(qi_f32, nb, tp.q_i8, tp.q_scale);
+    k_halo_qsa_quant_q<<<static_cast<unsigned>(nb), 128, 0, stream>>>(qi_f32, steps, nb, tp.q_i8, tp.q_scale);
     k_halo_qsa_pass1_sb_upper<<<dim3(static_cast<unsigned>((n_sb + 7) / 8), static_cast<unsigned>((nb + 7) / 8)), 256, 0, stream>>>(
-        tp.q_i8, tp.q_scale, ix_env, steps, nb, n_sb, tp.max_sb, tp.sb_scores);
+        tp.q_i8, tp.q_scale, ix_env, steps, nb, n_sb, tp.max_sb, k_sb, tp.sb_scores);
     k_halo_qsa_pass1_top_sb<<<static_cast<unsigned>(nb), 256, 0, stream>>>(
         tp.sb_scores, steps, tp.max_sb, k_sb, tp.cand_sb);
     k_halo_qsa_pass2_fine_vdot4<<<dim3(static_cast<unsigned>((fine_cap + 7) / 8), static_cast<unsigned>(nb)), 256, 0, stream>>>(

@@ -30,23 +30,20 @@ void validate(const QsaShapes& s, const char* what) {
 // One block = one 64-value group of one KV head of K (blockIdx.z = 0) or V (1); 64 threads, one value each.
 // MULTI (S26 STRATA_LFUSE): blockIdx.z = 2 * token + (K / V); token j reads step + j * step_stride and its rows at
 // kcur / vcur + j * cur_stride - every token's code is the single launch's
+// Unified single-step & multi-step INT8/FP8 KV append kernel (replaces duplicate <false> and <true> instantiations!)
 #if defined(__HIPCC__)
-// Keep the existing HIP kernel unchanged (including STRATA_KV_FP8); grouped appends are CUDA-only.
-template <bool MULTI = false>
 __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
                                     uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                     const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
-                                    int head_dim, int page_size, KvHostPools host, int step_stride = 0,
-                                    int cur_stride = 0 STRATA_KVF8_PARAM(fp8)) {
-    if constexpr (MULTI) {
-        const int j = blockIdx.z >> 1;
-        step += (size_t) j * step_stride; kcur += (size_t) j * cur_stride; vcur += (size_t) j * cur_stride;
-    }
+                                    int head_dim, int page_size, KvHostPools host, int step_stride,
+                                    int cur_stride STRATA_KVF8_PARAM(fp8)) {
+    const int j = blockIdx.z >> 1;
+    step += (size_t) j * step_stride; kcur += (size_t) j * cur_stride; vcur += (size_t) j * cur_stride;
     const long long pos = (long long) __ldg(step + kStepPos);
     if (pos < 0) return;
     const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
-    const bool is_v = MULTI ? (blockIdx.z & 1) == 1 : blockIdx.z == 1;
+    const bool is_v = (blockIdx.z & 1) == 1;
     const int groups = head_dim / KV_Q8_GROUP;
     const float x = (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t];
     // max |x| over the 64 values: two warps, then combine through shared memory in a fixed order
@@ -120,12 +117,11 @@ __device__ __forceinline__ void kv_append_q8_body(int8_t* __restrict__ k_q, int8
     }
 }
 
-template <bool MULTI = false>
 __global__ void kv_append_q8_kernel(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                                     const int32_t* table, const int32_t* step, const float* kcur, const float* vcur,
                                     int kv_heads, int head_dim, int page_size, KvHostPools host,
-                                    int step_stride = 0, int cur_stride = 0 STRATA_KVF8_PARAM(fp8)) {
-    const int j = MULTI ? (int) blockIdx.z >> 1 : 0;
+                                    int step_stride, int cur_stride STRATA_KVF8_PARAM(fp8)) {
+    const int j = (int) blockIdx.z >> 1;
     kv_append_q8_body(k_q, v_q, k_scale, v_scale, table, step + (size_t) j * step_stride,
                       kcur + (size_t) j * cur_stride, vcur + (size_t) j * cur_stride,
                       kv_heads, head_dim, page_size, host, (blockIdx.z & 1) != 0
@@ -274,7 +270,7 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), 2);
     kv_append_q8_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{} STRATA_KVF8_ARG3);
+        (int) s.page_size, host ? *host : KvHostPools{}, 0, 0 STRATA_KVF8_ARG);
     check("kv_append_q8 launch");
 }
 
@@ -298,7 +294,7 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
     validate(s, "kv_append_q8 (steps)");
     if (n_tok < 1) return;
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * n_tok));
-    kv_append_q8_kernel<true><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+    kv_append_q8_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
         (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride STRATA_KVF8_ARG);
     check("kv_append_q8 (steps) launch");

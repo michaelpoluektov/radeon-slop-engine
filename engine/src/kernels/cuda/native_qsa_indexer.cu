@@ -117,18 +117,6 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
         if (n_steps > 1) __syncthreads();
     }
 }
-template <bool TAB>
-__global__ void append(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
-                        int pos_stride, int n_steps,
-                        int pos_base, const float* __restrict__ gamma, float epsilon,
-                        float* __restrict__ tail, float* __restrict__ dead,
-                        float* __restrict__ pooled, int32_t* __restrict__ block_pos,
-                        int max_cells, float theta_scale, float freq_scale, float corr_low,
-                        float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, RopeTab rt) {
-    append_body<TAB>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
-                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
-}
 #if !defined(__HIPCC__)
 template <bool TAB>
 __global__ void append_groups(const float* raw, const int32_t* pos, int pos_stride, const float* gamma, float epsilon,
@@ -141,8 +129,7 @@ __global__ void append_groups(const float* raw, const int32_t* pos, int pos_stri
 }
 #endif  // !__HIPCC__
 
-// engine-latency: the commit's appends of several QSA layers in one launch, one block per layer (blockIdx.x); each block
-// first restores its layer's tail from the window's snapshot (the commit's copy_from_mapped), then runs append's body
+// Unified single-layer & multi-layer step append (n_layers == 1 replaces standalone append<TAB>!)
 template <bool TAB>
 __global__ void append_layers(const float* __restrict__ raw0, long long raw_stride, const int32_t* __restrict__ pos_dev,
                               int pos_stride, int n_steps, int pos_base, float epsilon, QsaIndexerLayers L, int max_cells,
@@ -194,66 +181,55 @@ __device__ __forceinline__ float norm_scale(float mean, float* partials, int d) 
     square_sum = warp_sum(square_sum);
     return square_sum;
 }
-// cell 0 of a sequence: the spare (every gather index names cell 0), written to pooled[0] and dead
+// Unified batched block kernel (is_first=true replaces append_first<TAB>, is_first=false replaces append_blocks<TAB>!)
 template <bool TAB>
-__global__ void append_first(const float* __restrict__ raw, const float* __restrict__ gamma, float epsilon,
-                             float* __restrict__ dead, float* __restrict__ pooled, float theta_scale,
-                             float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
-                             const int32_t* __restrict__ mtab, RopeTab rt) {
+__global__ void append_batch_block(const float* __restrict__ raw, int64_t n, int64_t p0, int pos_base,
+                                   const float* __restrict__ gamma, float epsilon, const float* __restrict__ tail,
+                                   float* __restrict__ dead, float* __restrict__ pooled, int32_t* __restrict__ block_pos,
+                                   int64_t first_block, int64_t last_block, bool is_first, float theta_scale, float freq_scale,
+                                   float corr_low, float corr_high, float ext_factor, float mscale,
+                                   const int32_t* __restrict__ mtab, RopeTab rt) {
     const int d = threadIdx.x;
     __shared__ float values[D];
     __shared__ float partials[32];
     float mean = 0.0f;
+    const int64_t b = is_first ? 0 : (first_block + blockIdx.x);
     if (d < D) {
-        const float incoming = __half2float(__float2half_rn(raw[d]));
-        float sum = incoming;
+        if (is_first) {
+            const float incoming = __half2float(__float2half_rn(raw[d]));
+            float sum = incoming;
 #pragma unroll
-        for (int j = 1; j < R; ++j) sum = __fadd_rn(sum, incoming);
-        mean = __fmaf_rn(0.25f, sum, 0.0f);
+            for (int j = 1; j < R; ++j) sum = __fadd_rn(sum, incoming);
+            mean = __fmaf_rn(0.25f, sum, 0.0f);
+        } else {
+            auto key = [&](int j) -> float {
+                const int64_t cell = b * R + j;
+                return cell >= p0 ? __half2float(__float2half_rn(raw[(cell - p0) * D + d])) : tail[j * D + d];
+            };
+            float sum = key(0);
+#pragma unroll
+            for (int j = 1; j < R; ++j) sum = __fadd_rn(sum, key(j));
+            mean = __fmaf_rn(0.25f, sum, 0.0f);
+        }
     }
     const float square_sum = norm_scale(mean, partials, d);
     const float scale = rsqrtf(square_sum / D + epsilon);
     if (d < D) values[d] = scale * mean * gamma[d];
     __syncthreads();
     if (d >= D) return;
-    const float y = pooled_value<TAB>(values, d, 0, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
-                                 mtab, true, rt);
-    pooled[d] = y;
-    dead[d] = y;
-}
-template <bool TAB>
-__global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t p0, int pos_base,
-                              const float* __restrict__ gamma, float epsilon, const float* __restrict__ tail,
-                              const float* __restrict__ dead, float* __restrict__ pooled, int32_t* __restrict__ block_pos,
-                              int64_t first_block, int64_t last_block, float theta_scale, float freq_scale,
-                              float corr_low, float corr_high, float ext_factor, float mscale,
-                              const int32_t* __restrict__ mtab, RopeTab rt) {
-    const int64_t b = first_block + blockIdx.x;
-    const int d = threadIdx.x;
-    __shared__ float values[D];
-    __shared__ float partials[32];
-    float mean = 0.0f;
-    if (d < D) {
-        auto key = [&](int j) -> float {
-            const int64_t cell = b * R + j;
-            return cell >= p0 ? __half2float(__float2half_rn(raw[(cell - p0) * D + d])) : tail[j * D + d];
-        };
-        float sum = key(0);
-#pragma unroll
-        for (int j = 1; j < R; ++j) sum = __fadd_rn(sum, key(j));
-        mean = __fmaf_rn(0.25f, sum, 0.0f);
-    }
-    const float square_sum = norm_scale(mean, partials, d);
-    const float scale = rsqrtf(square_sum / D + epsilon);
-    if (d < D) values[d] = scale * mean * gamma[d];
-    __syncthreads();
-    if (d >= D) return;
-    const int rope_pos = pos_base + R * (int) b;
-    pooled[std::size_t(b) * D + d] = pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
-                                                  ext_factor, mscale, mtab, false, rt);
-    if (b == last_block) {
-        pooled[std::size_t(b + 1) * D + d] = dead[d];
-        if (d == 0) *block_pos = rope_pos;
+    if (is_first) {
+        const float y = pooled_value<TAB>(values, d, 0, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                                          mtab, true, rt);
+        pooled[d] = y;
+        dead[d] = y;
+    } else {
+        const int rope_pos = pos_base + R * (int) b;
+        pooled[std::size_t(b) * D + d] = pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
+                                                           ext_factor, mscale, mtab, false, rt);
+        if (b == last_block) {
+            pooled[std::size_t(b + 1) * D + d] = dead[d];
+            if (d == 0) *block_pos = rope_pos;
+        }
     }
 }
 // the tail after the batch: slot s holds the key of the batch's last cell with cell % 4 == s (s < 3), if any
@@ -298,13 +274,16 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
     const RopeTab rt = rope_table_for(scaling);
+    QsaIndexerLayers one{};
+    one.gamma[0] = gamma; one.tail[0] = b.tail; one.tail_src[0] = nullptr;
+    one.dead[0] = b.dead; one.pooled[0] = b.pooled; one.block_pos[0] = b.block_pos;
     if (rt.cos != nullptr)
-        append<true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
-            b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
+        append_layers<true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,0,relative_pos_device,pos_stride,n_steps,pos_base,epsilon,
+            one,int(max_cells),theta_scale,k.freq_scale,
             k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
     else
-        append<false><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
-            b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
+        append_layers<false><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,0,relative_pos_device,pos_stride,n_steps,pos_base,epsilon,
+            one,int(max_cells),theta_scale,k.freq_scale,
             k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
@@ -407,21 +386,21 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const RopeTab rt = rope_table_for(scaling);
     if (p0 == 0) {
         if (rt.cos != nullptr)
-            append_first<true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
-                                                      fsf, cl, ch, ef, ms, mtab, rt);
+            append_batch_block<true><<<1, THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon, b.tail, b.dead, b.pooled, b.block_pos,
+                                                            0, 0, true, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
         else
-            append_first<false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
-                                                       fsf, cl, ch, ef, ms, mtab, rt);
+            append_batch_block<false><<<1, THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon, b.tail, b.dead, b.pooled, b.block_pos,
+                                                             0, 0, true, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
     }
     // completed blocks: those whose last cell (4b+3) lies in [p0, p0 + n)
     const int64_t first = p0 <= R - 1 ? 0 : (p0 - (R - 1) + R - 1) / R;       // the smallest b with 4b+3 >= p0
     const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;   // the largest b with 4b+3 <= p0+n-1
     if (hi >= first && rt.cos != nullptr)
-        append_blocks<true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
-            b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
+        append_batch_block<true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
+            b.tail, b.dead, b.pooled, b.block_pos, first, hi, false, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
     else if (hi >= first)
-        append_blocks<false><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
-            b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
+        append_batch_block<false><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
+            b.tail, b.dead, b.pooled, b.block_pos, first, hi, false, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
     append_tail<<<R - 1, D, 0, st>>>(raw, n, p0, b.tail);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
