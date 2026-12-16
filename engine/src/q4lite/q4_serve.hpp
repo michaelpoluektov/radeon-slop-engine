@@ -146,16 +146,11 @@ struct VocabSaveThrottle {
     }
 
     // Strictly invoked between turns (after DONE is flushed); zero heap allocs when `verr` is pre-reserved.
+    // Delegates dirty-token/interval/non-blocking-flock gating directly to AdaptiveDraftVocab::maybe_save_ema_file.
     void maybe_save(const ServeCfg& cfg, std::string& verr) noexcept {
         if (!cfg.mtp || cfg.mtp_vocab_file.empty() || !cfg.mtp->using_adaptive_vocab()) return;
-        if (dirty_tokens < kMinDirtyTokens) return;
-        const double now = now_s();
-        if (last_save_s > 0.0 && (now - last_save_s) < kMinIntervalS) return;
         verr.clear();
-        if (cfg.mtp->save_vocab_file(cfg.mtp_vocab_file, verr)) {
-            dirty_tokens = 0;
-            last_save_s = now;
-        }
+        (void)cfg.mtp->maybe_save_vocab_file(cfg.mtp_vocab_file, /*on_exit=*/false, verr);
     }
 };
 
@@ -675,8 +670,12 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 const size_t off = cmd.ids.size() - take;
                 tok.assign(cmd.ids.begin() + static_cast<std::ptrdiff_t>(off), cmd.ids.end());
                 tok_snap_pos = fed;
-                if (cfg.mtp && cfg.mtp->using_adaptive_vocab() && !tok.empty()) {
-                    cfg.mtp->observe_vocab_tokens(tok.data(), static_cast<int>(tok.size()));
+                if (!tok.empty()) {
+                    if (spec) {
+                        spec->reseed_suffix(tok.data(), static_cast<int>(tok.size()));
+                    } else if (cfg.mtp && cfg.mtp->using_adaptive_vocab()) {
+                        cfg.mtp->observe_vocab_tokens(tok.data(), static_cast<int>(tok.size()));
+                    }
                     vocab_save.note_tokens(static_cast<int>(tok.size()));
                 }
                 proto("OK SUFFIX_SEED 0 %zu", take);
@@ -693,7 +692,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 pending_commit_tok = -1;
                 spec_prefill_ready = false;
                 prefill_last_ids.clear();
-                if (spec) spec->reset();
+                if (spec) spec->on_slot_reset();
+                else if (cfg.mtp) cfg.mtp->on_slot_reset();
                 proto("OK SLOT_RESET 0");
                 continue;
             }
@@ -756,7 +756,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 has_lg = false;
                 spec_prefill_ready = false;
                 prefill_last_ids.clear();
-                if (spec) spec->reset();
+                if (spec) {
+                    spec->reset();
+                    if (!tok.empty()) spec->reseed_suffix(tok.data(), static_cast<int>(tok.size()));
+                }
                 proto("OK GDN_LOAD 0 %d %.2f", pos, ms);
                 continue;
             }
@@ -1030,7 +1033,11 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                                 }
                                 dev_tok = -1;
                                 const bool want_dev = want_dev_now() && (made < limit);
-                                if (!E.forward(&tok.back(), 1, 1, want_dev ? nullptr : &lg, err, want_dev ? &dev_tok : nullptr)) {
+                                const int cs_k = (!want_dev && !dq.has_penalty() && dq.top_k >= 1 && dq.top_k <= 64) ? dq.top_k : 0;
+                                E.set_lm_head_cs_topk(cs_k);
+                                const bool fwd_ok = E.forward(&tok.back(), 1, 1, want_dev ? nullptr : &lg, err, want_dev ? &dev_tok : nullptr);
+                                E.set_lm_head_cs_topk(0);
+                                if (!fwd_ok) {
                                     if (is_oom_kv_err(err)) { proto("ERR %s", err.c_str()); finish = "oom"; has_lg = false; break; }
                                     proto("ERR forward: %s", err.c_str());
                                     return 1;
@@ -1073,7 +1080,11 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                         const int pos_before = E.slot_pos(0);
                         dev_tok = -1;
                         const bool want_dev = want_dev_now();
-                        if (!E.forward(&next, 1, 1, want_dev ? nullptr : &lg, err, want_dev ? &dev_tok : nullptr)) {
+                        const int cs_k = (!want_dev && !dq.has_penalty() && dq.top_k >= 1 && dq.top_k <= 64) ? dq.top_k : 0;
+                        E.set_lm_head_cs_topk(cs_k);
+                        const bool fwd_ok = E.forward(&next, 1, 1, want_dev ? nullptr : &lg, err, want_dev ? &dev_tok : nullptr);
+                        E.set_lm_head_cs_topk(0);
+                        if (!fwd_ok) {
                             if (is_oom_kv_err(err)) { proto("ERR %s", err.c_str()); finish = "oom"; has_lg = false; break; }
                             proto("ERR forward: %s", err.c_str());
                             return 1;

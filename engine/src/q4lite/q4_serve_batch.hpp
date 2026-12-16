@@ -531,8 +531,12 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             const size_t off = cmd.ids.size() - take;
             s.tok.assign(cmd.ids.begin() + static_cast<std::ptrdiff_t>(off), cmd.ids.end());
             s.tok_snap_pos = s.fed;
-            if (cfg.mtp && cfg.mtp->using_adaptive_vocab() && !s.tok.empty()) {
-                cfg.mtp->observe_vocab_tokens(s.tok.data(), static_cast<int>(s.tok.size()));
+            if (!s.tok.empty()) {
+                if (k == 0 && spec) {
+                    spec->reseed_suffix(s.tok.data(), static_cast<int>(s.tok.size()));
+                } else if (cfg.mtp && cfg.mtp->using_adaptive_vocab()) {
+                    cfg.mtp->observe_vocab_tokens(s.tok.data(), static_cast<int>(s.tok.size()));
+                }
                 vocab_save.note_tokens(static_cast<int>(s.tok.size()));
             }
             proto("OK SUFFIX_SEED %d %zu", k, take);
@@ -551,7 +555,10 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             s.prefill_last_ids.clear();
             s.colg_ok = false;
             s.colg.clear();
-            if (k == 0 && spec) spec->reset();
+            if (k == 0) {
+                if (spec) spec->on_slot_reset();
+                else if (cfg.mtp) cfg.mtp->on_slot_reset();
+            }
             proto("OK SLOT_RESET %d", k);
             return 0;
         }
@@ -619,7 +626,10 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             s.spec_prefill_ready = false;
             s.prefill_last_ids.clear();
             s.colg_ok = false;
-            if (k == 0 && spec) spec->reset();
+            if (k == 0 && spec) {
+                spec->reset();
+                if (!s.tok.empty()) spec->reseed_suffix(s.tok.data(), static_cast<int>(s.tok.size()));
+            }
             proto("OK GDN_LOAD %d %d %.2f", k, pos, ms);
             return 0;
         }
@@ -884,7 +894,11 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                                 if (!E.ensure_slot_kv(0, E.slot_pos(0), 1, err)) { emit_cmd_err("DECODE", err); finish = "oom"; s.has_lg = false; break; }
                                 dev_tok = -1;
                                 const bool want_dev = want_dev_now() && (made < s.limit);
-                                if (!E.forward(&s.tok.back(), 1, 1, want_dev ? nullptr : &s.lg, err, want_dev ? &dev_tok : nullptr)) {
+                                const int cs_k = (!want_dev && !s.q.has_penalty() && s.q.top_k >= 1 && s.q.top_k <= 64) ? s.q.top_k : 0;
+                                E.set_lm_head_cs_topk(cs_k);
+                                const bool fwd_ok = E.forward(&s.tok.back(), 1, 1, want_dev ? nullptr : &s.lg, err, want_dev ? &dev_tok : nullptr);
+                                E.set_lm_head_cs_topk(0);
+                                if (!fwd_ok) {
                                     if (is_oom_kv_err(err)) { proto("ERR %s", err.c_str()); finish = "oom"; s.has_lg = false; break; }
                                     proto("ERR forward: %s", err.c_str());
                                     return 2;
@@ -919,7 +933,11 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                         const int pos_before = E.slot_pos(0);
                         dev_tok = -1;
                         const bool want_dev = want_dev_now();
-                        if (!E.forward(&next, 1, 1, want_dev ? nullptr : &s.lg, err, want_dev ? &dev_tok : nullptr)) {
+                        const int cs_k = (!want_dev && !s.q.has_penalty() && s.q.top_k >= 1 && s.q.top_k <= 64) ? s.q.top_k : 0;
+                        E.set_lm_head_cs_topk(cs_k);
+                        const bool fwd_ok = E.forward(&next, 1, 1, want_dev ? nullptr : &s.lg, err, want_dev ? &dev_tok : nullptr);
+                        E.set_lm_head_cs_topk(0);
+                        if (!fwd_ok) {
                             if (is_oom_kv_err(err)) { proto("ERR %s", err.c_str()); finish = "oom"; s.has_lg = false; break; }
                             proto("ERR forward: %s", err.c_str());
                             return 2;

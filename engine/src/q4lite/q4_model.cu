@@ -142,10 +142,33 @@ struct LoaderImpl {
         return ok;
     }
 
-    // S_K matrix [rows, cols]; when stream_pack && pack_ok && code == 8, stream-repacks directly into (qp, ep) inside arena_ without keeping raw 262-B S8_K duplicates (~1.73 GiB saved).
+    // S_K matrix [rows, cols] or pre-swizzled TILE_16x64_W32_SOA (S8_K_T16, code 16).
+    // When stream_pack && pack_ok && code == 8 (row-major S8_K), stream-repacks directly into (qp, ep) inside arena_.
     bool mat(const std::string& name, int rows, int cols, DevMat& out, bool pack_ok = true) {
         const TensorInfo* t = find(name);
         if (!t || !shape_is(*t, {rows, cols})) return false;
+        if (ling32::fmt_is_s8k_t16(t->fmt)) {
+            if ((rows % 16) != 0 || (cols % 256) != 0) {
+                err = "tensor " + name + ": S8_K_T16 requires rows%16==0 and cols%256==0";
+                return false;
+            }
+            const auto info = artifact::opt_tile_layout_info(artifact::OptCodecTag::S8K_T16x64,
+                                                             static_cast<uint32_t>(rows), static_cast<uint32_t>(cols));
+            if (info.total_bytes == 0 || t->bytes != info.total_bytes) {
+                err = "tensor " + name + ": S8_K_T16 byte count mismatch";
+                return false;
+            }
+            const size_t at = slot(t->bytes);
+            if (!upload_raw(*t, 1, at)) return false;
+            out.p = dev(at);
+            out.code = ling32::kCodeS8KT16;
+            out.rows = rows;
+            out.cols = cols;
+            out.qp = nullptr;
+            out.ep = nullptr;
+            m.trunk_bytes += t->bytes;
+            return true;
+        }
         if (!ling32::fmt_is_sk(t->fmt)) { err = "tensor " + name + " is not an S_K matrix (" + t->fmt_str + ")"; return false; }
         if (cols % 256) { err = "tensor " + name + ": cols not a multiple of 256"; return false; }
         const int code = ling32::fmt_sk_code(t->fmt);
@@ -343,9 +366,10 @@ struct LoaderImpl {
     // Section 4 -> one device block (direct read into mapped WeightsNonCoherent when available, else staged H2D)
     bool experts() {
         const uint64_t total = f.section_bytes(4), base = f.section_offset(4);
+        const size_t sec4_align = f.reader().is_section_2m_aligned(4) ? static_cast<size_t>(artifact::STRATA_ALIGN_2M) : kAlign;
         if (global_pool().active()) {
             void* sec4_h = nullptr;
-            void* sec4_d = global_pool().alloc(ArenaKind::WeightsNonCoherent, static_cast<size_t>(total), kAlign,
+            void* sec4_d = global_pool().alloc(ArenaKind::WeightsNonCoherent, static_cast<size_t>(total), sec4_align,
                                                "q4_experts", err, &sec4_h);
             if (!sec4_d) return false;
             m.sec4_ = static_cast<uint8_t*>(sec4_d);
@@ -383,6 +407,9 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     release();
     const auto t0 = std::chrono::steady_clock::now();
     cfg = f.cfg();
+    sxd_is_inv = f.reader().sxd_is_inv();
+    has_2m_aligned_weights = f.reader().has_2m_aligned_weights();
+    tile_layout_id = f.reader().tile_layout_id();
     if (cudaSetDevice(opt.device) != cudaSuccess) { err = "cudaSetDevice failed"; return false; }
     device_ = opt.device;
     LoaderImpl L(*this, f, opt, err);
@@ -428,10 +455,11 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
               std::to_string((opt.load_experts ? f.section_bytes(4) : 0) >> 20) + " + reserve), free " + std::to_string(freeb >> 20) + " MiB";
         return false;
     }
+    const size_t trunk_align = f.reader().is_section_2m_aligned(1) ? static_cast<size_t>(artifact::STRATA_ALIGN_2M) : kAlign;
     cudaError_t e = cudaSuccess;
     if (global_pool().active()) {
         void* arena_h = nullptr;
-        void* arena_d = global_pool().alloc(ArenaKind::WeightsNonCoherent, arena_size_, kAlign,
+        void* arena_d = global_pool().alloc(ArenaKind::WeightsNonCoherent, arena_size_, trunk_align,
                                             "q4_trunk", err, &arena_h);
         if (!arena_d) return false;
         arena_ = static_cast<uint8_t*>(arena_d);
@@ -514,6 +542,84 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
             if (!gpu::moe_set_e8p_table(e8_raw.data())) {
                 err = "failed to upload checkpoint sq.e8p_tables";
                 return false;
+            }
+        }
+    }
+    // Optional Section 2 lossless Cauchy-Schwarz lm_head pruning metadata (Q4_G256 proxy + FP16 ceil residual norms).
+    // Loaded strictly when present, valid, enabled (STRATA_LM_HEAD_CS!=0), and comfortably within remaining pool budget.
+    if (gpu::lm_head_cs_enabled() && (head.code == 8 || head.code == ling32::kCodeS8KT16) && (head.cols & 255) == 0) {
+        const TensorInfo* tp = f.man().find2(artifact::kSec2LmHeadCsProxy);
+        const TensorInfo* tn = f.man().find2(artifact::kSec2LmHeadCsNorms);
+        if (tp && tn && tp->bytes >= sizeof(artifact::LmHeadCsProxyHeader) &&
+            tn->bytes == static_cast<uint64_t>(cfg.V) * sizeof(uint16_t)) {
+            uint64_t p_off = 0, n_off = 0;
+            std::string cs_err;
+            artifact::LmHeadCsProxyHeader hdr{};
+            if (f.tensor_file_offset(*tp, 2, p_off, cs_err) &&
+                f.tensor_file_offset(*tn, 2, n_off, cs_err) &&
+                f.reader().read_at(p_off, &hdr, sizeof(hdr), cs_err) &&
+                artifact::validate_lm_head_cs_header(hdr, tp->bytes) &&
+                static_cast<int>(hdr.vocab_size) == cfg.V &&
+                static_cast<int>(hdr.hidden_size) == cfg.D) {
+                const size_t sz_proxy = align_up(static_cast<size_t>(tp->bytes));
+                const size_t sz_norms = align_up(static_cast<size_t>(tn->bytes));
+                const size_t sz_total = sz_proxy + sz_norms;
+                const uint64_t rem = q4_free_device_bytes(device_, nullptr);
+                if (sz_total + opt.reserve_bytes <= rem) {
+                    const size_t cs_align = has_2m_aligned_weights ? static_cast<size_t>(artifact::STRATA_ALIGN_2M) : kAlign;
+                    void* cs_h = nullptr;
+                    void* cs_d = nullptr;
+                    bool cs_ok = false;
+                    if (global_pool().active()) {
+                        cs_d = global_pool().alloc(ArenaKind::WeightsNonCoherent, sz_total, cs_align, "q4_lm_head_cs", cs_err, &cs_h);
+                        if (cs_d) {
+                            lm_head_cs_buf_ = static_cast<uint8_t*>(cs_d);
+                            lm_head_cs_from_pool_ = true;
+                            cs_ok = true;
+                        }
+                    } else {
+                        if (cudaMalloc(&cs_d, sz_total) == cudaSuccess && cs_d) {
+                            lm_head_cs_buf_ = static_cast<uint8_t*>(cs_d);
+                            lm_head_cs_from_pool_ = false;
+                            cs_ok = true;
+                        }
+                    }
+                    if (cs_ok) {
+                        auto upload_cs_blob = [&](uint64_t src_off, uint64_t bytes, size_t dst_off) -> bool {
+                            if (cs_h) {
+                                for (uint64_t done = 0; done < bytes; done += kStage) {
+                                    const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, bytes - done));
+                                    if (!f.reader().read_at(src_off + done, static_cast<uint8_t*>(cs_h) + dst_off + done, n, cs_err)) return false;
+                                }
+                                return true;
+                            }
+                            if (!L.ensure_stage()) return false;
+                            for (uint64_t done = 0; done < bytes; done += kStage) {
+                                const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, bytes - done));
+                                if (!f.reader().read_at(src_off + done, L.stage, n, cs_err)) return false;
+                                if (cudaMemcpy(lm_head_cs_buf_ + dst_off + done, L.stage, n, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+                            }
+                            return true;
+                        };
+                        if (upload_cs_blob(p_off, tp->bytes, 0) && upload_cs_blob(n_off, tn->bytes, sz_proxy)) {
+                            d_lm_head_cs_proxy = lm_head_cs_buf_;
+                            d_lm_head_cs_norms = reinterpret_cast<const uint16_t*>(lm_head_cs_buf_ + sz_proxy);
+                            lm_head_cs_scales_off = static_cast<uint32_t>(hdr.scales_offset);
+                            lm_head_cs_weights_off = static_cast<uint32_t>(hdr.weights_offset);
+                            lm_head_cs_bytes = sz_total;
+                            std::fprintf(stderr, "lm_head Cauchy-Schwarz proxy loaded (%.1f MiB Q4_G256 + %.0f KiB FP16 norms)\n",
+                                         tp->bytes / 1048576.0, tn->bytes / 1024.0);
+                        } else {
+                            if (lm_head_cs_from_pool_) {
+                                if (global_pool().active()) global_pool().free_slice(ArenaKind::WeightsNonCoherent, lm_head_cs_buf_);
+                            } else {
+                                cudaFree(lm_head_cs_buf_);
+                            }
+                            lm_head_cs_buf_ = nullptr;
+                            lm_head_cs_from_pool_ = false;
+                        }
+                    }
+                }
             }
         }
     }
@@ -695,6 +801,20 @@ void GpuModel::release() {
         ple_seed_buf_ = nullptr;
     }
     ple_seed_from_pool_ = false;
+    if (lm_head_cs_buf_) {
+        if (lm_head_cs_from_pool_) {
+            if (pool_on) global_pool().free_slice(ArenaKind::WeightsNonCoherent, lm_head_cs_buf_);
+        } else {
+            cudaFree(lm_head_cs_buf_);
+        }
+        lm_head_cs_buf_ = nullptr;
+    }
+    lm_head_cs_from_pool_ = false;
+    d_lm_head_cs_proxy = nullptr;
+    d_lm_head_cs_norms = nullptr;
+    lm_head_cs_scales_off = 0;
+    lm_head_cs_weights_off = 0;
+    lm_head_cs_bytes = 0;
     d_ple_seed_q8 = nullptr;
     ple_seed_rows = ple_seed_row_bytes = ple_seed_head_dim = 0;
     ple_seed_ids.clear();
@@ -755,6 +875,9 @@ void GpuModel::release() {
     h_embed = nullptr;
     d_sec4 = nullptr;
     d_slab_ptrs = nullptr;
+    sxd_is_inv = false;
+    has_2m_aligned_weights = false;
+    tile_layout_id = 1;
     layers.clear();
     experts.clear();
 }

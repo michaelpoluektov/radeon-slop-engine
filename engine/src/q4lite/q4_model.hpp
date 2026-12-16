@@ -9,6 +9,7 @@
 #include "ling32_model.hpp"
 #include "q4_gemv.hpp"          // DevMat, ExpertDesc
 #include "q4_hc.hpp"            // STRATA_HALO_Q4 fast dense Q8_1 + v_dot4 launchers
+#include "q4_opt_layout.hpp"    // TILE_16x64_W32_SOA (S8_K_T16) & Cauchy-Schwarz lm_head consumers
 #include "q4_prefill.hpp"       // dense_gemm: the tensor-core path of prefill batches
 #include "q4/storage_io.hpp"
 #include "strata/q4lite/q4_file.hpp"
@@ -109,11 +110,26 @@ inline bool g_halo_dense_q8 = false;
 inline bool g_halo_s6_q8 = false;
 inline bool gemv_dense_can_pre_q8(const DevMat& m, int N) {
     if (!m.p || m.qp || (m.cols & 255) != 0 || N < 1 || N > d_gemv_nmax()) return false;
+    if (m.code == ling32::kCodeS8KT16) return g_halo_dense_q8 && (m.rows & 15) == 0;
     if (m.code == 8) return g_halo_dense_q8 && d_s8f_on() && !(N <= 4 && s8f_skip().count(m.p));
     if (m.code == 4 || m.code == 5 || m.code == 6) return g_halo_s6_q8;
     return false;
 }
 inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    if (m.code == ling32::kCodeS8KT16 && m.p) {
+        if (N <= d_gemv_nmax()) {
+            if (g_halo_dense_q8 && gpu::halo_dense_q8_ready()) {
+                gpu::gemv_s8t16_q8_halo(m.p, m.rows, m.cols, x, N, out, out_stride, s);
+            } else {
+                gpu::gemv_s8t16_f32(m.p, m.rows, m.cols, x, N, out, out_stride, s);
+            }
+            return;
+        }
+        if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
+            gpu::dense_gemm(m.p, m.code, m.rows, m.cols, nullptr, nullptr, x, N, out, out_stride, s)) return;
+        gpu::gemv_s8t16_f32(m.p, m.rows, m.cols, x, N, out, out_stride, s);
+        return;
+    }
     if (!m.p && m.qp && m.ep) {
         if (N <= d_gemv_nmax()) { gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s); return; }
         if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
@@ -138,6 +154,10 @@ inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int o
 // Variant that reuses caller-quantized Q8_1 activations `q8x` across projections sharing the same input `x`.
 inline void gemv_dense_pre_q8(const DevMat& m, const float* x, const ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s) {
     if (q8x && gemv_dense_can_pre_q8(m, N)) {
+        if (m.code == ling32::kCodeS8KT16) {
+            gpu::gemv_s8t16_q8_pre_halo(m.p, m.rows, m.cols, q8x, N, out, out_stride, s);
+            return;
+        }
         if (m.code == 8) {
             gpu::gemv_s8f_q8_pre_halo(m.p, m.rows, m.cols, q8x, N, out, out_stride, s);
             return;
@@ -229,6 +249,17 @@ public:
     const uint8_t* const* d_slab_ptrs = nullptr;
     int min_code = 8;                // smallest code among the experts
     bool has_code[16] = {false};     // which expert codes occur (gu or dn)
+    bool sxd_is_inv = false;         // STRATA_SEC4_FLAG_INV_SXD: expert slab prefix holds fp16(1/S_xd)
+    bool has_2m_aligned_weights = false;  // Section 1 / 4 packed at 2 MiB alignment
+    uint16_t tile_layout_id = 1;     // header.tile_layout_id (1 = row-major, 2 = TILE_16x64_W32_SOA)
+
+    // Optional Section 2 lossless Cauchy-Schwarz lm_head pruning metadata (lm_head_cs_q4_proxy + lm_head_cs_err_norms_fp16)
+    const uint8_t* d_lm_head_cs_proxy = nullptr;
+    const uint16_t* d_lm_head_cs_norms = nullptr;
+    uint32_t lm_head_cs_scales_off = 0;
+    uint32_t lm_head_cs_weights_off = 0;
+    uint64_t lm_head_cs_bytes = 0;
+    bool lm_head_cs_ready() const noexcept { return d_lm_head_cs_proxy != nullptr && d_lm_head_cs_norms != nullptr; }
 
     uint64_t trunk_bytes = 0, expert_bytes = 0;
     double load_seconds = 0;
@@ -243,6 +274,7 @@ private:
     uint8_t* h_embed_buf_ = nullptr;
     uint8_t* h_sec4_ = nullptr;        // pinned host block of the experts that do not fit the card (load_experts)
     uint8_t* ple_seed_buf_ = nullptr;  // STRATA_HALO_Q4: device Q8_0 hot-seed PLE buffer
+    uint8_t* lm_head_cs_buf_ = nullptr; // Sec 2 lossless Cauchy-Schwarz lm_head proxy + FP16 err norms
     int device_ = 0;
     std::vector<void*> packed_bufs_;
     const uint8_t** slab_tab_ = nullptr;
@@ -253,6 +285,7 @@ private:
     bool h_embed_from_pool_ = false;
     bool h_sec4_from_pool_ = false;
     bool ple_seed_from_pool_ = false;
+    bool lm_head_cs_from_pool_ = false;
     bool packed_from_pool_ = false;
     friend struct LoaderImpl;
 };

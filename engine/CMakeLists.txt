@@ -206,6 +206,7 @@ set(Q4_GPU_SOURCES
   src/q4lite/pm_wmma_midbit.cu
   src/q4lite/pm_wmma_s8_bf16.cu
   src/q4lite/pm_gemv_moe.cu
+  src/q4lite/pm_opt_layout.cu
   src/q4lite/q4_moe_host.cu
   src/q4lite/q4_engine.cu
   src/q4lite/q4_mtp.cu
@@ -241,6 +242,17 @@ install(TARGETS qwen4-engine
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
+# --- Offline lossless checkpoint optimizer (when built from full repo checkout) ---
+set(_Q4_TOOLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tools")
+if(EXISTS "${_Q4_TOOLS_DIR}/strata_repack.cpp")
+  add_executable(strata_repack "${_Q4_TOOLS_DIR}/strata_repack.cpp")
+  target_include_directories(strata_repack PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${ZSTD_INCLUDE_DIR}")
+  target_link_libraries(strata_repack PRIVATE "${ZSTD_LIBRARY}" Threads::Threads)
+  install(TARGETS strata_repack
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  )
+endif()
+
 # --- Lean unit tests ---
 include(CTest)
 if(BUILD_TESTING)
@@ -254,6 +266,13 @@ if(BUILD_TESTING)
   target_link_libraries(q4_harness_proto_test PRIVATE q4_pool)
   if(Q4_USE_KFD)
     set_target_properties(q4_harness_proto_test PROPERTIES LINKER_LANGUAGE CXX)
+  endif()
+
+  if(TARGET strata_repack AND EXISTS "${_Q4_TOOLS_DIR}/test_strata_repack.cpp")
+    add_executable(test_strata_repack "${_Q4_TOOLS_DIR}/test_strata_repack.cpp")
+    target_include_directories(test_strata_repack PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(test_strata_repack PRIVATE q4_core)
+    add_test(NAME test_strata_repack COMMAND test_strata_repack $<TARGET_FILE:strata_repack>)
   endif()
 
   add_executable(q4_mem_pool_test tests/q4lite/q4_mem_pool_test.cpp)

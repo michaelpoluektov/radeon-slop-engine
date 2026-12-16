@@ -16,7 +16,9 @@
 
 namespace strata::ling32 {
 
-enum class Fmt : uint8_t { F32, BF16, F16, U16, I32, I8, S4_K, S5_K, S6_K, S8_K, Unknown, S2_K, S3_K };   // S2_K / S3_K: the MTP sidecar only
+enum class Fmt : uint8_t { F32, BF16, F16, U16, I32, I8, S4_K, S5_K, S6_K, S8_K, Unknown, S2_K, S3_K, S8_K_T16 };   // S2_K / S3_K: MTP sidecar; S8_K_T16: TILE_16x64_W32_SOA
+
+constexpr int kCodeS8KT16 = 16;   // Internal DevMat/kernel code for pre-swizzled TILE_16x64_W32_SOA S8_K
 
 inline Fmt fmt_from_string(const std::string& s) {
     if (s == "F32") return Fmt::F32;
@@ -31,9 +33,11 @@ inline Fmt fmt_from_string(const std::string& s) {
     if (s == "S5_K") return Fmt::S5_K;
     if (s == "S6_K") return Fmt::S6_K;
     if (s == "S8_K") return Fmt::S8_K;
+    if (s == "S8_K_T16") return Fmt::S8_K_T16;
     return Fmt::Unknown;
 }
 inline bool fmt_is_sk(Fmt f) { return f == Fmt::S2_K || f == Fmt::S3_K || f == Fmt::S4_K || f == Fmt::S5_K || f == Fmt::S6_K || f == Fmt::S8_K; }
+inline bool fmt_is_s8k_t16(Fmt f) { return f == Fmt::S8_K_T16; }
 inline int fmt_sk_code(Fmt f) { return f == Fmt::S2_K ? 2 : f == Fmt::S3_K ? 3 : f == Fmt::S4_K ? 4 : f == Fmt::S5_K ? 5 : f == Fmt::S6_K ? 6 : f == Fmt::S8_K ? 8 : 0; }
 inline int sk_superblock_bytes(int code) { return code == 2 ? 70 : code == 3 ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : code == 8 ? 262 : 0; }
 

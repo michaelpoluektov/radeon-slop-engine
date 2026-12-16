@@ -155,6 +155,13 @@ public:
     // STRATA_HALO_Q4 only: after a forward() that returned argmax_out, false when a logits row had a non-finite value at the indices the serve loop samples (every 97th, finite_row)
     bool last_argmax_finite() const;
 
+    // Optional lossless Cauchy-Schwarz lm_head pruning controls (active only when Sec 2 proxy + norms are loaded):
+    //   - top_k == 0 (default): CS enabled automatically for N=1 greedy (argmax_out != null, logits == null) only.
+    //   - 1 <= top_k <= 64: also enables lossless CS pruning for N=1 sampled logits (callers with penalties keep 0).
+    //   - d_seed_ids / n_seed: optional device hot-token IDs (e.g. Q4Mtp adaptive vocab) unioned into the exact seed set.
+    void set_lm_head_cs_topk(int top_k);
+    void set_lm_head_cs_seed_ids(const int32_t* d_ids, int n);
+
     // ---- Track 3: Harness slot lifecycle, CoW fork/truncate, xlast head replay, and GDN/KV disk snapshots
     struct KvStats {
         bool paged = false;

@@ -174,7 +174,7 @@ std::wstring wide_path_in(const std::string& path, UINT cp) {
 bool DirectFile::open(const std::string& path, std::string& err) {
     close();
     // #8132: a path that came in through argv is in the system's ANSI code page (the Control starts the engine with a wide command line, Windows hands main() the narrow form, and the trunk
-    // and the other files are opened with the narrow API in that same code page), so a Chinese or other non-ASCII folder name is not UTF-8 and "D:\<mojibake>\..." was not found (error 3).
+    // and the other files are opened with the narrow API in that same code page), so a non-ASCII folder name is not UTF-8 and "D:\<mojibake>\..." was not found (error 3).
     // The path is tried as UTF-8 first (a UTF-8 caller, and every ASCII path, open exactly as before), then, when that file is not there, in the ANSI code page.  A byte string that
     // happens to be valid UTF-8 and also valid ANSI (rare) is found by whichever of the two names a file that exists.
     const std::wstring as_utf8 = wide_path_in(path, CP_UTF8);

@@ -82,7 +82,8 @@ k_quant_wmma_engine(
     int top_k, int I, uint16_t* __restrict__ out_bf16,
     const uint32_t* __restrict__ e8p_tab, const uint32_t* __restrict__ trit_tab,
     // Shared INT8 activation slices
-    const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const float* __restrict__ xs) {
+    const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const float* __restrict__ xs,
+    int sxd_is_inv = 0) {
 #if defined(__GFX11__)
     constexpr int BM = 64;
     constexpr int kWaves = WM * WN;
@@ -365,10 +366,17 @@ k_quant_wmma_engine(
             // 64x128: m_warp=0 holds Gate (32 rows), m_warp=1 holds Up (32 rows)
             const int tr = lane >> 3, c4 = lane & 7;
             const __half* sxd = reinterpret_cast<const __half*>(slab_ptr) + rb_moe * 32;
-            const float inv0 = 1.0f / __half2float(sxd[c4 * 4 + 0]);
-            const float inv1 = 1.0f / __half2float(sxd[c4 * 4 + 1]);
-            const float inv2 = 1.0f / __half2float(sxd[c4 * 4 + 2]);
-            const float inv3 = 1.0f / __half2float(sxd[c4 * 4 + 3]);
+            const float s0 = __half2float(sxd[c4 * 4 + 0]);
+            const float s1 = __half2float(sxd[c4 * 4 + 1]);
+            const float s2 = __half2float(sxd[c4 * 4 + 2]);
+            const float s3 = __half2float(sxd[c4 * 4 + 3]);
+            float inv0 = s0, inv1 = s1, inv2 = s2, inv3 = s3;
+            if (!sxd_is_inv) {
+                inv0 = 1.0f / s0;
+                inv1 = 1.0f / s1;
+                inv2 = 1.0f / s2;
+                inv3 = 1.0f / s3;
+            }
 #pragma unroll
             for (int q = 0; q < kNT; ++q) {
 #pragma unroll
@@ -397,10 +405,17 @@ k_quant_wmma_engine(
             const int tr = lane >> 2, c4 = lane & 3;
             const int gh = m_warp & 1, is_up = m_warp >> 1;
             const __half* sxd = reinterpret_cast<const __half*>(slab_ptr) + rb_moe * 32 + gh * 16;
-            const float inv0 = 1.0f / __half2float(sxd[c4 * 4 + 0]);
-            const float inv1 = 1.0f / __half2float(sxd[c4 * 4 + 1]);
-            const float inv2 = 1.0f / __half2float(sxd[c4 * 4 + 2]);
-            const float inv3 = 1.0f / __half2float(sxd[c4 * 4 + 3]);
+            const float s0 = __half2float(sxd[c4 * 4 + 0]);
+            const float s1 = __half2float(sxd[c4 * 4 + 1]);
+            const float s2 = __half2float(sxd[c4 * 4 + 2]);
+            const float s3 = __half2float(sxd[c4 * 4 + 3]);
+            float inv0 = s0, inv1 = s1, inv2 = s2, inv3 = s3;
+            if (!sxd_is_inv) {
+                inv0 = 1.0f / s0;
+                inv1 = 1.0f / s1;
+                inv2 = 1.0f / s2;
+                inv3 = 1.0f / s3;
+            }
 #pragma unroll
             for (int q = 0; q < kNT; ++q) {
 #pragma unroll
@@ -496,7 +511,7 @@ k_quant_wmma_engine(
     (void)W_dense; (void)rows; (void)K; (void)N; (void)out_f32; (void)out_stride; (void)zstride;
     (void)gx; (void)gy; (void)panel_x; (void)sec4; (void)desc; (void)layer_base; (void)slab_ptrs;
     (void)perm; (void)b_te; (void)b_toff; (void)b_ntiles; (void)slot; (void)top_k; (void)I;
-    (void)out_bf16; (void)e8p_tab; (void)trit_tab; (void)x1; (void)x2; (void)xs;
+    (void)out_bf16; (void)e8p_tab; (void)trit_tab; (void)x1; (void)x2; (void)xs; (void)sxd_is_inv;
 #endif
 }
 
@@ -647,6 +662,249 @@ k_bf16_wmma_gemm_hilo(int M, int N, int K,
     }
 #else
     (void)M; (void)N; (void)K; (void)A; (void)lda; (void)W_bf16; (void)ldw; (void)bias; (void)C; (void)ldc; (void)add;
+#endif
+}
+
+// =================================================================================================
+// 3. Direct-Register TILE_16x64_W32_SOA (S8_K_T16) Dense INT8 WMMA Engine
+//    Eliminates s_A LDS staging (8 KiB saved!) and s_eff LDS staging (512 B saved!):
+//      - Wave32 lanes 0..15 / 16..31 issue direct coalesced global_load_b128 into WMMA A VGPRs
+//        at weights_i8 + (tm * kt + gi) * 1024 + j * 256 + (lane & 15) * 16.
+//      - Pre-multiplied FP16 SoA scales are loaded via warp-uniform 32 B s_load_b128 (0 div255).
+//      - Only s_B[2][BN][4] + s_xs[2][BN] occupy LDS (<= 17.4 KiB even at 64x128 -> 3 CTAs/CU!).
+// =================================================================================================
+template <int BN, int WM, int WN>
+__global__ void __launch_bounds__(WM * WN * 32)
+#if defined(__GFX11__)
+__attribute__((amdgpu_waves_per_eu((BN == 128) ? 8 : ((BN == 32) ? 10 : 8), (BN == 128) ? 8 : 16)))
+#endif
+k_quant_wmma_s8t16_engine(
+    const uint8_t* __restrict__ W_dense, int rows, int K, int N,
+    float* __restrict__ out_f32, int out_stride, size_t zstride, int gx, int gy, int panel_x,
+    const int8_t* __restrict__ x1, const float* __restrict__ xs) {
+#if defined(__GFX11__)
+    constexpr int BM = 64;
+    constexpr int kWaves = WM * WN;
+    constexpr int kThreads = kWaves * 32;
+    constexpr int kWarpM = BM / WM;        // 16 or 32
+    constexpr int kWarpN = BN / WN;        // 16 or 32
+    constexpr int kMT = kWarpM / 16;       // 1 or 2
+    constexpr int kNT = kWarpN / 16;       // 1 or 2
+    constexpr int kBPasses = (BN * 4 + kThreads - 1) / kThreads; // 1 (BN<=64) or 2 (BN=128)
+    constexpr int kOutCols = kWarpM + 4;   // 20 or 36
+
+    static_assert(BM == 64 && (BN == 16 || BN == 32 || BN == 64 || BN == 128), "Unsupported S8K_T16 WMMA tile BN");
+
+    // ZERO s_A and ZERO s_eff in LDS! Only double-buffered B + xs (<= 17.4 KiB at 64x128).
+    __shared__ __align__(16) union {
+        struct {
+            uint4 s_B[2][BN][4];
+            float s_xs[2][BN];
+        } k;
+        float s_out[kWaves][16][kOutCols];
+    } smem;
+
+    static_assert(sizeof(smem) <= 24576, "QuantWmmaEngine S8K_T16: LDS exceeded 24 KiB");
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int m_warp = warp / WN;
+    const int n_warp = warp % WN;
+    const int l16 = lane & 15;
+    const int r0_base = lane >> 4;
+
+    const int tid_xy = static_cast<int>(blockIdx.x);
+    int bx, by;
+    if (panel_x > 0) {
+        const int p_tiles = panel_x * gy;
+        const int panel = tid_xy / p_tiles;
+        const int rem = tid_xy - panel * p_tiles;
+        const int bx0 = panel * panel_x;
+        const int cur_px = min(panel_x, gx - bx0);
+        by = rem / cur_px;
+        bx = bx0 + (rem - by * cur_px);
+    } else {
+        by = tid_xy / gx;
+        bx = tid_xy - by * gx;
+    }
+    const int row0_blk = bx * BM;
+    const int tok0_blk = by * BN;
+    const int nt_blk = min(BN, N - tok0_blk);
+    if (nt_blk <= 0) return;
+
+    const int m_tiles = rows >> 4;
+    const int nsb = K >> 8;
+    const int kt = K >> 6;
+    const int g0 = static_cast<int>(blockIdx.z) * (nsb / static_cast<int>(gridDim.z)) * 4;
+    const int g1 = g0 + (nsb / static_cast<int>(gridDim.z)) * 4;
+
+    const size_t scales_bytes = static_cast<size_t>(rows) * static_cast<size_t>(kt) * sizeof(uint16_t);
+    const size_t weights_off = (scales_bytes + 127u) & ~size_t(127u);
+    const uint16_t* scales_u16 = reinterpret_cast<const uint16_t*>(W_dense);
+    const uint8_t* weights_i8 = W_dense + weights_off;
+
+    const int tm_base = (row0_blk + m_warp * kWarpM) >> 4;
+    int tm_idx[kMT];
+#pragma unroll
+    for (int m = 0; m < kMT; ++m) tm_idx[m] = min(tm_base + m, m_tiles - 1);
+
+    // Cooperative B loader coordinates
+    const int b_r0 = tid >> 2;
+    const int b_r1 = b_r0 + (kThreads / 4);
+    const int b_c = tid & 3;
+    const bool b_valid0 = (b_r0 < BN);
+    const int src_tok0 = tok0_blk + min(b_r0, nt_blk - 1);
+    const size_t b_ro0 = static_cast<size_t>(src_tok0) * K + static_cast<size_t>(b_c) * 16;
+    const int src_tok1 = (kBPasses == 2) ? (tok0_blk + min(b_r1, nt_blk - 1)) : 0;
+    const size_t b_ro1 = (kBPasses == 2) ? (static_cast<size_t>(src_tok1) * K + static_cast<size_t>(b_c) * 16) : 0;
+    const int xs_src_tok = (tid < BN) ? (tok0_blk + min(tid, nt_blk - 1)) : 0;
+    const size_t xs_ro = static_cast<size_t>(xs_src_tok) * kt;
+    const bool xs_ok = (tid < nt_blk);
+
+    uint4 rb0{}, rb1{};
+    float r_xs = 0.0f;
+
+    auto fetch_b = [&](int gi) {
+        const size_t goff = static_cast<size_t>(gi) * 64;
+        if (b_valid0) rb0 = *reinterpret_cast<const uint4*>(x1 + b_ro0 + goff);
+        if constexpr (kBPasses == 2) rb1 = *reinterpret_cast<const uint4*>(x1 + b_ro1 + goff);
+        if (tid < BN) r_xs = xs_ok ? xs[xs_ro + gi] : 0.0f;
+    };
+
+    auto store_b = [&](int buf) {
+        if (b_valid0) smem.k.s_B[buf][b_r0][b_c ^ ((b_r0 >> 1) & 3)] = rb0;
+        if constexpr (kBPasses == 2) smem.k.s_B[buf][b_r1][b_c ^ ((b_r1 >> 1) & 3)] = rb1;
+        if (tid < BN) smem.k.s_xs[buf][tid] = r_xs;
+    };
+
+    fetch_b(g0);
+    store_b(0);
+    __syncthreads();
+
+    float tot[kMT][kNT][8];
+#pragma unroll
+    for (int m = 0; m < kMT; ++m)
+#pragma unroll
+        for (int n = 0; n < kNT; ++n)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) tot[m][n][i] = 0.0f;
+
+    const int bt_base = n_warp * kWarpN + l16;
+    const size_t l16_off = static_cast<size_t>(l16) * 16;
+
+    int buf = 0;
+#pragma unroll 1
+    for (int gi = g0; gi < g1; ++gi) {
+        const int ngi = gi + 1;
+        if (ngi < g1) fetch_b(ngi);
+
+        iacc_t acc[kMT][kNT];
+#pragma unroll
+        for (int m = 0; m < kMT; ++m)
+#pragma unroll
+            for (int n = 0; n < kNT; ++n) acc[m][n] = iacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+
+        const uint8_t* a_tile[kMT];
+#pragma unroll
+        for (int m = 0; m < kMT; ++m) {
+            a_tile[m] = weights_i8 + (static_cast<size_t>(tm_idx[m]) * kt + gi) * 1024 + l16_off;
+        }
+
+#pragma unroll 1
+        for (int j = 0; j < 4; ++j) {
+            iu8frag_t af[kMT];
+            iu8frag_t bf[kNT];
+#pragma unroll
+            for (int m = 0; m < kMT; ++m) {
+                // Direct coalesced global_load_b128 into Wave32 WMMA A-fragment VGPRs (0 LDS round-trip!)
+                const uint4 au = *reinterpret_cast<const uint4*>(a_tile[m] + static_cast<size_t>(j) * 256);
+                af[m] = u4_to_frag(au, 0);
+            }
+#pragma unroll
+            for (int n = 0; n < kNT; ++n) {
+                const int c = bt_base + n * 16;
+                bf[n] = u4_to_frag(smem.k.s_B[buf][c][j ^ ((c >> 1) & 3)], 0);
+            }
+#pragma unroll
+            for (int n = 0; n < kNT; ++n)
+#pragma unroll
+                for (int m = 0; m < kMT; ++m) acc[m][n] = wmma_i32_i8(af[m], bf[n], acc[m][n]);
+        }
+
+        float isq[kNT];
+#pragma unroll
+        for (int n = 0; n < kNT; ++n) isq[n] = smem.k.s_xs[buf][bt_base + n * 16];
+
+#pragma unroll
+        for (int m = 0; m < kMT; ++m) {
+            // Warp-uniform 32B SoA fp16 scales load (zero LDS, zero div255!)
+            const uint4* sc4 = reinterpret_cast<const uint4*>(scales_u16 + (static_cast<size_t>(tm_idx[m]) * kt + gi) * 16);
+            const uint4 sc_lo = sc4[0];
+            const uint4 sc_hi = sc4[1];
+            const uint32_t sc_pairs[8] = {sc_lo.x, sc_lo.y, sc_lo.z, sc_lo.w, sc_hi.x, sc_hi.y, sc_hi.z, sc_hi.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint16_t h16 = static_cast<uint16_t>(r0_base ? (sc_pairs[i] >> 16) : (sc_pairs[i] & 0xFFFFu));
+                const float e = __half2float(__ushort_as_half(h16));
+#pragma unroll
+                for (int n = 0; n < kNT; ++n) {
+                    tot[m][n][i] = fmaf(e * isq[n], static_cast<float>(acc[m][n][i]), tot[m][n][i]);
+                }
+            }
+        }
+
+        if (ngi < g1) {
+            const int nxt = buf ^ 1;
+            store_b(nxt);
+            __syncthreads();
+            buf = nxt;
+        }
+    }
+
+    // ---- Coalesced FP32 epilogue (identical to k_quant_wmma_engine dense path) ----
+    __syncthreads();
+    const int row0_w = row0_blk + m_warp * kWarpM;
+    if (row0_w < rows) {
+        out_f32 += static_cast<size_t>(blockIdx.z) * zstride;
+        constexpr int kC4Shift = (kWarpM == 32) ? 3 : 2;
+        constexpr int kC4Mask = (kWarpM == 32) ? 7 : 3;
+        constexpr int kPasses = (kWarpM == 32) ? 4 : 2;
+        const int tr = lane >> kC4Shift;
+        const int c4 = lane & kC4Mask;
+        const int r_out = row0_w + c4 * 4;
+        const bool vec4_ok = ((out_stride & 3) == 0) && (r_out + 4 <= rows);
+#pragma unroll
+        for (int q = 0; q < kNT; ++q) {
+#pragma unroll
+            for (int m = 0; m < kMT; ++m)
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    smem.s_out[warp][l16][m * 16 + 2 * i + r0_base] = tot[m][q][i];
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#pragma unroll
+            for (int pass = 0; pass < kPasses; ++pass) {
+                const int lt = pass * (16 / kPasses) + tr;
+                const int tk = tok0_blk + n_warp * kWarpN + q * 16 + lt;
+                if (tk < N) {
+                    const float4 v = *reinterpret_cast<const float4*>(&smem.s_out[warp][lt][c4 * 4]);
+                    if (vec4_ok) {
+                        *reinterpret_cast<float4*>(out_f32 + static_cast<size_t>(tk) * out_stride + r_out) = v;
+                    } else {
+                        float* dst = out_f32 + static_cast<size_t>(tk) * out_stride + r_out;
+                        if (r_out < rows) dst[0] = v.x;
+                        if (r_out + 1 < rows) dst[1] = v.y;
+                        if (r_out + 2 < rows) dst[2] = v.z;
+                        if (r_out + 3 < rows) dst[3] = v.w;
+                    }
+                }
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        }
+    }
+#else
+    (void)W_dense; (void)rows; (void)K; (void)N; (void)out_f32; (void)out_stride; (void)zstride;
+    (void)gx; (void)gy; (void)panel_x; (void)x1; (void)xs;
 #endif
 }
 

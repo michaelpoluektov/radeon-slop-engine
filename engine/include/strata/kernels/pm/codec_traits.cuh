@@ -33,9 +33,12 @@ struct CodecTraits {
     static constexpr double kBytesPerWeight = static_cast<double>(kSbBytes) / 256.0;
 };
 
+constexpr int kCodeS8KT16 = 16;  // Pre-swizzled TILE_16x64_W32_SOA S8_K (fp16 SoA eff_scale + 16x64 int8 tiles)
+
 constexpr int sb_bytes_rt(int code) {
     return code == 1 ? 58 : code == 2 ? 70 : code == 3 ? 102 : code == 4 ? 134 :
-           code == 5 ? 166 : code == 6 ? 198 : code == 7 ? 70 : code == 8 ? 262 : 0;
+           code == 5 ? 166 : code == 6 ? 198 : code == 7 ? 70 : code == 8 ? 262 :
+           code == kCodeS8KT16 ? 264 : 0;
 }
 
 constexpr double codec_bpw_rt(int code) {

@@ -85,6 +85,25 @@ bool Q4File::read_float(const TensorInfo& t, int section, std::vector<float>& ou
         quant::sk::dequant_sk_row(raw.data(), static_cast<quant::sk::SkCode>(code), out.data(), n);
         return true;
     }
+    case Fmt::S8_K_T16: {
+        if (t.shape.size() != 2 || t.shape[0] <= 0 || t.shape[1] <= 0) { err = t.name + ": S8_K_T16 invalid shape"; return false; }
+        const uint32_t M = static_cast<uint32_t>(t.shape[0]);
+        const uint32_t K = static_cast<uint32_t>(t.shape[1]);
+        const auto info = artifact::opt_tile_layout_info(artifact::OptCodecTag::S8K_T16x64, M, K);
+        if (info.total_bytes == 0 || raw.size() != info.total_bytes) { err = t.name + ": S8_K_T16 byte count"; return false; }
+        const uint16_t* scales = reinterpret_cast<const uint16_t*>(raw.data() + info.scales_offset);
+        const int8_t* weights = reinterpret_cast<const int8_t*>(raw.data() + info.weights_offset);
+        for (uint32_t m = 0; m < M; ++m) {
+            float* dst = out.data() + static_cast<size_t>(m) * K;
+            for (uint32_t k = 0; k < K; k += 64u) {
+                const float eff = artifact::opt_fp16_to_fp32(scales[artifact::opt_s8k_tile_scale_index(m, k, K)]);
+                for (uint32_t j = 0; j < 64u; ++j) {
+                    dst[k + j] = static_cast<float>(weights[artifact::opt_s8k_tile_weight_offset(m, k + j, K)]) * eff;
+                }
+            }
+        }
+        return true;
+    }
     default:
         err = t.name + ": not a float tensor (" + t.fmt_str + ")";
         return false;

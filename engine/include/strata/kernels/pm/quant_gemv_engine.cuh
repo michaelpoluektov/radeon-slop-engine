@@ -435,7 +435,8 @@ k_moe_dot4_engine(const uint8_t* __restrict__ sec4, const ExpertDescT* __restric
                   int gx, int top_k, int rows, int K, int I,
                   const int8_t* __restrict__ x1, const float* __restrict__ xs,
                   uint16_t* __restrict__ out_b,
-                  const uint32_t* __restrict__ e8p_tab, const uint32_t* __restrict__ trit_tab) {
+                  const uint32_t* __restrict__ e8p_tab, const uint32_t* __restrict__ trit_tab,
+                  int sxd_is_inv = 0) {
     const int ntiles = b_ntiles[slot];
     const int total_work = ntiles * gx;
     if (static_cast<int>(blockIdx.x) >= total_work) return;
@@ -525,7 +526,11 @@ k_moe_dot4_engine(const uint8_t* __restrict__ sec4, const ExpertDescT* __restric
                                 u_acc[t] = fmaf(eu * isq, static_cast<float>(iu), u_acc[t]);
                             }
                         }
-                        const float inv_sxd = (lane == 0) ? (1.0f / __half2float(sxd[ch])) : 0.0f;
+                        float inv_sxd = 0.0f;
+                        if (lane == 0) {
+                            const float sv = __half2float(sxd[ch]);
+                            inv_sxd = sxd_is_inv ? sv : (1.0f / sv);
+                        }
 #pragma unroll
                         for (int t = 0; t < 4; ++t) {
                             if (t >= nt) break;
@@ -596,6 +601,367 @@ k_moe_dot4_engine(const uint8_t* __restrict__ sec4, const ExpertDescT* __restric
                 }
             }
         }
+    }
+}
+
+// =================================================================================================
+// 6. TILE_16x64_W32_SOA (format "S8_K_T16", code 16) Layout Policy for QuantGemvEngine
+//    Layout (opt_layout.hpp):
+//      - Region 0 (offset 0):  uint16_t scales[M/16][K/64][16] (pre-multiplied fp16 eff_scale, 0 div255)
+//      - Region 1 (128B aln):  int8_t   weights[M/16][K/64][4][16][16] (1024 B / 16x64 tile)
+//    Wave32 mapping: lane = (half << 4) | r (r in 0..15, half in 0..1) -> ONE 512 B coalesced
+//    global_load_b128 reads 2 sub-tiles x 16 rows with zero 6B headers, zero div255, and 1-shuffle
+//    reduction (__shfl_xor_sync(..., 16)) -> 64 B coalesced output stores!
+// =================================================================================================
+__host__ __device__ __forceinline__ size_t s8k_t16_weights_offset(int rows, int K) {
+    const size_t scales_bytes = static_cast<size_t>(rows) * static_cast<size_t>(K >> 6) * sizeof(uint16_t);
+    return (scales_bytes + 127u) & ~size_t(127u);
+}
+
+template <int WPR_K, int NT_TILE, bool NT_LOAD>
+__global__ void __launch_bounds__(128)
+k_gemv_s8t16_q8_engine(const uint8_t* __restrict__ W, int rows, int total_rows, int K,
+                       const Q8Block64* __restrict__ xq, int N,
+                       float* __restrict__ out, int out_stride) {
+    static_assert(WPR_K == 1 || WPR_K == 4, "WPR_K must be 1 or 4");
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = lane & 15;
+    const int half = lane >> 4;
+    const int m_tiles = rows >> 4;
+    const int tm = (WPR_K == 1) ? (static_cast<int>(blockIdx.x) * 4 + warp) : static_cast<int>(blockIdx.x);
+    const int part = (WPR_K == 1) ? 0 : warp;
+    const int t0 = static_cast<int>(blockIdx.y) * NT_TILE;
+    const int nt = min(NT_TILE, N - t0);
+    if (nt <= 0) return;
+
+    const int kt = K >> 6;
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(W);
+    const uint8_t* weights = W + s8k_t16_weights_offset(total_rows, K);
+
+    float acc[NT_TILE];
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) acc[t] = 0.0f;
+
+    if (tm < m_tiles) {
+#pragma unroll 1
+        for (int tk = part; tk < kt; tk += WPR_K) {
+            const size_t tidx = static_cast<size_t>(tm) * kt + tk;
+            const float eff = __half2float(__ushort_as_half(
+                ld_u16_a2<NT_LOAD>(reinterpret_cast<const uint8_t*>(scales + tidx * 16 + r))));
+            const uint8_t* tile = weights + tidx * 1024;
+            const uint4 w0 = ld_u4<NT_LOAD>(reinterpret_cast<const uint4*>(tile + static_cast<size_t>(half) * 256 + r * 16));
+            const uint4 w1 = ld_u4<NT_LOAD>(reinterpret_cast<const uint4*>(tile + static_cast<size_t>(2 + half) * 256 + r * 16));
+#pragma unroll
+            for (int t = 0; t < NT_TILE; ++t) {
+                if (NT_TILE > 1 && t >= nt) break;
+                const Q8Block64& xb = xq[static_cast<size_t>(t0 + t) * kt + tk];
+                const int2* xp0 = reinterpret_cast<const int2*>(xb.qs + half * 16);
+                const int2* xp1 = reinterpret_cast<const int2*>(xb.qs + 32 + half * 16);
+                const int2 xa = xp0[0], xb0 = xp0[1];
+                const int2 xc = xp1[0], xd0 = xp1[1];
+                int isum = dp4a_i8(static_cast<int>(w0.x), xa.x, 0);
+                isum = dp4a_i8(static_cast<int>(w0.y), xa.y, isum);
+                isum = dp4a_i8(static_cast<int>(w0.z), xb0.x, isum);
+                isum = dp4a_i8(static_cast<int>(w0.w), xb0.y, isum);
+                isum = dp4a_i8(static_cast<int>(w1.x), xc.x, isum);
+                isum = dp4a_i8(static_cast<int>(w1.y), xc.y, isum);
+                isum = dp4a_i8(static_cast<int>(w1.z), xd0.x, isum);
+                isum = dp4a_i8(static_cast<int>(w1.w), xd0.y, isum);
+                acc[t] = fmaf(eff * xb.d, static_cast<float>(isum), acc[t]);
+            }
+        }
+    }
+
+    if constexpr (WPR_K == 1) {
+        if (tm < m_tiles) {
+            const int row = tm * 16 + r;
+#pragma unroll
+            for (int t = 0; t < NT_TILE; ++t) {
+                if (NT_TILE > 1 && t >= nt) break;
+                const float s = acc[t] + __shfl_xor_sync(kFullMask, acc[t], 16);
+                if (half == 0) out[static_cast<size_t>(t0 + t) * out_stride + row] = s;
+            }
+        }
+    } else {
+        __shared__ float part_sum[4][16][NT_TILE];
+#pragma unroll
+        for (int t = 0; t < NT_TILE; ++t) {
+            if (NT_TILE > 1 && t >= nt) break;
+            const float s = acc[t] + __shfl_xor_sync(kFullMask, acc[t], 16);
+            if (half == 0) part_sum[warp][r][t] = s;
+        }
+        __syncthreads();
+        if (warp == 0 && half == 0 && tm < m_tiles) {
+            const int row = tm * 16 + r;
+#pragma unroll
+            for (int t = 0; t < NT_TILE; ++t) {
+                if (NT_TILE > 1 && t >= nt) break;
+                const float v = ((part_sum[0][r][t] + part_sum[1][r][t]) + part_sum[2][r][t]) + part_sum[3][r][t];
+                out[static_cast<size_t>(t0 + t) * out_stride + row] = v;
+            }
+        }
+    }
+}
+
+// Sparse row-indexed S8_K_T16 Q8_1 v_dot4 GEMV (for adaptive draft vocab & sparse head rows).
+template <int NT_TILE, bool NT_LOAD>
+__global__ void __launch_bounds__(128)
+k_gemv_s8t16_q8_idx_engine(const uint8_t* __restrict__ W, const int32_t* __restrict__ row_ids,
+                           int rows, int total_rows, int K, const Q8Block64* __restrict__ xq, int N,
+                           float* __restrict__ out, int out_stride) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int t0 = static_cast<int>(blockIdx.y) * NT_TILE;
+    const int nt = min(NT_TILE, N - t0);
+    if (row >= rows || nt <= 0) return;
+
+    const int src_row = row_ids[row];
+    const int tm = src_row >> 4;
+    const int r = src_row & 15;
+    const int nsb = K >> 8;
+    const int kt = K >> 6;
+    const int g = lane >> 3;        // 0..3 k-tile within 256-block
+    const int s = (lane >> 1) & 3;  // 0..3 16x16 sub-tile
+    const int h8 = lane & 1;        // 0..1 8-byte half within sub-tile row
+
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(W);
+    const uint8_t* weights = W + s8k_t16_weights_offset(total_rows, K);
+
+    float acc[NT_TILE];
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) acc[t] = 0.0f;
+
+#pragma unroll 1
+    for (int sb = 0; sb < nsb; ++sb) {
+        const int tk = sb * 4 + g;
+        const size_t tidx = static_cast<size_t>(tm) * kt + tk;
+        const float eff = __half2float(__ushort_as_half(
+            ld_u16_a2<NT_LOAD>(reinterpret_cast<const uint8_t*>(scales + tidx * 16 + r))));
+        const uint2 w01 = ld_u2<NT_LOAD>(reinterpret_cast<const uint2*>(
+            weights + tidx * 1024 + static_cast<size_t>(s) * 256 + r * 16 + h8 * 8));
+        const int qs_off = s * 16 + h8 * 8;
+#pragma unroll
+        for (int t = 0; t < NT_TILE; ++t) {
+            if (NT_TILE > 1 && t >= nt) break;
+            const Q8Block64& xb = xq[static_cast<size_t>(t0 + t) * kt + tk];
+            const int2 x01 = *reinterpret_cast<const int2*>(xb.qs + qs_off);
+            int isum = dp4a_i8(static_cast<int>(w01.x), x01.x, 0);
+            isum = dp4a_i8(static_cast<int>(w01.y), x01.y, isum);
+            acc[t] = fmaf(eff * xb.d, static_cast<float>(isum), acc[t]);
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) {
+        if (NT_TILE > 1 && t >= nt) break;
+        const float v = warp_sum_dpp(acc[t]);
+        if (lane == 0) out[static_cast<size_t>(t0 + t) * out_stride + row] = v;
+    }
+}
+
+// 1-slice INT8 (x1, xs) v_dot4 GEMV for S8_K_T16 dense crossover & non-pow2 WMMA tails.
+template <int NT_TILE, bool NT_LOAD>
+__global__ void __launch_bounds__(128)
+k_gemv_s8t16_i8_engine(const uint8_t* __restrict__ W, int rows, int K,
+                       const int8_t* __restrict__ x1, const float* __restrict__ xs, int N,
+                       float* __restrict__ out, int out_stride) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = lane & 15;
+    const int half = lane >> 4;
+    const int m_tiles = rows >> 4;
+    const int tm = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int t0 = static_cast<int>(blockIdx.y) * NT_TILE;
+    const int nt = min(NT_TILE, N - t0);
+    if (tm >= m_tiles || nt <= 0) return;
+
+    const int kt = K >> 6;
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(W);
+    const uint8_t* weights = W + s8k_t16_weights_offset(rows, K);
+
+    float acc[NT_TILE];
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) acc[t] = 0.0f;
+
+#pragma unroll 1
+    for (int tk = 0; tk < kt; ++tk) {
+        const size_t tidx = static_cast<size_t>(tm) * kt + tk;
+        const float eff = __half2float(__ushort_as_half(
+            ld_u16_a2<NT_LOAD>(reinterpret_cast<const uint8_t*>(scales + tidx * 16 + r))));
+        const uint8_t* tile = weights + tidx * 1024;
+        const uint4 w0 = ld_u4<NT_LOAD>(reinterpret_cast<const uint4*>(tile + static_cast<size_t>(half) * 256 + r * 16));
+        const uint4 w1 = ld_u4<NT_LOAD>(reinterpret_cast<const uint4*>(tile + static_cast<size_t>(2 + half) * 256 + r * 16));
+        const size_t xoff0 = static_cast<size_t>(tk) * 64 + static_cast<size_t>(half) * 16;
+        const size_t xoff1 = xoff0 + 32;
+#pragma unroll
+        for (int t = 0; t < NT_TILE; ++t) {
+            if (NT_TILE > 1 && t >= nt) break;
+            const size_t tki = static_cast<size_t>(t0 + t);
+            const uint4 xv0 = *reinterpret_cast<const uint4*>(x1 + tki * K + xoff0);
+            const uint4 xv1 = *reinterpret_cast<const uint4*>(x1 + tki * K + xoff1);
+            const float isq = xs[tki * kt + tk];
+            int isum = dp4a_i8(static_cast<int>(w0.x), static_cast<int>(xv0.x), 0);
+            isum = dp4a_i8(static_cast<int>(w0.y), static_cast<int>(xv0.y), isum);
+            isum = dp4a_i8(static_cast<int>(w0.z), static_cast<int>(xv0.z), isum);
+            isum = dp4a_i8(static_cast<int>(w0.w), static_cast<int>(xv0.w), isum);
+            isum = dp4a_i8(static_cast<int>(w1.x), static_cast<int>(xv1.x), isum);
+            isum = dp4a_i8(static_cast<int>(w1.y), static_cast<int>(xv1.y), isum);
+            isum = dp4a_i8(static_cast<int>(w1.z), static_cast<int>(xv1.z), isum);
+            isum = dp4a_i8(static_cast<int>(w1.w), static_cast<int>(xv1.w), isum);
+            acc[t] = fmaf(eff * isq, static_cast<float>(isum), acc[t]);
+        }
+    }
+
+    const int row = tm * 16 + r;
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) {
+        if (NT_TILE > 1 && t >= nt) break;
+        const float s = acc[t] + __shfl_xor_sync(kFullMask, acc[t], 16);
+        if (half == 0) out[static_cast<size_t>(t0 + t) * out_stride + row] = s;
+    }
+}
+
+// Exact FP32-activation S8_K_T16 GEMV (reference / fallback / non-Q8 path).
+template <int NT_TILE, bool NT_LOAD>
+__global__ void __launch_bounds__(128)
+k_gemv_s8t16_f32_engine(const uint8_t* __restrict__ W, int rows, int total_rows, int K,
+                        const float* __restrict__ x, int N,
+                        float* __restrict__ out, int out_stride) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = lane & 15;
+    const int half = lane >> 4;
+    const int m_tiles = rows >> 4;
+    const int tm = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int t0 = static_cast<int>(blockIdx.y) * NT_TILE;
+    const int nt = min(NT_TILE, N - t0);
+    if (tm >= m_tiles || nt <= 0) return;
+
+    const int kt = K >> 6;
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(W);
+    const uint8_t* weights = W + s8k_t16_weights_offset(total_rows, K);
+
+    float acc[NT_TILE];
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) acc[t] = 0.0f;
+
+    auto dot16 = [](const uint4& w, const float* xp) -> float {
+        float s = 0.0f;
+#pragma unroll 1
+        for (int j = 0; j < 4; ++j) {
+            const float4 xv = *reinterpret_cast<const float4*>(xp + j * 4);
+            const uint32_t u = (j == 0) ? w.x : ((j == 1) ? w.y : ((j == 2) ? w.z : w.w));
+            s = fmaf(static_cast<float>(static_cast<int8_t>(u & 0xFFu)), xv.x, s);
+            s = fmaf(static_cast<float>(static_cast<int8_t>((u >> 8) & 0xFFu)), xv.y, s);
+            s = fmaf(static_cast<float>(static_cast<int8_t>((u >> 16) & 0xFFu)), xv.z, s);
+            s = fmaf(static_cast<float>(static_cast<int8_t>((u >> 24) & 0xFFu)), xv.w, s);
+        }
+        return s;
+    };
+
+#pragma unroll 1
+    for (int tk = 0; tk < kt; ++tk) {
+        const size_t tidx = static_cast<size_t>(tm) * kt + tk;
+        const float eff = __half2float(__ushort_as_half(
+            ld_u16_a2<NT_LOAD>(reinterpret_cast<const uint8_t*>(scales + tidx * 16 + r))));
+        const uint8_t* tile = weights + tidx * 1024;
+        const uint4 w0 = ld_u4<NT_LOAD>(reinterpret_cast<const uint4*>(tile + static_cast<size_t>(half) * 256 + r * 16));
+        const uint4 w1 = ld_u4<NT_LOAD>(reinterpret_cast<const uint4*>(tile + static_cast<size_t>(2 + half) * 256 + r * 16));
+        const size_t xoff0 = static_cast<size_t>(tk) * 64 + static_cast<size_t>(half) * 16;
+#pragma unroll
+        for (int t = 0; t < NT_TILE; ++t) {
+            if (NT_TILE > 1 && t >= nt) break;
+            const float* xp = x + static_cast<size_t>(t0 + t) * K + xoff0;
+            acc[t] = fmaf(eff, dot16(w0, xp) + dot16(w1, xp + 32), acc[t]);
+        }
+    }
+
+    const int row = tm * 16 + r;
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) {
+        if (NT_TILE > 1 && t >= nt) break;
+        const float s = acc[t] + __shfl_xor_sync(kFullMask, acc[t], 16);
+        if (half == 0) out[static_cast<size_t>(t0 + t) * out_stride + row] = s;
+    }
+}
+
+// Fused Gate+Up SwiGLU S8_K_T16 Q8_1 v_dot4 GEMV (shared expert).
+template <int NT_TILE, bool NT_LOAD>
+__global__ void __launch_bounds__(128)
+k_gemv2_swiglu_s8t16_q8_engine(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu,
+                               int rows, int K, const Q8Block64* __restrict__ xq, int N,
+                               float* __restrict__ out, int out_stride) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = lane & 15;
+    const int half = lane >> 4;
+    const int m_tiles = rows >> 4;
+    const int tm = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int t0 = static_cast<int>(blockIdx.y) * NT_TILE;
+    const int nt = min(NT_TILE, N - t0);
+    if (tm >= m_tiles || nt <= 0) return;
+
+    const int kt = K >> 6;
+    const size_t woff = s8k_t16_weights_offset(rows, K);
+    const uint16_t* sc_g = reinterpret_cast<const uint16_t*>(Wg);
+    const uint16_t* sc_u = reinterpret_cast<const uint16_t*>(Wu);
+    const uint8_t* wt_g = Wg + woff;
+    const uint8_t* wt_u = Wu + woff;
+
+    float ag[NT_TILE], au[NT_TILE];
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
+
+#pragma unroll 1
+    for (int tk = 0; tk < kt; ++tk) {
+        const size_t tidx = static_cast<size_t>(tm) * kt + tk;
+        const float eg = __half2float(__ushort_as_half(ld_u16_a2<NT_LOAD>(reinterpret_cast<const uint8_t*>(sc_g + tidx * 16 + r))));
+        const float eu = __half2float(__ushort_as_half(ld_u16_a2<NT_LOAD>(reinterpret_cast<const uint8_t*>(sc_u + tidx * 16 + r))));
+        const uint8_t* tg = wt_g + tidx * 1024;
+        const uint8_t* tu = wt_u + tidx * 1024;
+        const uint4 wg0 = ld_u4<NT_LOAD>(reinterpret_cast<const uint4*>(tg + static_cast<size_t>(half) * 256 + r * 16));
+        const uint4 wg1 = ld_u4<NT_LOAD>(reinterpret_cast<const uint4*>(tg + static_cast<size_t>(2 + half) * 256 + r * 16));
+        const uint4 wu0 = ld_u4<NT_LOAD>(reinterpret_cast<const uint4*>(tu + static_cast<size_t>(half) * 256 + r * 16));
+        const uint4 wu1 = ld_u4<NT_LOAD>(reinterpret_cast<const uint4*>(tu + static_cast<size_t>(2 + half) * 256 + r * 16));
+#pragma unroll
+        for (int t = 0; t < NT_TILE; ++t) {
+            if (NT_TILE > 1 && t >= nt) break;
+            const Q8Block64& xb = xq[static_cast<size_t>(t0 + t) * kt + tk];
+            const int2* xp0 = reinterpret_cast<const int2*>(xb.qs + half * 16);
+            const int2* xp1 = reinterpret_cast<const int2*>(xb.qs + 32 + half * 16);
+            const int2 xa = xp0[0], xb0 = xp0[1];
+            const int2 xc = xp1[0], xd0 = xp1[1];
+            const float xd = xb.d;
+            int ig = dp4a_i8(static_cast<int>(wg0.x), xa.x, 0);
+            ig = dp4a_i8(static_cast<int>(wg0.y), xa.y, ig);
+            ig = dp4a_i8(static_cast<int>(wg0.z), xb0.x, ig);
+            ig = dp4a_i8(static_cast<int>(wg0.w), xb0.y, ig);
+            ig = dp4a_i8(static_cast<int>(wg1.x), xc.x, ig);
+            ig = dp4a_i8(static_cast<int>(wg1.y), xc.y, ig);
+            ig = dp4a_i8(static_cast<int>(wg1.z), xd0.x, ig);
+            ig = dp4a_i8(static_cast<int>(wg1.w), xd0.y, ig);
+            int iu = dp4a_i8(static_cast<int>(wu0.x), xa.x, 0);
+            iu = dp4a_i8(static_cast<int>(wu0.y), xa.y, iu);
+            iu = dp4a_i8(static_cast<int>(wu0.z), xb0.x, iu);
+            iu = dp4a_i8(static_cast<int>(wu0.w), xb0.y, iu);
+            iu = dp4a_i8(static_cast<int>(wu1.x), xc.x, iu);
+            iu = dp4a_i8(static_cast<int>(wu1.y), xc.y, iu);
+            iu = dp4a_i8(static_cast<int>(wu1.z), xd0.x, iu);
+            iu = dp4a_i8(static_cast<int>(wu1.w), xd0.y, iu);
+            ag[t] = fmaf(eg * xd, static_cast<float>(ig), ag[t]);
+            au[t] = fmaf(eu * xd, static_cast<float>(iu), au[t]);
+        }
+    }
+
+    const int row = tm * 16 + r;
+#pragma unroll
+    for (int t = 0; t < NT_TILE; ++t) {
+        if (NT_TILE > 1 && t >= nt) break;
+        const float sg = ag[t] + __shfl_xor_sync(kFullMask, ag[t], 16);
+        const float su = au[t] + __shfl_xor_sync(kFullMask, au[t], 16);
+        if (half == 0) out[static_cast<size_t>(t0 + t) * out_stride + row] = pm_silu_fast(sg) * su;
     }
 }
 

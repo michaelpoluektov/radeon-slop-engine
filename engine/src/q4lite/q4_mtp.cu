@@ -1652,17 +1652,31 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
             gemv_dense(screen, xlast, 1, lg, screen_rows, s);
             gpu::argmax_rows_q4(lg, 1, screen_rows, d_screen_idx, 2048, s);
             gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
-        } else if (use_adaptive && d_head_ids && adaptive_rows > 0 && tgt->head.p && tgt->head.code == 8 && (tgt->head.cols & 255) == 0) {
-            // Adaptive sparse-indexed S8_K draft head directly on tgt->head (0 duplicate head weights, 0 graph recaptures)
-            gpu::gemv_s8f_q8_idx_halo(tgt->head.p, d_head_ids, adaptive_rows, tgt->head.cols, xlast, 1, lg, adaptive_rows, s, q8tmp);
+        } else if (use_adaptive && d_head_ids && adaptive_rows > 0 && tgt->head.p &&
+                   (tgt->head.code == 8 || tgt->head.code == ling32::kCodeS8KT16) && (tgt->head.cols & 255) == 0) {
+            // Adaptive sparse-indexed S8_K / S8_K_T16 draft head directly on tgt->head (0 duplicate head weights, 0 graph recaptures)
+            if (tgt->head.code == ling32::kCodeS8KT16) {
+                gpu::gemv_s8t16_q8_idx_halo(tgt->head.p, d_head_ids, adaptive_rows, tgt->head.rows, tgt->head.cols, xlast, 1, lg, adaptive_rows, s, q8tmp);
+            } else {
+                gpu::gemv_s8f_q8_idx_halo(tgt->head.p, d_head_ids, adaptive_rows, tgt->head.cols, xlast, 1, lg, adaptive_rows, s, q8tmp);
+            }
             gpu::argmax_rows_q4(lg, 1, adaptive_rows, d_head_idx, 2048, s);
             gather_token_kernel<<<1, 32, 0, s>>>(d_head_ids, d_head_idx, d_tok_out);
         } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
             gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
             gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
-        } else if (head_rows > 0 && head_rows < c.V && tgt->head.p && tgt->head.code == 8 && (tgt->head.cols & 255) == 0) {
-            // draft head over the first head_rows token ids straight from file-form S8_K
-            if (g_halo_dense_q8 && d_s8f_on() && q8tmp) {
+        } else if (head_rows > 0 && head_rows < c.V && tgt->head.p &&
+                   (tgt->head.code == 8 || (tgt->head.code == ling32::kCodeS8KT16 && (head_rows & 15) == 0)) &&
+                   (tgt->head.cols & 255) == 0) {
+            // draft head over the first head_rows token ids straight from S8_K or S8_K_T16
+            if (tgt->head.code == ling32::kCodeS8KT16) {
+                if (g_halo_dense_q8 && q8tmp) {
+                    L::quant_q8(xlast, q8tmp, 1, tgt->head.cols, false, s);
+                    gpu::gemv_s8t16_q8_pre_halo(tgt->head.p, head_rows, tgt->head.cols, q8tmp, 1, lg, head_rows, s, tgt->head.rows);
+                } else {
+                    gpu::gemv_s8t16_f32(tgt->head.p, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s, tgt->head.rows);
+                }
+            } else if (g_halo_dense_q8 && d_s8f_on() && q8tmp) {
                 L::quant_q8(xlast, q8tmp, 1, tgt->head.cols, false, s);
                 gpu::gemv_s8f_q8_pre_halo(tgt->head.p, head_rows, tgt->head.cols, q8tmp, 1, lg, head_rows, s);
             } else {
@@ -1694,14 +1708,32 @@ void Q4Mtp::Impl::head_top4(int b, const float* R_rows, gpu::MtpDraftTop4Dev* ou
     };
     if (use_screen && screen_rows > 0) {
         run_head_mat([&](const float* xin, int nb, float* out) { gemv_dense(screen, xin, nb, out, screen_rows, st); }, screen_rows, d_screen_ids, true);
-    } else if (use_adaptive && d_head_ids && adaptive_rows > 0 && tgt->head.p && tgt->head.code == 8 && (tgt->head.cols & 255) == 0) {
-        run_head_mat([&](const float* xin, int nb, float* out) {
-            gpu::gemv_s8f_q8_idx_halo(tgt->head.p, d_head_ids, adaptive_rows, tgt->head.cols, xin, nb, out, adaptive_rows, st, q8tmp);
-        }, adaptive_rows, d_head_ids, false);
+    } else if (use_adaptive && d_head_ids && adaptive_rows > 0 && tgt->head.p &&
+               (tgt->head.code == 8 || tgt->head.code == ling32::kCodeS8KT16) && (tgt->head.cols & 255) == 0) {
+        if (tgt->head.code == ling32::kCodeS8KT16) {
+            run_head_mat([&](const float* xin, int nb, float* out) {
+                gpu::gemv_s8t16_q8_idx_halo(tgt->head.p, d_head_ids, adaptive_rows, tgt->head.rows, tgt->head.cols, xin, nb, out, adaptive_rows, st, q8tmp);
+            }, adaptive_rows, d_head_ids, false);
+        } else {
+            run_head_mat([&](const float* xin, int nb, float* out) {
+                gpu::gemv_s8f_q8_idx_halo(tgt->head.p, d_head_ids, adaptive_rows, tgt->head.cols, xin, nb, out, adaptive_rows, st, q8tmp);
+            }, adaptive_rows, d_head_ids, false);
+        }
     } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
         run_head_mat([&](const float* xin, int nb, float* out) { gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xin, nb, out, head_rows, st); }, head_rows, nullptr, false);
-    } else if (head_rows > 0 && head_rows < c.V && tgt->head.p && tgt->head.code == 8 && (tgt->head.cols & 255) == 0) {
-        if (g_halo_dense_q8 && d_s8f_on() && q8tmp) {
+    } else if (head_rows > 0 && head_rows < c.V && tgt->head.p &&
+               (tgt->head.code == 8 || (tgt->head.code == ling32::kCodeS8KT16 && (head_rows & 15) == 0)) &&
+               (tgt->head.cols & 255) == 0) {
+        if (tgt->head.code == ling32::kCodeS8KT16) {
+            if (g_halo_dense_q8 && q8tmp) {
+                run_head_mat([&](const float* xin, int nb, float* out) {
+                    L::quant_q8(xin, q8tmp, nb, tgt->head.cols, false, st);
+                    gpu::gemv_s8t16_q8_pre_halo(tgt->head.p, head_rows, tgt->head.cols, q8tmp, nb, out, head_rows, st, tgt->head.rows);
+                }, head_rows, nullptr, false);
+            } else {
+                run_head_mat([&](const float* xin, int nb, float* out) { gpu::gemv_s8t16_f32(tgt->head.p, head_rows, tgt->head.cols, xin, nb, out, head_rows, st, tgt->head.rows); }, head_rows, nullptr, false);
+            }
+        } else if (g_halo_dense_q8 && d_s8f_on() && q8tmp) {
             run_head_mat([&](const float* xin, int nb, float* out) {
                 L::quant_q8(xin, q8tmp, nb, tgt->head.cols, false, st);
                 gpu::gemv_s8f_q8_pre_halo(tgt->head.p, head_rows, tgt->head.cols, q8tmp, nb, out, head_rows, st);
@@ -1787,8 +1819,8 @@ bool Q4Mtp::Impl::apply_vocab_updates_gpu(const SlotUpdate* upd, int n, std::str
 bool Q4Mtp::init_adaptive_vocab(int active_slots, const std::string& vocab_file, std::string& err) {
     Impl& I = *p_;
     if (!I.arena || !I.tgt) { err = "init_adaptive_vocab: MTP not initialized"; return false; }
-    if (!I.tgt->head.p || I.tgt->head.code != 8 || (I.tgt->head.cols & 255) != 0) {
-        err = "init_adaptive_vocab: target head must be file-form S8_K";
+    if (!I.tgt->head.p || (I.tgt->head.code != 8 && I.tgt->head.code != ling32::kCodeS8KT16) || (I.tgt->head.cols & 255) != 0) {
+        err = "init_adaptive_vocab: target head must be file-form S8_K or S8_K_T16";
         return false;
     }
     const int max_m = std::min<int>(I.c.V, AdaptiveDraftVocab::kMaxActiveSlots);
@@ -1961,6 +1993,7 @@ bool Q4Mtp::init_adaptive_vocab(int active_slots, const std::string& vocab_file,
 
 bool Q4Mtp::using_adaptive_vocab() const { return p_ && p_->use_adaptive && p_->d_head_ids != nullptr; }
 int Q4Mtp::adaptive_vocab_rows() const { return p_ ? p_->adaptive_rows : 0; }
+const int32_t* Q4Mtp::adaptive_vocab_ids_dev() const { return (p_ && p_->use_adaptive) ? p_->d_head_ids : nullptr; }
 
 void Q4Mtp::observe_vocab_tokens(const int* ids, int n) {
     if (!p_ || !p_->use_adaptive || !ids || n <= 0) return;
@@ -2005,16 +2038,14 @@ bool Q4Mtp::save_vocab_file(const std::string& path, std::string& err) const {
 
 bool Q4Mtp::maybe_save_vocab_file(const std::string& path, bool on_exit, std::string& err) const {
     if (!p_ || !p_->use_adaptive || path.empty()) return true;
-    // Post-merge glue can delegate directly to p_->av.maybe_save_ema_file(path.c_str(), on_exit, &err).
-    if (!on_exit && ((++p_->av_save_ticks & 15u) != 0u)) return true;
-    return p_->av.save_ids_file(path.c_str(), &err);
+    return p_->av.maybe_save_ema_file(path.c_str(), on_exit, &err);
 }
 
 void Q4Mtp::on_slot_reset() {
     if (!p_) return;
     reset();
     p_->last_graph_was_cold = false;
-    // Post-merge glue can also invoke p_->av.on_slot_reset() here.
+    if (p_->use_adaptive) p_->av.on_slot_reset();
 }
 
 bool Q4Mtp::last_graph_was_cold() const {
@@ -3045,7 +3076,11 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 round_was_cold = mtp_.last_graph_was_cold();
             } else if (use_gpu_sample) {
                 // Zero 993 KiB D2H + zero CPU make_dist: compute logits on GPU, sample N=1 on GPU, run graphed MTP step+seed!
-                if (!eng_.forward(&root_tok, 1, 1, nullptr, err, nullptr)) return false;
+                const int cs_k = (!round_sp.has_penalty() && round_sp.top_k >= 1 && round_sp.top_k <= 64) ? round_sp.top_k : 0;
+                eng_.set_lm_head_cs_topk(cs_k);
+                const bool fwd_ok = eng_.forward(&root_tok, 1, 1, nullptr, err, nullptr);
+                eng_.set_lm_head_cs_topk(0);
+                if (!fwd_ok) return false;
                 double u_rand[32] = {};
                 std::uniform_real_distribution<double> udist(0.0, 1.0);
                 u_rand[gpu::SpecGpuSamplerWs::kMaxN] = udist(rng);
@@ -3066,7 +3101,11 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     round_was_cold = true;
                 }
             } else {
-                if (!eng_.forward(&root_tok, 1, 1, &lg_single, err, nullptr)) return false;
+                const int cs_k = (!round_sp.has_penalty() && round_sp.top_k >= 1 && round_sp.top_k <= 64) ? round_sp.top_k : 0;
+                eng_.set_lm_head_cs_topk(cs_k);
+                const bool fwd_ok = eng_.forward(&root_tok, 1, 1, &lg_single, err, nullptr);
+                eng_.set_lm_head_cs_topk(0);
+                if (!fwd_ok) return false;
                 make_dist(lg_single.data(), V, round_sp, seq, copy, scratch, dist);
                 next_tok = dist.draw(rng);
                 if (!mtp_.step(eng_.streams_dev(), &next_tok, 1, std::max(0, pos0 - mtp_.pos_offset()), nullptr, err)) return false;

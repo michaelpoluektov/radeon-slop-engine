@@ -321,20 +321,26 @@ __device__ __forceinline__ void pm_qsa_stage_kv16(_Float16* dst, const QsaAttnPo
         const uint8_t* bp = (IS_V ? p.v_q4 : p.k_q4) + row * 144 + blk * 18;
         const uint16_t sc_u = static_cast<uint16_t>(__ldg(bp)) | (static_cast<uint16_t>(__ldg(bp + 1)) << 8);
         const _Float16 sc = __builtin_bit_cast(_Float16, sc_u);
+        const int sh = hi << 2;
         if constexpr (!IS_V) {
-            pm_qsa_h16 out;
-#pragma unroll 4
-            for (int i = 0; i < 16; ++i) {
-                const uint8_t byte = __ldg(bp + 2 + i);
-                const int nib = hi ? static_cast<int>(byte >> 4) : static_cast<int>(byte & 0x0Fu);
-                out[i] = static_cast<_Float16>(nib - 8) * sc;
+#pragma unroll 1
+            for (int h = 0; h < 2; ++h) {
+                _Float16 seg[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t byte = __ldg(bp + 2 + h * 8 + j);
+                    const int nib = static_cast<int>((byte >> sh) & 0x0Fu);
+                    seg[j] = static_cast<_Float16>(nib - 8) * sc;
+                }
+                uint4 st;
+                __builtin_memcpy(&st, seg, 16);
+                *reinterpret_cast<uint4*>(dst + h * 8) = st;
             }
-            pm_qsa_st_h16(dst, out);
         } else {
 #pragma unroll 4
             for (int i = 0; i < 16; ++i) {
                 const uint8_t byte = __ldg(bp + 2 + i);
-                const int nib = hi ? static_cast<int>(byte >> 4) : static_cast<int>(byte & 0x0Fu);
+                const int nib = static_cast<int>((byte >> sh) & 0x0Fu);
                 dst[i * kStr] = static_cast<_Float16>(nib - 8) * sc;
             }
         }

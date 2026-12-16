@@ -69,6 +69,9 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     const auto t0 = std::chrono::steady_clock::now();
     std::string d_err;
     if (!f.validate_directory(d_err)) { err = "expert directory: " + d_err; return false; }
+    sxd_is_inv = f.reader().sxd_is_inv();
+    has_2m_aligned_weights = has_2m_aligned_weights || f.reader().has_2m_aligned_weights();
+    const size_t sec4_align = f.reader().is_section_2m_aligned(4) ? static_cast<size_t>(artifact::STRATA_ALIGN_2M) : kAlign;
     const size_t n = static_cast<size_t>(cfg.n_layers) * cfg.n_exp;
     experts.assign(n, ExpertDesc{});
     std::vector<uint64_t> file_off(n);   // offset inside Section 4
@@ -156,7 +159,7 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
             const char* eu = std::getenv("STRATA_Q4_EXPERTS_USERPTR");
             const bool want_host_map = (eu && eu[0] == '1');
             void* sh = nullptr;
-            void* sd = global_pool().alloc(ArenaKind::WeightsNonCoherent, static_cast<size_t>(vram_bytes), kAlign,
+            void* sd = global_pool().alloc(ArenaKind::WeightsNonCoherent, static_cast<size_t>(vram_bytes), sec4_align,
                                            "q4_experts", err, want_host_map ? &sh : nullptr);
             if (!sd) return false;
             sec4_ = static_cast<uint8_t*>(sd);

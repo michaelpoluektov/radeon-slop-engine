@@ -8,6 +8,7 @@
 //   - pm_gemv_moe.cu     (unified MoE v_dot4 c<=8, dense dot4 crossover/tails, decode/grouped MoE)
 #include "q4_moe.hpp"
 #include "q4_moe_internal.cuh"
+#include "q4_opt_layout.hpp"
 #include "q4_halo.hpp"
 #include "q4_prefill.hpp"
 #include "q4/kfd_replay.hpp"
@@ -472,7 +473,8 @@ void launch_dense_wmma_shard(int code, int bn, const uint8_t* W, int rows, int K
                              const int8_t* x1, const float* xs, float* out, int out_stride,
                              size_t zstride, int nz, cudaStream_t s) {
     const int px = dense_panel_x(code, rows, K, N, bn);
-    if (code == 8) detail::pm_launch_dense_wmma_s8(bn, W, rows, K, N, x1, xs, out, out_stride, zstride, nz, px, s);
+    if (code == pm::kCodeS8KT16) detail::pm_launch_dense_wmma_s8t16(bn, W, rows, K, N, x1, xs, out, out_stride, zstride, nz, px, s);
+    else if (code == 8) detail::pm_launch_dense_wmma_s8(bn, W, rows, K, N, x1, xs, out, out_stride, zstride, nz, px, s);
     else if (code == 3) detail::pm_launch_dense_wmma_lowbit(code, bn, W, rows, K, N, x1, xs, out, out_stride, zstride, nz, px, s);
     else detail::pm_launch_dense_wmma_midbit(code, bn, W, rows, K, N, x1, xs, out, out_stride, zstride, nz, px, s);
 }
@@ -496,7 +498,7 @@ void tc8_v3_launch_phase(const GroupWork& w, const uint8_t* sec4, const ExpertDe
                          const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, int I,
                          int sub_stride, unsigned mask, const int* code_cnt,
                          const int8_t* x1, const float* xs, uint16_t* out_b,
-                         bool dn, bool fused_gu, int dot4_max, cudaStream_t s) {
+                         bool dn, bool fused_gu, int dot4_max, cudaStream_t s, bool sxd_is_inv = false) {
     q4kfd::ConcurrentScope conc(s);
     const int max_hits = P / std::max(1, top_k);
     const unsigned gx_wmma = static_cast<unsigned>(fused_gu ? (I / 32) : ((rows + 63) / 64));
@@ -518,6 +520,7 @@ void tc8_v3_launch_phase(const GroupWork& w, const uint8_t* sec4, const ExpertDe
         a.top_k = top_k; a.rows = rows; a.K = K; a.I = I;
         a.x1 = x1; a.xs = xs; a.out_bf16 = out_b;
         a.e8p_tab = e8p; a.trit_tab = trit;
+        a.sxd_is_inv = sxd_is_inv ? 1 : 0;
 
         // Slot 0: c in [1..dot4_max] -> unified strip-mined v_dot4
         if (dot4_max > 0) {
@@ -578,7 +581,8 @@ bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, const int8
         }
         return false;
     }
-    if (code != 3 && code != 4 && code != 5 && code != 6 && code != 8) return false;
+    if (code != 3 && code != 4 && code != 5 && code != 6 && code != 8 && code != pm::kCodeS8KT16) return false;
+    if (code == pm::kCodeS8KT16 && (rows & 15) != 0) return false;
     if (!grouped_tc_available(dev)) return false;
     if (split_mode >= 2 && halo_m == 0) return false;
 
@@ -609,7 +613,11 @@ bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, const int8
     const pm::DenseDispatchPlan plan = pm::select_dense_plan(rows, K, N, code, 1, /*allow_wmma=*/(N >= 2), /*graph_aql=*/true);
 
     if (plan.wmma_bulk_n == 0) {
-        detail::pm_launch_dense_dot4_i8(code, W, rows, K, ws->x1, ws->xs, N, out, out_stride, plan.use_nt_loads, s);
+        if (code == pm::kCodeS8KT16) {
+            detail::pm_launch_dense_dot4_s8t16(W, rows, K, ws->x1, ws->xs, N, out, out_stride, plan.use_nt_loads, s);
+        } else {
+            detail::pm_launch_dense_dot4_i8(code, W, rows, K, ws->x1, ws->xs, N, out, out_stride, plan.use_nt_loads, s);
+        }
         return true;
     }
 
@@ -651,8 +659,13 @@ bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, const int8
         const int8_t* x1_t = ws->x1 + static_cast<size_t>(plan.wmma_bulk_n) * K;
         const float* xs_t = ws->xs + static_cast<size_t>(plan.wmma_bulk_n) * (K >> 6);
         float* out_t = out + static_cast<size_t>(plan.wmma_bulk_n) * out_stride;
-        detail::pm_launch_dense_dot4_i8(code, W, rows, K, x1_t, xs_t, plan.tail_dot4_n, out_t, out_stride,
-                                        plan.tail_dot4_n <= pm::CalibratedGfx1103::kNtLoadMaxN, s);
+        if (code == pm::kCodeS8KT16) {
+            detail::pm_launch_dense_dot4_s8t16(W, rows, K, x1_t, xs_t, plan.tail_dot4_n, out_t, out_stride,
+                                               plan.tail_dot4_n <= pm::CalibratedGfx1103::kNtLoadMaxN, s);
+        } else {
+            detail::pm_launch_dense_dot4_i8(code, W, rows, K, x1_t, xs_t, plan.tail_dot4_n, out_t, out_stride,
+                                            plan.tail_dot4_n <= pm::CalibratedGfx1103::kNtLoadMaxN, s);
+        }
     } else if (main_bn == 128 && N > 128 && (N & 127) > 0 && (N & 127) <= 64) {
         // Split 128-tile bulk + tighter WMMA tile for medium non-pow2 remainder (9..64)
         const int n_rem = N & 127;
@@ -757,8 +770,8 @@ void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
 }
 
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I,
-             float lim, bool post_silu, void* out, bool out_q8, cudaStream_t s, const uint8_t* const* slab_ptrs) {
-    detail::pm_launch_moe_act(out_q8, sec4, desc, layer_base, idx, gu, N, top_k, I, lim, post_silu, out, slab_ptrs, s);
+             float lim, bool post_silu, void* out, bool out_q8, cudaStream_t s, const uint8_t* const* slab_ptrs, bool sxd_is_inv) {
+    detail::pm_launch_moe_act(out_q8, sec4, desc, layer_base, idx, gu, N, top_k, I, lim, post_silu, out, slab_ptrs, s, sxd_is_inv);
 }
 
 void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I,
@@ -963,7 +976,7 @@ bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, in
 bool grouped_tc_moe_v3_bf16(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs,
                             const int* d_idx, int N, int top_k, int D, int I, const float* d_xr, uint16_t* d_act_bf16, uint16_t* d_ye_bf16,
                             unsigned gu_mask, unsigned dn_mask, cudaStream_t s,
-                            const int* gu_code_cnt, const int* dn_code_cnt, bool reuse_dense_xr) {
+                            const int* gu_code_cnt, const int* dn_code_cnt, bool reuse_dense_xr, bool sxd_is_inv) {
 #if defined(STRATA_USE_HIP)
     if (!halo_q4_is_gfx1103() || !halo_q4_fast() || w.n_exp > 256 || !desc || !w.code_tile_e || !w.code_tile_j || !w.code_ntiles)
         return false;
@@ -1009,7 +1022,7 @@ bool grouped_tc_moe_v3_bf16(GroupWork& w, const uint8_t* sec4, const ExpertDesc*
     k_build_moe_buckets<false><<<1, 256, 0, s>>>(w.exp_start, w.exp_cnt, w.n_exp, desc, layer_base, slab_ptrs,
                                                  w.code_tile_e, w.code_tile_j, sub_stride, w.code_ntiles, gu_mask, dot4_max);
     tc8_v3_launch_phase(w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, I, sub_stride, gu_mask, gu_code_cnt,
-                        gu_x1, gu_xs, d_act_bf16, false, true, dot4_max, s);
+                        gu_x1, gu_xs, d_act_bf16, false, true, dot4_max, s, sxd_is_inv);
 
     // 4) Fused FWHT-128 + 1-slice INT8 quant: d_act_bf16 [P, I] -> w.xh [P, I] + w.xs [P, I/64]
     detail::pm_launch_fwht128_split_i8_bf16(d_act_bf16, P, I, reinterpret_cast<int8_t*>(w.xh), w.xs, s);
@@ -1023,7 +1036,7 @@ bool grouped_tc_moe_v3_bf16(GroupWork& w, const uint8_t* sec4, const ExpertDesc*
 #else
     (void)w; (void)sec4; (void)desc; (void)layer_base; (void)slab_ptrs; (void)d_idx; (void)N; (void)top_k; (void)D; (void)I;
     (void)d_xr; (void)d_act_bf16; (void)d_ye_bf16; (void)gu_mask; (void)dn_mask; (void)s;
-    (void)gu_code_cnt; (void)dn_code_cnt; (void)reuse_dense_xr;
+    (void)gu_code_cnt; (void)dn_code_cnt; (void)reuse_dense_xr; (void)sxd_is_inv;
     return false;
 #endif
 }

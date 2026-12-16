@@ -323,8 +323,13 @@ void* StaticPool::alloc(ArenaKind kind, size_t bytes, size_t align, const char* 
         }
     }
 
-    // Reserve extra alignment slack only if caller requires alignment > page size on a HIP alloc.
-    const bool hip_pad = (kind != ArenaKind::HostControl) && (align > kHipGuaranteedAlign);
+    // Reserve extra alignment slack only if caller requires alignment > guaranteed allocator alignment.
+#if defined(Q4_USE_KFD)
+    const size_t guaranteed_align = (base_bytes >= (2ULL << 20)) ? (2ULL << 20) : kHipGuaranteedAlign;
+#else
+    const size_t guaranteed_align = kHipGuaranteedAlign;
+#endif
+    const bool hip_pad = (kind != ArenaKind::HostControl) && (align > guaranteed_align);
     size_t charge_bytes = base_bytes;
     if (hip_pad) {
         if (base_bytes > SIZE_MAX - align) {
@@ -498,14 +503,19 @@ void* StaticPool::alloc(ArenaKind kind, size_t bytes, size_t align, const char* 
                     return nullptr;
                 }
                 charge_bytes = base_bytes + align;
-                const cudaError_t ce = cudaMalloc(&raw, charge_bytes);
-                if (ce != cudaSuccess || raw == nullptr) {
-                    (void)cudaGetLastError();
-                    err = std::string("OOM_POOL: cudaMalloc retry failed: ") + cudaGetErrorString(ce);
-                    return nullptr;
+                if (kind == ArenaKind::WeightsNonCoherent && impl->opt.use_noncoherent_weights &&
+                    host_ptr_out != nullptr && try_noncoherent_host()) {
+                    // Retried successfully via padded non-coherent USERPTR.
+                } else {
+                    const cudaError_t ce = cudaMalloc(&raw, charge_bytes);
+                    if (ce != cudaSuccess || raw == nullptr) {
+                        (void)cudaGetLastError();
+                        err = std::string("OOM_POOL: cudaMalloc retry failed: ") + cudaGetErrorString(ce);
+                        return nullptr;
+                    }
+                    dev_p = raw;
+                    backing = Backing::HipDevice;
                 }
-                dev_p = raw;
-                backing = Backing::HipDevice;
             }
             const uintptr_t addr = reinterpret_cast<uintptr_t>(dev_p);
             const size_t off = (align - (addr & (align - 1))) & (align - 1);

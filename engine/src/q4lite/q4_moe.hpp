@@ -52,8 +52,9 @@ void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t 
 void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,
             const uint8_t* const* slab_ptrs = nullptr);
 // a[p] = FWHT-128( swiglu(gu[p][e], gu[p][I+e]) / S_xd[e] ), out float [P, I] or Q8Blk [P, I/64] (out_q8).  lim <= 0: plain silu(g) * u (Qwen4); lim > 0: Ling's clamped forms.
+// When sxd_is_inv == true (STRATA_SEC4_FLAG_INV_SXD), slab prefix stores fp16(1/S_xd[e]) and the kernel multiplies instead of dividing.
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu, void* out, bool out_q8,
-             cudaStream_t s, const uint8_t* const* slab_ptrs = nullptr);
+             cudaStream_t s, const uint8_t* const* slab_ptrs = nullptr, bool sxd_is_inv = false);
 // ye[p][r] = W_dn(row r) . act[p], r < D.
 void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s,
             const uint8_t* const* slab_ptrs = nullptr);
@@ -131,7 +132,8 @@ bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, in
 bool grouped_tc_moe_v3_bf16(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs,
                             const int* d_idx, int N, int top_k, int D, int I, const float* d_xr, uint16_t* d_act_bf16, uint16_t* d_ye_bf16,
                             unsigned gu_mask, unsigned dn_mask, cudaStream_t s,
-                            const int* gu_code_cnt = nullptr, const int* dn_code_cnt = nullptr, bool reuse_dense_xr = false);
+                            const int* gu_code_cnt = nullptr, const int* dn_code_cnt = nullptr, bool reuse_dense_xr = false,
+                            bool sxd_is_inv = false);
 
 // ---- test hooks
 namespace debug {

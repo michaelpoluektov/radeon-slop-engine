@@ -135,35 +135,35 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
         gpu::grouped_tc_route(ms.gw, d_idx, P, s);
 #endif
         gpu::grouped_tc_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, ms.tc_mask, s);
-        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
+        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs, m.sxd_is_inv);
         gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, ms.tc_mode, ms.tc_mask, s);
     } else if (grouped_min_n > 0 && N >= grouped_min_n && ms.gw.perm) {
         gpu::grouped_route(ms.gw, d_idx, P, s);
         if (d_xr_q8 && d_act_q8) {
             if (!xr_q8_ready) gpu::quant_q8(d_xr, d_xr_q8, N, c.D, false, s);
             gpu::grouped_gu_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr_q8, d_gu, s);
-            gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act_q8, true, s, slabs);
+            gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act_q8, true, s, slabs, m.sxd_is_inv);
             gpu::grouped_dn_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act_q8, d_ye, s);
         } else {
             gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s);
-            gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
+            gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs, m.sxd_is_inv);
             gpu::grouped_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, s);
         }
     } else if (d_xr_q8 && d_act_q8) {
         // Q8_1 v_dot4 / __dp4a path for routed MoE decode
         if (!xr_q8_ready) gpu::quant_q8(d_xr, d_xr_q8, N, c.D, false, s);
         gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr_q8, true, d_gu, s, slabs);
-        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act_q8, true, s, slabs);
+        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act_q8, true, s, slabs, m.sxd_is_inv);
         gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act_q8, true, d_ye, s, slabs);
     } else if (ms.q8_max > 0 && N <= ms.q8_max) {
         // STRATA_HALO_Q4 fast form (lossy, listed in HANDOFF.md): the rotated input and the expert activations as Q8_1 blocks, the dot products on v_dot4 (q4_moe.cu's Q8 = true kernels)
         if (!xr_q8_ready) gpu::quant_q8(d_xr, ms.q8x, N, c.D, false, s);   // xr is already in the FWHT-128 domain
         gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, ms.q8x, true, d_gu, s, slabs);
-        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, ms.q8a, true, s, slabs);
+        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, ms.q8a, true, s, slabs, m.sxd_is_inv);
         gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, ms.q8a, true, d_ye, s, slabs);
     } else {
         gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr, false, d_gu, s, slabs);
-        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
+        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs, m.sxd_is_inv);
         gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act, false, d_ye, s, slabs);
     }
 }
@@ -406,6 +406,10 @@ struct Q4Engine::Impl {
     int h_fin = 0;
     int* d_ple_seed_idx = nullptr;   // halo fast: device hot-seed lookup indices [M * n_heads] (-1 = miss)
     std::vector<int> h_ple_seed_idx;
+    gpu::LmHeadCsWs cs_ws;           // pre-allocated lossless Cauchy-Schwarz lm_head scratch (0 bytes when metadata absent)
+    int cs_topk = 0;                 // 0 = greedy-only CS; 1..64 = also enable CS for N=1 top_k <= 64 sampling
+    const int32_t* cs_seed_ids = nullptr;
+    int cs_seed_n = 0;
     bool scratch_from_pool = false;
     bool embstage_from_pool = false;
     bool embstage_pre_from_pool = false;
@@ -666,6 +670,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
     if (!dalloc(&I.d_argmax, static_cast<size_t>(std::max(opt.logits_rows, 16)), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err)) return false;
+    if (m_->lm_head_cs_ready() && gpu::lm_head_cs_enabled()) {
+        if (!gpu::lm_head_cs_alloc(I.cs_ws, c.V, err)) return false;
+    }
     // Pooled Tree16 metadata (1.28 KiB) + winning-slot/bonus buffers + 5 KiB ridx readback for ExpertCostModel TierC
     {
         const size_t ridx_bytes = static_cast<size_t>(16) * static_cast<size_t>(c.n_layers) * static_cast<size_t>(c.top_k);
@@ -895,6 +902,10 @@ void Q4Engine::destroy() {
     I.emb_pre_valid = false;
     I.emb_pre_ids.clear();
     if (I.d_argmax) { dfree_scratch(I.d_argmax, fp_pool); I.d_argmax = nullptr; }
+    gpu::lm_head_cs_free(I.cs_ws);
+    I.cs_topk = 0;
+    I.cs_seed_ids = nullptr;
+    I.cs_seed_n = 0;
     I.spec_open = false;
     if (I.ridx) { dfree_scratch(I.ridx, fp_pool); I.ridx = nullptr; }
     I.scratch_from_pool = false;
@@ -1186,12 +1197,19 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             } else {
                 gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: tensor-core GEMMs + SwiGLU
             }
-        } else if (I.halo == 2 && !two && g_halo_dense_q8 && I.moe.q8_max > 0 && N <= I.moe.q8_max && e.sh_gate.code == 8 && e.sh_up.code == 8 && e.sh_gate.p && e.sh_up.p) {
+        } else if (I.halo == 2 && !two && g_halo_dense_q8 && I.moe.q8_max > 0 && N <= I.moe.q8_max &&
+                   e.sh_gate.p && e.sh_up.p &&
+                   ((e.sh_gate.code == 8 && e.sh_up.code == 8) ||
+                    (e.sh_gate.code == ling32::kCodeS8KT16 && e.sh_up.code == ling32::kCodeS8KT16))) {
             gpu::quant_q8(I.xr, I.moe.q8x, N, D, false, st);
             xr_q8_ready = true;
             {
                 q4kfd::ConcurrentScope conc(st, fused_router);
-                gpu::gemv2_swiglu_s8_q8_halo(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.moe.q8x, N, I.sh_a, c.I_shared, st);
+                if (e.sh_gate.code == ling32::kCodeS8KT16) {
+                    gpu::gemv2_swiglu_s8t16_q8_halo(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.moe.q8x, N, I.sh_a, c.I_shared, st);
+                } else {
+                    gpu::gemv2_swiglu_s8_q8_halo(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.moe.q8x, N, I.sh_a, c.I_shared, st);
+                }
                 if (fused_router) run_fused_router();
             }
         } else if (e.sh_gate.qp && e.sh_gate.ep && e.sh_up.qp && e.sh_up.ep) {
@@ -1247,7 +1265,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     I.moe.gw, m_->d_sec4, m_->d_experts, lb, m_->d_slab_ptrs,
                     I.ridx, N, c.top_k, D, c.I_moe, I.xr,
                     reinterpret_cast<uint16_t*>(I.act), reinterpret_cast<uint16_t*>(I.ye),
-                    gu_m, dn_m, st, gu_cnt, dn_cnt, defer_sh_dn);
+                    gu_m, dn_m, st, gu_cnt, dn_cnt, defer_sh_dn, m_->sxd_is_inv);
             }
             if (!used_moe_v3_bf16) {
                 const bool use_moe_q8 = (I.halo == 2 && I.moe.q8_max > 0 && N <= I.moe.q8_max);
@@ -1269,18 +1287,54 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         } else if (fuse_inject) gpu::moe_merge_inject_n(I.ye, I.rw, I.sh_y, I.sg, I.raw, N, c.top_k, D, c.hc, I.h, st);   // fused moe_merge + hc_inject
         else gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
     };
+    const bool cs_active_ready = m_->lm_head_cs_ready() && I.cs_ws.slab != nullptr && gpu::lm_head_cs_enabled();
+    auto run_lm_head_n1_xlast = [&](cudaStream_t st) {
+        const int cs_k = (logits == nullptr && argmax_out != nullptr)
+                             ? 1
+                             : ((I.cs_topk >= 1 && I.cs_topk <= 64) ? I.cs_topk : 0);
+        if (cs_active_ready && cs_k > 0) {
+            gpu::lm_head_cs_forward(I.cs_ws, m_->head.p, m_->head.code, c.V, D,
+                                    m_->d_lm_head_cs_proxy, m_->lm_head_cs_scales_off, m_->lm_head_cs_weights_off,
+                                    m_->d_lm_head_cs_norms, I.xlast, cs_k,
+                                    I.cs_seed_ids, I.cs_seed_n, I.lg, st);
+            return;
+        }
+        if (m_->head.code == ling32::kCodeS8KT16 && m_->head.p) {
+            if (I.halo == 2 && g_halo_dense_q8 && gpu::halo_dense_q8_ready()) {
+                gpu::gemv_s8t16_q8_halo(m_->head.p, m_->head.rows, m_->head.cols, I.xlast, 1, I.lg, c.V, st);
+            } else {
+                gpu::gemv_s8t16_f32(m_->head.p, m_->head.rows, m_->head.cols, I.xlast, 1, I.lg, c.V, st);
+            }
+        } else if (I.halo == 2 && g_halo_dense_q8 && d_s8f_on() &&
+                   m_->head.p && !m_->head.qp && m_->head.code == 8 && (m_->head.cols & 255) == 0 &&
+                   gpu::halo_dense_q8_ready()) {
+            gpu::gemv_s8f_q8_halo(m_->head.p, m_->head.rows, m_->head.cols, I.xlast, 1, I.lg, c.V, st);
+        } else {
+            gemv_dense(m_->head, I.xlast, 1, I.lg, c.V, st);
+        }
+    };
     auto f_final = [&](cudaStream_t st) {
         f_hc_read(m_->mixer, false, st);
         if (n_logits > 0 && I.seg) {   // the last row of each segment that wants logits
             for (int j = 0; j < n_logits; ++j) cudaMemcpyAsync(I.xr + static_cast<size_t>(j) * D, I.x + static_cast<size_t>(I.sg_lrow[j]) * D, static_cast<size_t>(D) * sizeof(float), cudaMemcpyDeviceToDevice, st);
             L::fwht128(I.xr, I.xlast, n_logits, D, st);
             gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
+        } else if (n_logits == 1 && cs_active_ready) {
+            const float* xl = I.x + static_cast<size_t>(N - 1) * D;
+            L::fwht128(xl, I.xlast, 1, D, st);
+            run_lm_head_n1_xlast(st);
         } else if (n_logits > 0) {
             const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
             // Keep barrier-free Q8_1 + v_dot4 S8_K GEMV on target lm_head through N=7 (eliminates +0.64 ms N=4->5 16-tok WMMA padding jump;
             // N=8 falls back to WMMA because k_s8f_q8_halo<1,8,1> hits LLVM's 64-VGPR scheduler serialization cliff).
             const int head_gemv_nmax = (I.halo == 2) ? halo_q4_env_sub_int("STRATA_HALO_Q4_HEAD_GEMV_NMAX", 7) : d_gemv_nmax();
-            if (I.halo == 2 && g_halo_dense_q8 && d_s8f_on() &&
+            if (I.halo == 2 && g_halo_dense_q8 &&
+                n_logits <= head_gemv_nmax &&
+                m_->head.p && !m_->head.qp && m_->head.code == ling32::kCodeS8KT16 && (m_->head.cols & 255) == 0 &&
+                gpu::halo_dense_q8_ready()) {
+                L::fwht128(xl, I.xlast, n_logits, D, st);
+                gpu::gemv_s8t16_q8_halo(m_->head.p, m_->head.rows, m_->head.cols, I.xlast, n_logits, I.lg, c.V, st);
+            } else if (I.halo == 2 && g_halo_dense_q8 && d_s8f_on() &&
                 n_logits <= head_gemv_nmax &&
                 m_->head.p && !m_->head.qp && m_->head.code == 8 && (m_->head.cols & 255) == 0 &&
                 gpu::halo_dense_q8_ready()) {
@@ -1500,8 +1554,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 float* xr_xs = nullptr;
                 const bool can_i8 = N > d_gemv_nmax() && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
                                     rcfg.halo_pf_i8_ns == 1 &&
-                                    (Ly.is_full ? (Ly.attn.q.p != nullptr && Ly.attn.q.code == 8)
-                                                : (Ly.gdn.qkv.p != nullptr && Ly.gdn.qkv.code == 8)) &&
+                                    (Ly.is_full ? (Ly.attn.q.p != nullptr && (Ly.attn.q.code == 8 || Ly.attn.q.code == ling32::kCodeS8KT16))
+                                                : (Ly.gdn.qkv.p != nullptr && (Ly.gdn.qkv.code == 8 || Ly.gdn.qkv.code == ling32::kCodeS8KT16))) &&
                                     gpu::dense_ws_prepare_i8(static_cast<size_t>(N) * static_cast<size_t>(D), st, xr_i8, xr_xs);
                 float* attn_x_out = Ly.is_full ? nullptr : I.x;
                 gpu::hc_inject_read_prefill_halo_f32_i8(I.h, nullptr, nullptr,
@@ -1531,7 +1585,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 const bool can_mlp_i8 = rcfg.halo_moe_v3 && rcfg.halo_graph && rcfg.halo_pf_i8_ns == 1 &&
                                         halo_win_grp_i8 > 0 && N >= std::max(5, d_wmma_min_n()) &&
                                         gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::g_pf_i8_dense > 0 &&
-                                        Ly.moe.sh_gate.p && Ly.moe.sh_up.p && Ly.moe.sh_gate.code == 8 && Ly.moe.sh_up.code == 8 &&
+                                        Ly.moe.sh_gate.p && Ly.moe.sh_up.p &&
+                                        (Ly.moe.sh_gate.code == 8 || Ly.moe.sh_gate.code == ling32::kCodeS8KT16) &&
+                                        (Ly.moe.sh_up.code == 8 || Ly.moe.sh_up.code == ling32::kCodeS8KT16) &&
                                         I.moe.tc && I.moe.gw.perm && tc_codes_ok(*m_, I.moe) &&
                                         gpu::dense_ws_prepare_i8(static_cast<size_t>(N) * static_cast<size_t>(D), st, xr_i8, xr_xs);
                 gpu::hc_inject_read_prefill_halo_f32_i8(I.h, I.y, I.raw,
@@ -1816,7 +1872,16 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                         f_inject(st);
                     }
                 }
-                if (stop_attn < 0 && layers_here[n_layers_here - 1] + 1 == c.n_layers) f_final(st);
+                if (stop_attn < 0 && layers_here[n_layers_here - 1] + 1 == c.n_layers) {
+                    if (cs_active_ready) {
+                        // Keep mixer + fwht128 inside the captured N=1 graph; dispatch lm_head right after
+                        // so live cs_k (greedy K=1 vs sampled top_k<=64 vs full-vocab K=0) never stales a graph!
+                        f_hc_read(m_->mixer, false, st);
+                        L::fwht128(I.x, I.xlast, 1, D, st);
+                    } else {
+                        f_final(st);
+                    }
+                }
                 return true;
             });
             first = false;
@@ -1832,6 +1897,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
         }
         if (!ok) return false;
+        if (cs_active_ready && n_logits == 1) {
+            run_lm_head_n1_xlast(s);
+        }
         if (n_logits > 0 && logits) {
             logits->resize(static_cast<size_t>(n_logits) * c.V);
             if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
@@ -2129,8 +2197,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             float* xr_xs = nullptr;
             const bool can_i8 = !I.seg && !I.batch && !opt.capture && N > d_gemv_nmax() &&
                                 gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && rcfg.halo_pf_i8_ns == 1 &&
-                                (Ly.is_full ? (Ly.attn.q.p != nullptr && Ly.attn.q.code == 8)
-                                            : (Ly.gdn.qkv.p != nullptr && Ly.gdn.qkv.code == 8)) &&
+                                (Ly.is_full ? (Ly.attn.q.p != nullptr && (Ly.attn.q.code == 8 || Ly.attn.q.code == ling32::kCodeS8KT16))
+                                            : (Ly.gdn.qkv.p != nullptr && (Ly.gdn.qkv.code == 8 || Ly.gdn.qkv.code == ling32::kCodeS8KT16))) &&
                                 gpu::dense_ws_prepare_i8(static_cast<size_t>(N) * static_cast<size_t>(D), s, xr_i8, xr_xs);
             // Attention mixer never reads unrotated I.x; skipping I.x write on full-attn layers saves 8.4 MB/layer!
             float* attn_x_out = (Ly.is_full && !I.seg && !I.batch && !opt.capture) ? nullptr : I.x;
@@ -2162,7 +2230,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             float* xr_xs = nullptr;
             const bool can_mlp_i8 = halo_moe_v3_chk && halo_1s_chk && rcfg.halo_pf_i8_ns == 1 && !I.seg && !I.batch && !opt.capture &&
                                     N >= std::max(5, d_wmma_min_n()) && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
-                                    Ly.moe.sh_gate.p && Ly.moe.sh_up.p && Ly.moe.sh_gate.code == 8 && Ly.moe.sh_up.code == 8 &&
+                                    Ly.moe.sh_gate.p && Ly.moe.sh_up.p &&
+                                    (Ly.moe.sh_gate.code == 8 || Ly.moe.sh_gate.code == ling32::kCodeS8KT16) &&
+                                    (Ly.moe.sh_up.code == 8 || Ly.moe.sh_up.code == ling32::kCodeS8KT16) &&
                                     opt.moe_tc_min_n > 0 && I.moe.tc && I.moe.gw.perm && tc_codes_ok(*m_, I.moe) &&
                                     ((18 * I.moe.gw.code_stride) / 32 >= std::max(c.n_exp, (N * c.top_k) / 65 + 1)) &&
                                     gpu::dense_ws_prepare_i8(static_cast<size_t>(N) * static_cast<size_t>(D), s, xr_i8, xr_xs);
@@ -2861,6 +2931,12 @@ void* Q4Engine::vision_transient_buf() const { return (p_ && p_->scratch_aliased
 size_t Q4Engine::vision_transient_bytes() const { return (p_ && p_->scratch_aliased) ? p_->scratch_union_bytes : 0; }
 int Q4Engine::halo_mode() const { return p_ ? p_->halo : 0; }
 bool Q4Engine::last_argmax_finite() const { return !p_ || p_->h_fin == 0; }
+void Q4Engine::set_lm_head_cs_topk(int top_k) { if (p_) p_->cs_topk = (top_k >= 1 && top_k <= 64) ? top_k : 0; }
+void Q4Engine::set_lm_head_cs_seed_ids(const int32_t* d_ids, int n) {
+    if (!p_) return;
+    p_->cs_seed_ids = d_ids;
+    p_->cs_seed_n = (d_ids && n > 0) ? n : 0;
+}
 
 bool Q4Engine::eager_spec_ok(int N) const {
     return m_ && p_->mix && p_->cur == 0 && !p_->graphs && N >= 2 && N <= 16 && N <= opt.max_tokens && N <= opt.logits_rows;

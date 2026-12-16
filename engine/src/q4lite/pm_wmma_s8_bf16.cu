@@ -24,6 +24,17 @@ void launch_dense_s8(const uint8_t* W, int rows, int K, int N,
         nullptr, nullptr, x1, nullptr, xs);
 }
 
+template <int BN, int WM, int WN>
+void launch_dense_s8t16(const uint8_t* W, int rows, int K, int N,
+                        const int8_t* x1, const float* xs, float* out, int out_stride,
+                        size_t zstride, int nz, int panel_x, cudaStream_t s) {
+    const int gx = (rows + 63) / 64;
+    const int gy = (N + BN - 1) / BN;
+    const dim3 grid(static_cast<unsigned>(gx * gy), 1u, static_cast<unsigned>(nz));
+    pm::k_quant_wmma_s8t16_engine<BN, WM, WN><<<grid, WM * WN * 32, 0, s>>>(
+        W, rows, K, N, out, out_stride, zstride, gx, gy, panel_x, x1, xs);
+}
+
 template <bool DN, bool FUSED_GU>
 void launch_moe_s8(int bn, const MoeWmmaArgs& a, cudaStream_t s) {
     const dim3 grid(a.gx, a.max_tiles);
@@ -35,7 +46,7 @@ void launch_moe_s8(int bn, const MoeWmmaArgs& a, cudaStream_t s) {
             nullptr, a.rows, a.K, 0, nullptr, 0, 0, 0, 0, 0,
             a.sec4, a.desc, a.layer_base, a.slab_ptrs, a.perm,
             a.b_te, a.b_toff, a.b_ntiles, a.slot, a.top_k, a.I, a.out_bf16,
-            a.e8p_tab, a.trit_tab, a.x1, nullptr, a.xs);
+            a.e8p_tab, a.trit_tab, a.x1, nullptr, a.xs, a.sxd_is_inv);
     };
     switch (bn) {
     case 128: go(std::integral_constant<int, 128>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}); break;
@@ -138,6 +149,17 @@ void pm_launch_dense_wmma_s8(int bn, const uint8_t* W, int rows, int K, int N,
     case 64:  launch_dense_s8<64,  4, 2>(W, rows, K, N, x1, xs, out, out_stride, zstride, nz, panel_x, s); break;
     case 32:  launch_dense_s8<32,  4, 1>(W, rows, K, N, x1, xs, out, out_stride, zstride, nz, panel_x, s); break;
     default:  launch_dense_s8<16,  4, 1>(W, rows, K, N, x1, xs, out, out_stride, zstride, nz, panel_x, s); break;
+    }
+}
+
+void pm_launch_dense_wmma_s8t16(int bn, const uint8_t* W, int rows, int K, int N,
+                                const int8_t* x1, const float* xs, float* out, int out_stride,
+                                size_t zstride, int nz, int panel_x, cudaStream_t s) {
+    switch (bn) {
+    case 128: launch_dense_s8t16<128, 2, 4>(W, rows, K, N, x1, xs, out, out_stride, zstride, nz, panel_x, s); break;
+    case 64:  launch_dense_s8t16<64,  4, 2>(W, rows, K, N, x1, xs, out, out_stride, zstride, nz, panel_x, s); break;
+    case 32:  launch_dense_s8t16<32,  4, 1>(W, rows, K, N, x1, xs, out, out_stride, zstride, nz, panel_x, s); break;
+    default:  launch_dense_s8t16<16,  4, 1>(W, rows, K, N, x1, xs, out, out_stride, zstride, nz, panel_x, s); break;
     }
 }
 

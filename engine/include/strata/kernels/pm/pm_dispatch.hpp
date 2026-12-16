@@ -92,7 +92,7 @@ inline DenseDispatchPlan select_dense_plan(int rows, int K, int N, int code, int
 
     // Honor explicit legacy STRATA_Q4_WMMA_MIN_N env var if the user set it; otherwise evaluate the cost model.
     const int user_min = env_wmma_min_n_override();
-    const int model_min = (code == 8) ? CalibratedGfx1103::kDenseS8WmmaMinN : CalibratedGfx1103::kDenseSkWmmaMinN;
+    const int model_min = (code == 8 || code == kCodeS8KT16) ? CalibratedGfx1103::kDenseS8WmmaMinN : CalibratedGfx1103::kDenseSkWmmaMinN;
     const int eff_min = (user_min > 0) ? user_min : model_min;
 
     if (N < eff_min) {
@@ -136,7 +136,7 @@ inline DenseDispatchPlan select_dense_plan(int rows, int K, int N, int code, int
     // and the remainder fits cleanly in strip-mined dot4 (1..8 tokens).
     const int tile_n = kDensePareto[static_cast<int>(best_id)].bn;
     const int rem = N % tile_n;
-    if (N > tile_n && rem >= 1 && rem <= 8 && (code == 8 || code == 6 || code == 5 || code == 4)) {
+    if (N > tile_n && rem >= 1 && rem <= 8 && (code == 8 || code == kCodeS8KT16 || code == 6 || code == 5 || code == 4)) {
         const double pad_waste = static_cast<double>(tile_n - rem) / static_cast<double>(N);
         if (pad_waste > CalibratedGfx1103::kHybridTailWasteThr || (tile_n >= 64 && rem <= 6 && N < 256)) {
             const int bulk = N - rem;

@@ -94,6 +94,7 @@ public:
     bool init_adaptive_vocab(int active_slots, const std::string& vocab_file, std::string& err);
     bool using_adaptive_vocab() const;
     int adaptive_vocab_rows() const;
+    const int32_t* adaptive_vocab_ids_dev() const;
     void observe_vocab_tokens(const int* ids, int n);
     bool is_vocab_token_active(int id) const;
     bool warm_seed_vocab(const int* ids, int n, int extra_tok, int max_evict, std::string& err);

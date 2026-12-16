@@ -22,6 +22,9 @@ void pm_launch_dense_wmma_midbit(int code, int bn, const uint8_t* W, int rows, i
 void pm_launch_dense_wmma_s8(int bn, const uint8_t* W, int rows, int K, int N,
                              const int8_t* x1, const float* xs, float* out, int out_stride,
                              size_t zstride, int nz, int panel_x, cudaStream_t s);
+void pm_launch_dense_wmma_s8t16(int bn, const uint8_t* W, int rows, int K, int N,
+                                const int8_t* x1, const float* xs, float* out, int out_stride,
+                                size_t zstride, int nz, int panel_x, cudaStream_t s);
 
 // MoE WMMA shard launchers (bn in {16, 32, 64, 128}, NS=1).
 struct MoeWmmaArgs {
@@ -45,6 +48,7 @@ struct MoeWmmaArgs {
     uint16_t* out_bf16;
     const uint32_t* e8p_tab;
     const uint32_t* trit_tab;
+    int sxd_is_inv;
 };
 
 void pm_launch_moe_wmma_lowbit(int code, bool dn, bool fused_gu, int bn, const MoeWmmaArgs& a, cudaStream_t s);
@@ -71,7 +75,7 @@ void pm_launch_moe_ch4(bool dn, bool act_q8, const uint8_t* sec4, const ExpertDe
                        const uint32_t* e8p_tab, const uint32_t* trit_tab, cudaStream_t s);
 void pm_launch_moe_act(bool out_q8, const uint8_t* sec4, const ExpertDesc* desc, int layer_base,
                        const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu,
-                       void* out, const uint8_t* const* slab_ptrs, cudaStream_t s);
+                       void* out, const uint8_t* const* slab_ptrs, cudaStream_t s, bool sxd_is_inv = false);
 void pm_launch_moe_grouped_f32(bool dn, const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base,
                                const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, int I,
                                const float* act, float* out, const uint32_t* e8p_tab, const uint32_t* trit_tab, cudaStream_t s);
