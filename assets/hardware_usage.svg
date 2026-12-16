@@ -1,75 +1,85 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="820" height="290" viewBox="0 0 820 290">
-<rect width="820" height="290" fill="#ffffff" rx="4"/>
-<text x="16" y="24" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1f2328">Memory Allocation (32.0 GiB DDR5-5600)</text>
-<rect x="104" y="48" width="332" height="162" fill="#fafafa" stroke="#d0d7de" stroke-width="1"/>
-<line x1="104.0" y1="48" x2="104.0" y2="210" stroke="#e8ecf0" stroke-width="1"/>
-<text x="104.0" y="225" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#57606a">0G</text>
-<line x1="187.0" y1="48" x2="187.0" y2="210" stroke="#e8ecf0" stroke-width="1"/>
-<text x="187.0" y="225" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#57606a">8G</text>
-<line x1="270.0" y1="48" x2="270.0" y2="210" stroke="#e8ecf0" stroke-width="1"/>
-<text x="270.0" y="225" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#57606a">16G</text>
-<line x1="353.0" y1="48" x2="353.0" y2="210" stroke="#e8ecf0" stroke-width="1"/>
-<text x="353.0" y="225" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#57606a">24G</text>
-<line x1="436.0" y1="48" x2="436.0" y2="210" stroke="#e8ecf0" stroke-width="1"/>
-<text x="436.0" y="225" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#57606a">32G</text>
-<line x1="314.5" y1="48" x2="314.5" y2="210" stroke="#9a6700" stroke-width="1.2" stroke-dasharray="3,3"/>
-<text x="314.5" y="43" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" fill="#9a6700">75% OS (20.3G)</text>
-<line x1="384.6" y1="48" x2="384.6" y2="210" stroke="#57606a" stroke-width="1.2" stroke-dasharray="3,3"/>
-<text x="384.6" y="43" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" fill="#57606a">OS 27.05G</text>
-<text x="96" y="73" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#24292f">Physical DDR5</text>
-<rect x="104.0" y="58" width="280.6" height="22" fill="#d8dee4"/>
-<rect x="384.6" y="58" width="41.5" height="22" fill="#6e7781"/>
-<rect x="426.1" y="58" width="9.9" height="22" fill="#24292f"/>
-<text x="244.3" y="72.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#24292f">27.05G OS + 4G BIOS VRAM</text>
-<text x="96" y="111" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#24292f">Plain (1x20K)</text>
-<rect x="104.0" y="96" width="140.8" height="22" fill="#0969da"/>
-<rect x="244.8" y="96" width="6.1" height="22" fill="#54aeff"/>
-<rect x="250.9" y="96" width="1.5" height="22" fill="#afb8c1"/>
-<text x="258.4" y="110.5" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#1f2328" stroke="#fafafa" stroke-width="3" paint-order="stroke">14.30 GiB</text>
-<text x="96" y="149" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#24292f">Parallel (2x8K)</text>
-<rect x="104.0" y="134" width="140.8" height="22" fill="#0969da"/>
-<rect x="244.8" y="134" width="5.9" height="22" fill="#54aeff"/>
-<rect x="250.7" y="134" width="1.5" height="22" fill="#afb8c1"/>
-<text x="258.2" y="148.5" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#1f2328" stroke="#fafafa" stroke-width="3" paint-order="stroke">14.28 GiB</text>
-<text x="96" y="187" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#24292f">MTP (1x8K)</text>
-<rect x="104.0" y="172" width="140.8" height="22" fill="#0969da"/>
-<rect x="244.8" y="172" width="9.2" height="22" fill="#54aeff"/>
-<rect x="254.0" y="172" width="1.6" height="22" fill="#afb8c1"/>
-<text x="261.6" y="186.5" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#1f2328" stroke="#fafafa" stroke-width="3" paint-order="stroke">14.61 GiB</text>
-<rect x="16" y="237" width="9" height="9" fill="#0969da"/>
-<text x="29" y="245" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" fill="#57606a">Weights (13.57G)</text>
-<rect x="122" y="237" width="9" height="9" fill="#54aeff"/>
-<text x="135" y="245" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" fill="#57606a">KV/GDN/Scratch/MTP</text>
-<rect x="246" y="237" width="9" height="9" fill="#afb8c1"/>
-<text x="259" y="245" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" fill="#57606a">OS/KFD (~0.14G)</text>
-<rect x="352" y="237" width="9" height="9" fill="#6e7781"/>
-<text x="365" y="245" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" fill="#57606a">BIOS VRAM (4G)</text>
-<text x="16" y="276" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a">Zero ROCm runtime · NVMe-only (0 B idle): PLE-Q4 11.52 GB · embed_tokens 520 MiB · Vision 893 MB</text>
-<text x="466" y="24" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1f2328">Sustained Power &amp; SCLK (40 W PPT)</text>
-<rect x="564" y="48" width="238" height="162" fill="#fafafa" stroke="#d0d7de" stroke-width="1"/>
-<line x1="564.0" y1="48" x2="564.0" y2="210" stroke="#e8ecf0" stroke-width="1"/>
-<text x="564.0" y="225" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#57606a">0W</text>
-<line x1="616.9" y1="48" x2="616.9" y2="210" stroke="#e8ecf0" stroke-width="1"/>
-<text x="616.9" y="225" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#57606a">10W</text>
-<line x1="669.8" y1="48" x2="669.8" y2="210" stroke="#e8ecf0" stroke-width="1"/>
-<text x="669.8" y="225" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#57606a">20W</text>
-<line x1="722.7" y1="48" x2="722.7" y2="210" stroke="#e8ecf0" stroke-width="1"/>
-<text x="722.7" y="225" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#57606a">30W</text>
-<line x1="775.6" y1="48" x2="775.6" y2="210" stroke="#e8ecf0" stroke-width="1"/>
-<text x="775.6" y="225" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#57606a">40W</text>
-<line x1="775.6" y1="48" x2="775.6" y2="210" stroke="#cf222e" stroke-width="1.4" stroke-dasharray="3,3"/>
-<text x="775.6" y="43" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#cf222e">40 W PPT</text>
-<text x="556" y="76" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#24292f">Decode B=1</text>
-<rect x="564" y="61" width="202.0" height="22" fill="#0969da" fill-opacity="0.88"/>
-<text x="760.0" y="75.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#ffffff">38.2W · 2663 MHz</text>
-<text x="556" y="113" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#24292f">Decode B=2</text>
-<rect x="564" y="98" width="190.9" height="22" fill="#0969da" fill-opacity="0.88"/>
-<text x="748.9" y="112.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#ffffff">36.1W · 2470 MHz</text>
-<text x="556" y="150" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#24292f">Decode MTP</text>
-<rect x="564" y="135" width="162.9" height="22" fill="#8250df" fill-opacity="0.88"/>
-<text x="720.9" y="149.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#ffffff">30.8W · 2258 MHz</text>
-<text x="556" y="187" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#24292f">Prefill 4K</text>
-<rect x="564" y="172" width="212.6" height="22" fill="#cf222e" fill-opacity="0.88"/>
-<text x="770.6" y="186.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#ffffff">40.2W · 2326 MHz</text>
-<text x="564" y="245" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" fill="#57606a">Performance 40W PPT (STAPM ~31W long-run)</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="354" viewBox="0 0 920 354">
+<rect x="0.0" y="0.0" width="920.0" height="354.0" fill="#ffffff" rx="4.0"/>
+<text x="16.0" y="24.0" text-anchor="start" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.2" fill="#1f2328" font-weight="600">Memory Allocation (32.0 GiB DDR5-5600 UMA)</text>
+<rect x="114.0" y="54.0" width="360.0" height="196.0" fill="#fafafa" stroke="#d0d7de" stroke-width="1.00"/>
+<line x1="114.0" y1="54.0" x2="114.0" y2="250.0" stroke="#e8ecf0" stroke-width="1.00"/>
+<text x="114.0" y="265.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a">0G</text>
+<line x1="204.0" y1="54.0" x2="204.0" y2="250.0" stroke="#e8ecf0" stroke-width="1.00"/>
+<text x="204.0" y="265.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a">8G</text>
+<line x1="294.0" y1="54.0" x2="294.0" y2="250.0" stroke="#e8ecf0" stroke-width="1.00"/>
+<text x="294.0" y="265.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a">16G</text>
+<line x1="384.0" y1="54.0" x2="384.0" y2="250.0" stroke="#e8ecf0" stroke-width="1.00"/>
+<text x="384.0" y="265.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a">24G</text>
+<line x1="474.0" y1="54.0" x2="474.0" y2="250.0" stroke="#e8ecf0" stroke-width="1.00"/>
+<text x="474.0" y="265.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a">32G</text>
+<line x1="339.0" y1="54.0" x2="339.0" y2="250.0" stroke="#9a6700" stroke-width="1.30" stroke-dasharray="3,3"/>
+<text x="339.0" y="47.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.8" fill="#9a6700" font-weight="600">GTT / cgroup cap (20G)</text>
+<line x1="440.5" y1="54.0" x2="440.5" y2="250.0" stroke="#57606a" stroke-width="1.20" stroke-dasharray="3,3"/>
+<text x="440.5" y="47.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.8" fill="#57606a">OS 29.02G</text>
+<text x="106.0" y="77.1" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.0" fill="#24292f">Physical DDR5</text>
+<rect x="114.0" y="62.6" width="326.5" height="22.0" fill="#d8dee4"/>
+<rect x="440.5" y="62.6" width="22.5" height="22.0" fill="#6e7781"/>
+<rect x="463.0" y="62.6" width="11.0" height="22.0" fill="#24292f"/>
+<text x="277.2" y="77.1" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.0" fill="#24292f">29.02G OS + 2G BIOS VRAM</text>
+<text x="106.0" y="116.3" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.0" fill="#24292f">Plain (1x8K)</text>
+<rect x="114.0" y="101.8" width="152.7" height="22.0" fill="#0969da"/>
+<rect x="266.7" y="101.8" width="3.6" height="22.0" fill="#54aeff"/>
+<rect x="270.3" y="101.8" width="1.7" height="22.0" fill="#afb8c1"/>
+<text x="278.0" y="116.3" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.2" fill="#1f2328" font-weight="600" stroke="#fafafa" stroke-width="3.0" paint-order="stroke">14.04 GiB</text>
+<text x="106.0" y="155.5" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.0" fill="#24292f">Parallel (2x8K)</text>
+<rect x="114.0" y="141.0" width="152.7" height="22.0" fill="#0969da"/>
+<rect x="266.7" y="141.0" width="5.1" height="22.0" fill="#54aeff"/>
+<rect x="271.7" y="141.0" width="1.6" height="22.0" fill="#afb8c1"/>
+<text x="279.3" y="155.5" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.2" fill="#1f2328" font-weight="600" stroke="#fafafa" stroke-width="3.0" paint-order="stroke">14.16 GiB</text>
+<text x="106.0" y="194.7" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.0" fill="#24292f">MTP (1x8K)</text>
+<rect x="114.0" y="180.2" width="152.7" height="22.0" fill="#0969da"/>
+<rect x="266.7" y="180.2" width="7.9" height="22.0" fill="#54aeff"/>
+<rect x="274.5" y="180.2" width="1.8" height="22.0" fill="#afb8c1"/>
+<text x="282.3" y="194.7" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.2" fill="#1f2328" font-weight="600" stroke="#fafafa" stroke-width="3.0" paint-order="stroke">14.43 GiB</text>
+<text x="106.0" y="233.9" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.0" fill="#24292f">MTP (1x32K def)</text>
+<rect x="114.0" y="219.4" width="152.7" height="22.0" fill="#0969da"/>
+<rect x="266.7" y="219.4" width="11.6" height="22.0" fill="#54aeff"/>
+<rect x="278.2" y="219.4" width="1.9" height="22.0" fill="#afb8c1"/>
+<text x="286.2" y="233.9" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.2" fill="#1f2328" font-weight="600" stroke="#fafafa" stroke-width="3.0" paint-order="stroke">14.77 GiB</text>
+<rect x="16.0" y="279.0" width="9.0" height="9.0" fill="#0969da"/>
+<text x="29.0" y="287.0" text-anchor="start" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.0" fill="#57606a">Weights (13.57G)</text>
+<rect x="150.0" y="279.0" width="9.0" height="9.0" fill="#54aeff"/>
+<text x="163.0" y="287.0" text-anchor="start" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.0" fill="#57606a">KV/GDN/Scratch/MTP (24K EMA + 4M snap)</text>
+<rect x="16.0" y="296.0" width="9.0" height="9.0" fill="#afb8c1"/>
+<text x="29.0" y="304.0" text-anchor="start" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.0" fill="#57606a">OS/KFD (~0.16G)</text>
+<rect x="150.0" y="296.0" width="9.0" height="9.0" fill="#6e7781"/>
+<text x="163.0" y="304.0" text-anchor="start" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.0" fill="#57606a">BIOS VRAM (2G)</text>
+<text x="16.0" y="340.0" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.8" fill="#57606a">Zero ROCm runtime · 4 MiB fixed streaming snap buf · NVMe-only (0 B idle): PLE-Q4 11.52 GB · embed_tokens 496.4 MiB · Vision 852 MiB</text>
+<text x="508.0" y="24.0" text-anchor="start" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.2" fill="#1f2328" font-weight="600">Power &amp; SCLK (40 W PPT Burst vs STAPM)</text>
+<rect x="626.0" y="54.0" width="274.0" height="196.0" fill="#fafafa" stroke="#d0d7de" stroke-width="1.00"/>
+<line x1="626.0" y1="54.0" x2="626.0" y2="250.0" stroke="#e8ecf0" stroke-width="1.00"/>
+<text x="626.0" y="265.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a">0W</text>
+<line x1="686.9" y1="54.0" x2="686.9" y2="250.0" stroke="#e8ecf0" stroke-width="1.00"/>
+<text x="686.9" y="265.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a">10W</text>
+<line x1="747.8" y1="54.0" x2="747.8" y2="250.0" stroke="#e8ecf0" stroke-width="1.00"/>
+<text x="747.8" y="265.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a">20W</text>
+<line x1="808.7" y1="54.0" x2="808.7" y2="250.0" stroke="#e8ecf0" stroke-width="1.00"/>
+<text x="808.7" y="265.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a">30W</text>
+<line x1="869.6" y1="54.0" x2="869.6" y2="250.0" stroke="#e8ecf0" stroke-width="1.00"/>
+<text x="869.6" y="265.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#57606a">40W</text>
+<line x1="802.6" y1="54.0" x2="802.6" y2="250.0" stroke="#9a6700" stroke-width="1.10" stroke-dasharray="3,3"/>
+<text x="802.6" y="47.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.6" fill="#9a6700">~29W STAPM</text>
+<line x1="869.6" y1="54.0" x2="869.6" y2="250.0" stroke="#cf222e" stroke-width="1.30" stroke-dasharray="3,3"/>
+<text x="869.6" y="47.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.0" fill="#cf222e" font-weight="600">40W PPT</text>
+<text x="618.0" y="77.1" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.8" fill="#24292f">Decode B=1</text>
+<rect x="626.0" y="62.6" width="232.6" height="22.0" fill="#0969da" fill-opacity="0.88"/>
+<text x="852.6" y="77.1" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.8" fill="#ffffff" font-weight="600">38.2W · 2663 MHz</text>
+<text x="618.0" y="116.3" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.8" fill="#24292f">Decode B=2</text>
+<rect x="626.0" y="101.8" width="219.8" height="22.0" fill="#0969da" fill-opacity="0.88"/>
+<text x="839.8" y="116.3" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.8" fill="#ffffff" font-weight="600">36.1W · 2470 MHz</text>
+<text x="618.0" y="155.5" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.8" fill="#24292f">MTP (PPT)</text>
+<rect x="626.0" y="141.0" width="220.4" height="22.0" fill="#8250df" fill-opacity="0.88"/>
+<text x="840.4" y="155.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.8" fill="#ffffff" font-weight="600">36.2W · 2520 MHz</text>
+<text x="618.0" y="194.7" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.8" fill="#24292f">MTP (STAPM)</text>
+<rect x="626.0" y="180.2" width="175.4" height="22.0" fill="#a371f7" fill-opacity="0.88"/>
+<text x="795.4" y="194.7" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.8" fill="#ffffff" font-weight="600">28.8W · 2290 MHz</text>
+<text x="618.0" y="233.9" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.8" fill="#24292f">Prefill 4K</text>
+<rect x="626.0" y="219.4" width="244.8" height="22.0" fill="#cf222e" fill-opacity="0.88"/>
+<text x="864.8" y="233.9" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.8" fill="#ffffff" font-weight="600">40.2W · 2326 MHz</text>
+<text x="508.0" y="285.0" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.6" fill="#57606a">hwmon1/power1_average &amp; freq1_input (gpu_busy &gt;= 75%)</text>
 </svg>

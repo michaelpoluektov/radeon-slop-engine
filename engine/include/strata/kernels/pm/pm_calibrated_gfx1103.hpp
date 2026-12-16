@@ -24,13 +24,13 @@ struct CalibratedGfx1103 {
     static constexpr double kWmmaSplitOverheadS = 14.0e-6;
     static constexpr double kDispAqlS = 4.0e-6;
 
-    // Model-derived regime boundaries (validated against analytical cost model):
-    //   - Dense S8_K stays DRAM-bound on strip-mined Q8_1 v_dot4 (NT_tile=4, <=56 VGPR) up to M=24;
-    //     1-slice WMMA takes over at M >= 25.
-    //   - Dense S4_K..S6_K (0.52..0.77 B/w) crosses over to 1-slice WMMA at M >= 16.
+    // Model-derived regime boundaries (calibrated against #61 29-point roofline sweep on gfx1103):
+    //   - Dense S8_K stays DRAM-bound on strip-mined Q8_1 v_dot4 (NT_tile=4, <=56 VGPR) up to N=16;
+    //     at N>=17 dot4 launches >=3 Y-blocks (weight re-reads), so 1-slice WMMA takes over at N >= 17.
+    //   - Dense S4_K..S6_K (0.52..0.77 B/w) crosses over to 1-slice WMMA at N >= 16.
     //   - Routed MoE v_dot4 ceiling raised from c<=4 to c<=8 (eliminating 2..3.2x BN=16 WMMA padding waste).
-    //   - Hybrid WMMA + v_dot4 tail triggers when WMMA tile padding waste > 15% on non-power-of-2 N.
-    static constexpr int kDenseS8WmmaMinN = 25;
+    //   - Hybrid WMMA + v_dot4 tail evaluates all candidate WMMA BN tiles when non-pow2 remainder is in 1..8.
+    static constexpr int kDenseS8WmmaMinN = 17;
     static constexpr int kDenseSkWmmaMinN = 16;
     static constexpr int kMoeDot4MaxC = 8;
     static constexpr int kNtLoadMaxN = 8;          // Use RDNA3 SLC non-temporal weight loads for N <= 8 (#8 A2)

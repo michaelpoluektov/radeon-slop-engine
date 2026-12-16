@@ -53,11 +53,17 @@ constexpr double predict_gemm_time_s(const GemmShape& s, const KernelConfigDesc&
     const double w_bytes = static_cast<double>(s.rows) * static_cast<double>(s.K) * bpw;
     const double act_in_b = static_cast<double>(s.N) * static_cast<double>(s.K) * (c.is_wmma ? 1.0625 * s.slices : 1.125);
     const double act_out_b = static_cast<double>(s.N) * static_cast<double>(s.rows) * 4.0;
-    const double q_dram = w_bytes + act_in_b + act_out_b;
-
-    // Grid CTA count & wave quantization efficiency on 12 CUs
+    // Grid CTA count & wave quantization efficiency on 12 CUs.
+    // Non-WMMA dense dot4 launches ceil(N / 8) Y-blocks (pm_gemv_moe.cu:375), re-reading weights per 8-token
+    // slice with partial GL2 reuse on subsequent passes (small matrices fitting in 2 MiB GL2 stay mostly warm).
     const int n_tiles_m = ceil_div(s.rows, c.bm);
-    const int n_tiles_n = c.is_wmma ? ceil_div(s.N, c.bn) : 1; // dot4 strip-mines N inside single weight pass
+    const int n_tiles_n = c.is_wmma ? ceil_div(s.N, c.bn)
+                                    : ((c.family == KernelFamily::DenseGemvDot4) ? ceil_div(s.N, 8) : 1);
+    const bool fits_l2 = (w_bytes <= static_cast<double>(Gfx1103::kL2Bytes) * 0.75);
+    const double w_reread = (c.family == KernelFamily::DenseGemvDot4 && n_tiles_n > 1)
+                                ? (1.0 + static_cast<double>(n_tiles_n - 1) * (fits_l2 ? 0.15 : 0.65))
+                                : 1.0;
+    const double q_dram = w_bytes * w_reread + act_in_b + act_out_b;
     const int total_ctas = n_tiles_m * n_tiles_n * c.split_k;
 
     const int w_simd = Gfx1103::waves_per_simd(c.est_vgpr);

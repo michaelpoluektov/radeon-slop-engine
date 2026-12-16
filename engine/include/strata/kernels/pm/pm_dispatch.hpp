@@ -24,11 +24,11 @@ enum class DenseConfigId : uint8_t {
 inline constexpr KernelConfigDesc kDensePareto[] = {
     {static_cast<uint8_t>(DenseConfigId::Dot4Nt1),    KernelFamily::DenseGemvDot4, 4,   1, 256, 128,  40,    0, 1, true,  false},
     {static_cast<uint8_t>(DenseConfigId::Dot4Nt2),    KernelFamily::DenseGemvDot4, 4,   2, 256, 128,  46,    0, 1, true,  false},
-    {static_cast<uint8_t>(DenseConfigId::Dot4Nt4),    KernelFamily::DenseGemvDot4, 4,   4, 256, 128,  54,    0, 1, false, false},
-    {static_cast<uint8_t>(DenseConfigId::Wmma64x16),  KernelFamily::DenseWmma,    64,  16,  64, 128, 112, 16384, 1, false, true},
-    {static_cast<uint8_t>(DenseConfigId::Wmma64x32),  KernelFamily::DenseWmma,    64,  32,  64, 128, 120, 20480, 1, false, true},
-    {static_cast<uint8_t>(DenseConfigId::Wmma64x64),  KernelFamily::DenseWmma,    64,  64,  64, 256, 118, 24576, 1, false, true},
-    {static_cast<uint8_t>(DenseConfigId::Wmma64x128), KernelFamily::DenseWmma,    64, 128,  64, 256, 116, 32256, 1, false, true},
+    {static_cast<uint8_t>(DenseConfigId::Dot4Nt4),    KernelFamily::DenseGemvDot4, 4,   4, 256, 128,  54,     0, 1, false, false},
+    {static_cast<uint8_t>(DenseConfigId::Wmma64x16),  KernelFamily::DenseWmma,    64,  16,  64, 128, 112, 10880, 1, false, true},
+    {static_cast<uint8_t>(DenseConfigId::Wmma64x32),  KernelFamily::DenseWmma,    64,  32,  64, 128, 120, 13056, 1, false, true},
+    {static_cast<uint8_t>(DenseConfigId::Wmma64x64),  KernelFamily::DenseWmma,    64,  64,  64, 256, 118, 17408, 1, false, true},
+    {static_cast<uint8_t>(DenseConfigId::Wmma64x128), KernelFamily::DenseWmma,    64, 128,  64, 256, 116, 26112, 1, false, true},
 };
 
 struct DenseDispatchPlan {
@@ -132,18 +132,26 @@ inline DenseDispatchPlan select_dense_plan(int rows, int K, int N, int code, int
     plan.wmma_bulk_n = N;
     plan.tail_dot4_n = 0;
 
-    // Hybrid WMMA bulk + dot4 tail for non-power-of-2 N when final partial WMMA tile wastes >15%
-    // and the remainder fits cleanly in strip-mined dot4 (1..8 tokens).
-    const int tile_n = kDensePareto[static_cast<int>(best_id)].bn;
-    const int rem = N % tile_n;
-    if (N > tile_n && rem >= 1 && rem <= 8 && (code == 8 || code == kCodeS8KT16 || code == 6 || code == 5 || code == 4)) {
-        const double pad_waste = static_cast<double>(tile_n - rem) / static_cast<double>(N);
-        if (pad_waste > CalibratedGfx1103::kHybridTailWasteThr || (tile_n >= 64 && rem <= 6 && N < 256)) {
+    // Hybrid WMMA bulk + dot4 tail for non-power-of-2 N: evaluate across ALL candidate WMMA tiles
+    // (64*k + rem / 128*k + rem for rem in 1..8) so e.g. N=129 picks 64x128(128)+dot4(1) and N=193 picks 64x64(192)+dot4(1)
+    // instead of committing to a padded narrower WMMA tile.
+    if (code == 8 || code == kCodeS8KT16 || code == 6 || code == 5 || code == 4) {
+        double best_hyb_t = best_t * 0.98;
+        for (int i = 3; i <= 6; ++i) {
+            const auto& cfg = kDensePareto[i];
+            const int bn = cfg.bn;
+            if (N <= bn) continue;
+            const int rem = N % bn;
+            if (rem < 1 || rem > 8) continue;
             const int bulk = N - rem;
+            const double pad_waste = static_cast<double>(bn - rem) / static_cast<double>(N);
+            if (!(pad_waste > CalibratedGfx1103::kHybridTailWasteThr || (bn >= 64 && rem <= 8 && N <= 512))) continue;
             const double t_hybrid =
-                predict_gemm_time_s(GemmShape{rows, K, bulk, code, shape.slices, graph_aql}, kDensePareto[static_cast<int>(best_id)]) +
+                predict_gemm_time_s(GemmShape{rows, K, bulk, code, shape.slices, graph_aql}, cfg) +
                 predict_gemm_time_s(GemmShape{rows, K, rem, code, 1, graph_aql}, kDensePareto[static_cast<int>(pick_dot4(rem))]);
-            if (t_hybrid < best_t * 0.98) {
+            if (t_hybrid < best_hyb_t) {
+                best_hyb_t = t_hybrid;
+                plan.main_cfg = static_cast<DenseConfigId>(cfg.id);
                 plan.wmma_bulk_n = bulk;
                 plan.tail_dot4_n = rem;
             }
@@ -151,6 +159,7 @@ inline DenseDispatchPlan select_dense_plan(int rows, int K, int N, int code, int
     }
 
     // Split-K for low-row-count dense matrices (e.g. QKV/K/V 512 rows, HC down 256 rows) to saturate 12 CUs
+    const int tile_n = kDensePareto[static_cast<int>(plan.main_cfg)].bn;
     const int m_blocks = ceil_div(rows, 64);
     const int n_blocks = ceil_div(plan.wmma_bulk_n, tile_n);
     const int base_ctas = m_blocks * n_blocks;

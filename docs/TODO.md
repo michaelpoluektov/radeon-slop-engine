@@ -1,6 +1,6 @@
 # Engine
 
-- [x] Get rid of `ROCm` runtime (direct `/dev/kfd` + HSA AQL backend, `3.96 MiB` binary at `1e9bd4f`, `672` kernels, `1` VGPR-spilling / `4` private-scratch kernels, 5 `DT_NEEDED` libs, zero-ROCm Nix closure; Phase-2 kernel unification targets `0` spills & `<=210` kernels)
+- [x] Get rid of `ROCm` runtime (direct `/dev/kfd` + HSA AQL backend, **`3.64 MiB`** binary, **`755.0 KiB`** `.hip_fatbin`, **`506`** GPU kernels across 34 TUs, **`0` spills**, max VGPR `128`, max TU `7.28 s`, 5 `DT_NEEDED` libs, zero-ROCm Nix closure)
 - [x] RAM usage reduction (`14.04 GiB` plain 8K / `14.16 GiB` `B=2` 8K / `14.41 GiB` MTP 8K / `14.75 GiB` MTP 32K default; `F1–F8` scratch aliasing `-130 MiB`, adaptive sparse `S8_K` draft vocab `-65 MiB`, fixed `4 MiB` streaming snapshot buffer `kSnapChunkBytes`, RecoverSSM Cached-`u_t` `-3.8 MiB`, Vision host peak `883 → 41 MiB`, MTP Sec4 `-492 MiB`, `untracked_allocs=0 host_untracked_allocs=0` via `Q4_TRAP_HOST_ALLOC=1`)
 - [x] Eliminate 16.1% cold-load stall (`6.4–12.5 s → 0.52 s`; total cold load `5.2–6.1 s` via non-coherent GTT experts + `2×32 MiB` async GPU blit + persistent `DirectIoThreadPool`)
 - [x] Wire in native Rust harness (`chardx`, `LOAD_PROGRESS` IPC, KV/GDN snapshots, engine-dictated defaults)
@@ -9,7 +9,7 @@
 - [x] Dynamic cost-benefit speculative decoding (`M<=16`, opt-in `--mtp-tree`, `TierC` `ExpertCostModel`, adaptive sparse `S8_K` draft vocab — Phase-2 default `M=24,576` + zero-alloc `Q4AVEMA2` persistent Global EMA + `StateDirectory` — zero-spill O(1)-in-`K` radix GPU sampler, `lm_head` `N=5..7` GEMV, phase-dependent `DECODE` temperature FSM + temperature-optimal MTP policy, ShadowSAM + suffix preservation across snapshots)
 - [x] Performance-model-driven kernel unification (`QuantGemvEngine`, `QuantWmmaEngine`, `QsaAttnEngine`, `GdnEngine`, `QsaSelectEngine`, `0` spills, balanced parallel TU builds) + Harness mean & live TPS telemetry
 - [ ] `B=2` + speculative decoding (joint `B=2` verify over `4–6` tokens — see [PERF_RESEARCH.md](PERF_RESEARCH.md))
-- [ ] A/B test `STRATA_HALO_Q4_MTP_BITS=4` vs default `8` in the post-merge thermally-safe benchmark pass
+- [x] A/B test `STRATA_HALO_Q4_MTP_BITS=4` vs default `8` in the post-merge thermally-safe benchmark pass (`=4` wins drafting `-4.2%..-15.4%` & E2E `+0.3% T=0 / +2.0% T=1.0`, ~26–33 MiB lower RAM, zero acceptance drop — see [BENCHMARK.md §6.4](BENCHMARK.md#64-bursts-3--4--drafting-scaling---bench-draft-mtp_bits8-vs-4-ab--linear-vs-tree-e2e-gen128); default kept at `8` pending user sign-off)
 - [ ] Steering vectors?
 
 # Harness (`chardx`)
