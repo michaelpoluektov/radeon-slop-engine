@@ -145,6 +145,74 @@ int main() {
         em.on_commit_ridx(fake_ridx, ctoks, 1);
         pol.observe_round(4, 6, 65.0f, 60.0f);
 
+        // 3e. VerifyCostModel Commit 8 radix sampler (+0.20 ms at T>0) & lm_head N=5..7 GEMV discount
+        const VerifyCostModel cm = VerifyCostModel::post_opt_v2();
+        const float v_n6_greedy = cm.predict_verify_ms_unscaled(6, 500.0f, 256, false, false);
+        const float v_n6_sampled = cm.predict_verify_ms_unscaled(6, 500.0f, 256, false, true);
+        CHK(std::fabs((v_n6_sampled - v_n6_greedy) - cm.sampled_radix_extra_ms) < 1e-4f, "radix sampler delta mismatch");
+        const float v_n7 = cm.predict_verify_ms_unscaled(7, 500.0f, 256, false, false);
+        const float v_n8 = cm.predict_verify_ms_unscaled(8, 500.0f, 256, false, false);
+        CHK(std::fabs((v_n8 - v_n7) - (cm.r2_slope_ms + cm.bump_n8_ms)) < 1e-4f && cm.bump_n8_ms > 0.5f,
+            "Commit 8 lm_head N=5..7 GEMV -> N=8 WMMA step mismatch");
+
+        // 3f. DraftCalibrator smooth monotonicity across T in [0.0, 1.3] (no T->0+ jump discontinuity)
+        DraftCalibrator cal;
+        DraftTopK mid_dk{};
+        mid_dk.count = 2;
+        mid_dk.ids[0] = 10; mid_dk.probs[0] = 0.40f;
+        mid_dk.ids[1] = 11; mid_dk.probs[1] = 0.25f;
+        mid_dk.entropy = 1.4f;
+        float ph0[4], ph_eps[4], ph03[4], ph07[4], ph10[4], ph13[4];
+        cal.calibrate(mid_dk, 0.0f, ph0);
+        cal.calibrate(mid_dk, 0.001f, ph_eps);
+        cal.calibrate(mid_dk, 0.3f, ph03);
+        cal.calibrate(mid_dk, 0.7f, ph07);
+        cal.calibrate(mid_dk, 1.0f, ph10);
+        cal.calibrate(mid_dk, 1.3f, ph13);
+        CHK(std::fabs(ph0[0] - ph_eps[0]) < 0.005f, "DraftCalibrator discontinuity at T -> 0+");
+        CHK(ph0[0] > ph03[0] && ph03[0] > ph07[0] && ph07[0] > ph10[0] && ph10[0] > ph13[0],
+            "DraftCalibrator rank-0 p_hat must decrease smoothly with temperature");
+        CHK((ph03[0] - ph10[0]) > 0.70f * (ph0[0] - ph10[0]),
+            "T=0.3 calibration should reflect near-greedy acceptance saturation");
+
+        // 3g. DynamicMtpPolicy auto-depth across T=0.0/0.3/0.7/1.0 + mid-gen T=1.0->T=0.3 EMA reset (preserving latency_scale)
+        DynamicMtpPolicy::Config lcfg{};
+        lcfg.max_n = 16;
+        lcfg.allow_branching = false;
+        DynamicMtpPolicy tpol(lcfg, VerifyCostModel::post_opt_v2());
+        DraftTopK mod_root{};
+        mod_root.count = 1; mod_root.ids[0] = 800; mod_root.probs[0] = 0.92f; mod_root.entropy = 0.4f;
+        auto mod_cont = [](const Tree16Host& t, const int parents[4], int b, DraftTopK out[4]) noexcept {
+            for (int i = 0; i < b; ++i) {
+                out[i] = DraftTopK{};
+                out[i].count = 1;
+                out[i].ids[0] = t.token_id[parents[i]] + 1;
+                out[i].probs[0] = 0.92f;
+                out[i].entropy = 0.4f;
+            }
+        };
+        const int n_t0 = tpol.build_tree(42, mod_root, em, 256, 16, 0.0f, mod_cont).n;
+        tpol.reset_sequence();
+        const int n_t03 = tpol.build_tree(42, mod_root, em, 256, 16, 0.3f, mod_cont).n;
+        tpol.reset_sequence();
+        const int n_t07 = tpol.build_tree(42, mod_root, em, 256, 16, 0.7f, mod_cont).n;
+        tpol.reset_sequence();
+        const int n_t10 = tpol.build_tree(42, mod_root, em, 256, 16, 1.0f, mod_cont).n;
+        CHK(n_t0 >= n_t03 && n_t03 >= n_t07 && n_t07 >= n_t10 && n_t10 >= 4 && n_t03 > n_t10,
+            "DynamicMtpPolicy should auto-adjust verify depth across T=0.0/0.3/0.7/1.0");
+
+        // Mid-generation T=1.0 -> T=0.3 transition: stale T=1.0 eta/lambda/alpha must NOT leak into T=0.3,
+        // while hardware thermal latency_scale MUST be preserved.
+        tpol.calibrator().eta_ema = 0.68f;
+        tpol.set_lambda_tok_per_ms(0.025f);
+        tpol.set_alpha_prior(0.45f);
+        tpol.cost_model().latency_scale = 1.18f;
+        const int n_after_switch = tpol.build_tree(42, mod_root, em, 256, 16, 0.3f, mod_cont).n;
+        CHK(std::fabs(tpol.calibrator().eta_ema - 1.0f) < 1e-5f, "stale T=1.0 eta_ema leaked into T=0.3");
+        CHK(tpol.lambda_tok_per_ms() > 0.040f && tpol.alpha_prior() > 0.74f, "T=0.3 priors not re-seeded on switch");
+        CHK(std::fabs(tpol.cost_model().latency_scale - 1.18f) < 1e-5f, "hardware latency_scale was clobbered on temp switch");
+        CHK(n_after_switch >= n_t10, "depth failed to recover after T=1.0 -> T=0.3 switch");
+
         g_count_allocs.store(false, std::memory_order_relaxed);
         CHK(g_hot_allocs.load(std::memory_order_relaxed) == 0, "hot dynamic policy path allocated heap memory!");
     }

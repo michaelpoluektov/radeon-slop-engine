@@ -6,6 +6,7 @@
 
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -20,7 +21,7 @@ enum class HarnessCmdKind {
     Invalid = 0,
     LegacyGen,     // GEN <max_new> [k=v ...] <id,id,...>
     Prefill,       // PREFILL <slot> [image=<path> ...] <id,id,...>
-    Decode,        // DECODE <slot> <max_new> [temp=F top_p=F top_k=N min_p=F seed=N spec=0|1 stop=id,id]
+    Decode,        // DECODE <slot> <max_new> [temp=F top_p=F top_k=N min_p=F seed=N spec=0|1 stop=id,id post_temp=F think_start_id=N think_end_id=N in_think=0|1]
     Stop,          // STOP [<slot>]
     SlotReset,     // SLOT_RESET <slot>
     SlotTruncate,  // SLOT_TRUNCATE <slot> <new_pos>
@@ -48,6 +49,10 @@ struct HarnessCmd {
     float min_p = 0.0f;
     int top_k = 64;
     uint64_t seed = 0;
+    float post_temp = -1.0f;    // < 0 disables phase-dependent temperature switching
+    int think_start_id = -1;    // token ID that enters thinking phase (< 0 disables)
+    int think_end_id = -1;      // token ID that exits thinking phase (< 0 disables)
+    int in_think = 0;           // initial FSM state: 1 if prompt opened <think>, 0 otherwise
     std::string path;
     std::vector<std::string> images;
     std::vector<int> ids;
@@ -68,10 +73,58 @@ struct HarnessCmd {
         min_p = 0.0f;
         top_k = 64;
         seed = 0;
+        post_temp = -1.0f;
+        think_start_id = -1;
+        think_end_id = -1;
+        in_think = 0;
         path.clear();
         images.clear();
         ids.clear();
         stop_ids.clear();
+    }
+};
+
+// Zero-alloc 2-state FSM tracking <think> vs post-</think> active sampling temperature.
+// Disabled whenever post_temp < 0 (preserves 100% legacy single-temperature behavior).
+struct PhaseTempFsm {
+    float think_temp = 0.0f;
+    float post_temp = -1.0f;
+    int think_start_id = -1;
+    int think_end_id = -1;
+    bool in_think = false;
+
+    bool enabled() const noexcept { return post_temp >= 0.0f; }
+
+    float active_temp() const noexcept {
+        if (!enabled()) return think_temp;
+        return in_think ? think_temp : post_temp;
+    }
+
+    // Advance FSM on one committed token; returns true iff active_temp() changed.
+    bool observe(int tok) noexcept {
+        if (!enabled()) return false;
+        const float before = active_temp();
+        if (think_start_id >= 0 && tok == think_start_id) {
+            in_think = true;
+        } else if (think_end_id >= 0 && tok == think_end_id) {
+            in_think = false;
+        }
+        return active_temp() != before;
+    }
+
+    // Advance FSM across a span of committed tokens; returns true iff active_temp() changed.
+    bool observe_span(const int* toks, int n) noexcept {
+        if (!enabled() || !toks || n <= 0) return false;
+        const float before = active_temp();
+        for (int i = 0; i < n; ++i) {
+            const int tok = toks[i];
+            if (think_start_id >= 0 && tok == think_start_id) {
+                in_think = true;
+            } else if (think_end_id >= 0 && tok == think_end_id) {
+                in_think = false;
+            }
+        }
+        return active_temp() != before;
     }
 };
 
@@ -119,6 +172,18 @@ inline double parse_double_sv(std::string_view s) noexcept {
     std::memcpy(buf, s.data(), n);
     buf[n] = '\0';
     return std::atof(buf);
+}
+
+inline bool parse_float_strict(std::string_view s, float& out) noexcept {
+    if (s.empty() || s.size() >= 64) return false;
+    char buf[64];
+    std::memcpy(buf, s.data(), s.size());
+    buf[s.size()] = '\0';
+    char* end = nullptr;
+    const double v = std::strtod(buf, &end);
+    if (end != buf + s.size() || !std::isfinite(v)) return false;
+    out = static_cast<float>(v);
+    return true;
 }
 
 inline int parse_int_loose(std::string_view s) noexcept {
@@ -309,7 +374,7 @@ inline bool parse_harness_cmd(std::string_view line, HarnessCmd& out, std::strin
     }
     if (op == "DECODE") {
         if (w.size() < 3 || !parse_int_strict(w[1], out.slot) || out.slot < 0 || !parse_int_strict(w[2], out.max_new) || out.max_new < 0) {
-            err = "expected: DECODE <slot> <max_new> [temp=F top_p=F top_k=N min_p=F seed=N spec=0|1 stop=id,id]";
+            err = "expected: DECODE <slot> <max_new> [temp=F top_p=F top_k=N min_p=F seed=N spec=0|1 stop=id,id post_temp=F think_start_id=N think_end_id=N in_think=0|1]";
             return false;
         }
         out.kind = HarnessCmdKind::Decode;
@@ -323,7 +388,17 @@ inline bool parse_harness_cmd(std::string_view line, HarnessCmd& out, std::strin
             else if (key == "top_k") { const int tk = parse_int_loose(val); out.top_k = (tk <= 0 || tk > 64) ? 64 : tk; }
             else if (key == "seed") out.seed = parse_u64_loose(val);
             else if (key == "spec") out.spec = parse_int_loose(val) ? 1 : 0;
-            else if (key == "stop") {
+            else if (key == "post_temp") {
+                if (!parse_float_strict(val, out.post_temp)) { err = "DECODE: bad post_temp"; return false; }
+            } else if (key == "think_start_id") {
+                if (!parse_int_strict(val, out.think_start_id) || out.think_start_id < -1) { err = "DECODE: bad think_start_id"; return false; }
+            } else if (key == "think_end_id") {
+                if (!parse_int_strict(val, out.think_end_id) || out.think_end_id < -1) { err = "DECODE: bad think_end_id"; return false; }
+            } else if (key == "in_think") {
+                int v = 0;
+                if (!parse_int_strict(val, v) || (v != 0 && v != 1)) { err = "DECODE: bad in_think"; return false; }
+                out.in_think = v;
+            } else if (key == "stop") {
                 if (!parse_id_csv(val, out.stop_ids)) { err = "DECODE: bad stop list"; return false; }
             } else {
                 err = std::string("DECODE: unknown key ") + std::string(key);

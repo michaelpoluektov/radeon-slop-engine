@@ -194,6 +194,10 @@ struct GenReq {
     uint64_t seed = 0;
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
     int pen_last_n = 64, pen_from = -1;
+    float post_temp = -1.0f;
+    int think_start_id = -1;
+    int think_end_id = -1;
+    int in_think = 0;
     bool has_image = false;
     std::vector<std::string> images;   // image=<path> keys (percent-decoded), in prompt order
     std::vector<int> ids;
@@ -210,6 +214,10 @@ struct GenReq {
         pen_present = 0.0f;
         pen_last_n = 64;
         pen_from = -1;
+        post_temp = -1.0f;
+        think_start_id = -1;
+        think_end_id = -1;
+        in_think = 0;
         has_image = false;
         images.clear();
         ids.clear();
@@ -279,6 +287,10 @@ inline bool parse_gen_sv(std::string_view line, bool implicit_gen_max1, bool ski
         else if (key == "penalty_present") r.pen_present = static_cast<float>(parse_double_sv(val));
         else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(parse_double_sv(val));
         else if (key == "pen_from") r.pen_from = static_cast<int>(parse_double_sv(val));
+        else if (key == "post_temp") { if (!parse_float_strict(val, r.post_temp)) { err = "bad post_temp"; return false; } }
+        else if (key == "think_start_id") { if (!parse_int_strict(val, r.think_start_id) || r.think_start_id < -1) { err = "bad think_start_id"; return false; } }
+        else if (key == "think_end_id") { if (!parse_int_strict(val, r.think_end_id) || r.think_end_id < -1) { err = "bad think_end_id"; return false; } }
+        else if (key == "in_think") { int v = 0; if (!parse_int_strict(val, v) || (v != 0 && v != 1)) { err = "bad in_think"; return false; } r.in_think = v; }
         else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
         else {
             err = std::string("unsupported key ") + std::string(key);
@@ -691,7 +703,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 }
                 GenReq dq;
                 dq.max_new = cmd.max_new;
-                dq.temperature = cmd.temperature;
+                PhaseTempFsm fsm{cmd.temperature, cmd.post_temp, cmd.think_start_id, cmd.think_end_id, cmd.in_think != 0};
+                dq.temperature = fsm.active_temp();
                 dq.top_p = cmd.top_p;
                 dq.min_p = cmd.min_p;
                 dq.top_k = cmd.top_k;
@@ -699,7 +712,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 std::mt19937_64 rng(dq.seed ? dq.seed : static_cast<uint64_t>(rd()));
                 const int room = std::max(0, max_ctx - E.slot_pos(0));
                 const int limit = std::min(dq.max_new, room);
-                const bool dev_pick = E.halo_mode() != 0 && dq.temperature <= 0.0f;
+                auto want_dev_now = [&]() { return E.halo_mode() != 0 && fsm.active_temp() <= 0.0f && !dq.has_penalty(); };
                 const bool use_spec = spec && !mm_dirty && (cmd.spec != 0) && (limit >= 3);
                 bool can_spec_start = use_spec && spec_prefill_ready && !prefill_last_ids.empty();
                 spec_prefill_ready = false;
@@ -725,6 +738,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                     tok.push_back(next);
                     ++made;
                     proto("T 0 %d", next);
+                    fsm.observe(next);
+                    dq.temperature = fsm.active_temp();
                     const bool stopped = is_stop_tok(next, cfg.eos, cmd.stop_ids);
                     const bool cancelled = in.slot_stopped(0);
                     const bool done_after = stopped || cancelled || made >= limit;
@@ -738,7 +753,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                         can_spec_start = false;
                         has_spec_seed = false;
                         SpecSampling sp;
-                        sp.temperature = dq.temperature; sp.top_p = dq.top_p; sp.min_p = dq.min_p; sp.top_k = dq.top_k; sp.seed = dq.seed;
+                        sp.temperature = fsm.think_temp; sp.top_p = dq.top_p; sp.min_p = dq.min_p; sp.top_k = dq.top_k; sp.seed = dq.seed;
+                        sp.post_temp = fsm.post_temp; sp.think_start_id = fsm.think_start_id; sp.think_end_id = fsm.think_end_id; sp.in_think = fsm.in_think ? 1 : 0;
                         SpecStats sstats;
                         SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
                         const size_t fed_tok_idx = tok.size() - 1;
@@ -747,6 +763,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                         if (!spec->start(seed_ptr, seed_n, seed_off, next, err) ||
                             !spec->decode(tok, made, limit, sp, rng,
                                           [&](int t) {
+                                              fsm.observe(t);
+                                              dq.temperature = fsm.active_temp();
                                               proto("T 0 %d", t);
                                               if (is_stop_tok(t, cfg.eos, cmd.stop_ids)) { finish = "stop"; return false; }
                                               if (in.slot_stopped(0)) { finish = "cancel"; return false; }
@@ -772,7 +790,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                                     break;
                                 }
                                 dev_tok = -1;
-                                const bool want_dev = dev_pick && (made < limit);
+                                const bool want_dev = want_dev_now() && (made < limit);
                                 if (!E.forward(&tok.back(), 1, 1, want_dev ? nullptr : &lg, err, want_dev ? &dev_tok : nullptr)) {
                                     if (is_oom_kv_err(err)) { proto("ERR %s", err.c_str()); finish = "oom"; has_lg = false; break; }
                                     proto("ERR forward: %s", err.c_str());
@@ -819,7 +837,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                         }
                         const int pos_before = E.slot_pos(0);
                         dev_tok = -1;
-                        const bool want_dev = dev_pick && !done_after;
+                        const bool want_dev = want_dev_now() && !done_after;
                         if (!E.forward(&next, 1, 1, want_dev ? nullptr : &lg, err, want_dev ? &dev_tok : nullptr)) {
                             if (is_oom_kv_err(err)) { proto("ERR %s", err.c_str()); finish = "oom"; has_lg = false; break; }
                             proto("ERR forward: %s", err.c_str());
@@ -904,9 +922,12 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
 
         // ---- prefill, in chunks
         const double t0 = mm_req ? t_pic0 : now_s();   // the prompt time of a picture request includes encoding the pictures
+        PhaseTempFsm gen_fsm{q.temperature, q.post_temp, q.think_start_id, q.think_end_id, q.in_think != 0};
+        q.temperature = gen_fsm.active_temp();
+        auto gen_want_dev = [&]() { return E.halo_mode() != 0 && gen_fsm.active_temp() <= 0.0f && !q.has_penalty(); };
         // STRATA_HALO_Q4 (Strix Halo): a greedy request without penalties takes its tokens from the device argmax (the first index of the maximum, as pick) and the device's finite check
         // (every 97th logit, as finite_row) instead of copying the 248,320 logits of every token to the host
-        const bool dev_pick = E.halo_mode() != 0 && q.temperature <= 0.0f && !q.has_penalty();
+        bool have_dev_tok = gen_want_dev();
         int dev_tok = -1;
         crow.clear();
         int done = start;
@@ -918,7 +939,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             const bool last = done + n >= T0;
             if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));   // the engine gathers the next chunk's PLE rows while the GPU runs this one
             if (mm_req) chunk_rows(E, mp, done, n, crow);   // the picture rows of this chunk replace the token embeddings
-            if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, (last && !dev_pick) ? &lg : nullptr, err, (last && dev_pick) ? &dev_tok : nullptr)) {
+            if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, (last && !have_dev_tok) ? &lg : nullptr, err, (last && have_dev_tok) ? &dev_tok : nullptr)) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
             }
@@ -951,9 +972,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         const double t1 = now_s();
         while (made < limit) {
             int next = -1;
-            if (dev_pick) {
+            if (have_dev_tok) {
                 if (dev_tok < 0 || dev_tok >= V || !E.last_argmax_finite()) { finish = "nonfinite"; break; }
                 next = dev_tok;
+                have_dev_tok = false;
             } else {
                 if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
                 apply_penalties(lg.data(), V, q, tok, cnt);
@@ -962,19 +984,24 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             tok.push_back(next);
             ++made;
             proto("T %d", next);
+            gen_fsm.observe(next);
+            q.temperature = gen_fsm.active_temp();
             if (is_eos(next)) { finish = "stop"; break; }
             if (in.stop.load()) { finish = "cancel"; break; }
             if (made >= limit) break;
             if (spec && !mm_req && made == 1) {
                 // speculative rounds for the rest of the request (the first token above came from the prefill logits through the normal sampler)
                 SpecSampling sp;
-                sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
+                sp.temperature = gen_fsm.think_temp; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
                 sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
+                sp.post_temp = gen_fsm.post_temp; sp.think_start_id = gen_fsm.think_start_id; sp.think_end_id = gen_fsm.think_end_id; sp.in_think = gen_fsm.in_think ? 1 : 0;
                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
                 have_stats = true;
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
                     !spec->decode(tok, made, limit, sp, rng,
                                   [&](int t) {
+                                      gen_fsm.observe(t);
+                                      q.temperature = gen_fsm.active_temp();
                                       proto("T %d", t);
                                       if (is_eos(t)) { finish = "stop"; return false; }
                                       if (in.stop.load()) { finish = "cancel"; return false; }
@@ -990,18 +1017,22 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 if (end != SpecDecoder::DecodeEnd::NeedPlain) break;
                 // no room for another window: feed the pending token and finish one token at a time
                 dev_tok = -1;
-                if (!E.forward(&tok.back(), 1, 1, dev_pick ? nullptr : &lg, err, dev_pick ? &dev_tok : nullptr)) {
+                const bool want_dev = gen_want_dev();
+                if (!E.forward(&tok.back(), 1, 1, want_dev ? nullptr : &lg, err, want_dev ? &dev_tok : nullptr)) {
                     proto("ERR forward: %s", err.c_str());
                     return 1;
                 }
+                have_dev_tok = want_dev;
                 fed = E.pos();
                 continue;
             }
             dev_tok = -1;
-            if (!E.forward(&next, 1, 1, dev_pick ? nullptr : &lg, err, dev_pick ? &dev_tok : nullptr)) {
+            const bool want_dev = gen_want_dev();
+            if (!E.forward(&next, 1, 1, want_dev ? nullptr : &lg, err, want_dev ? &dev_tok : nullptr)) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
             }
+            have_dev_tok = want_dev;
             fed = E.pos();
         }
         const double decode_ms = (now_s() - t1) * 1000.0;

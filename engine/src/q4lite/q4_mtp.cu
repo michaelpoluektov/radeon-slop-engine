@@ -2434,7 +2434,8 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                          SpecStats* st, DecodeEnd& end, std::string& err) {
     using clk = std::chrono::steady_clock;
     const int V = eng_.vocab();
-    const bool sampled = force_host || sp.temperature > 0.0f || sp.has_penalty();
+    PhaseTempFsm phase_fsm{sp.temperature, sp.post_temp, sp.think_start_id, sp.think_end_id, sp.in_think != 0};
+    const bool any_sampled = force_host || sp.temperature > 0.0f || sp.post_temp > 0.0f || sp.has_penalty();
     end = DecodeEnd::Done;
     if (!eng_.window_ok(2)) { end = DecodeEnd::NeedPlain; return true; }
     if (!have_root_draft_) {
@@ -2447,7 +2448,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                                           ? strata::core::q4_arch_env_on("STRATA_Q4_SPEC_GPU")
                                           : true;
     gpu::SpecGpuSamplerWs* pooled_ws = mtp_.spec_gpu_ws();
-    const bool use_gpu_sample = sampled && !force_host && gpu_sample_on &&
+    const bool use_gpu_sample = any_sampled && !force_host && gpu_sample_on &&
                                 max_n_cfg <= gpu::SpecGpuSamplerWs::kMaxN &&
                                 (pooled_ws != nullptr || !global_pool().sealed());
 
@@ -2463,13 +2464,13 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     scratch.clear();
     hist.clear();
     pen_host.clear();
-    if (sampled && !use_gpu_sample) {
+    if (any_sampled && !use_gpu_sample) {
         const size_t wneed = static_cast<size_t>(max_n_cfg) * V;
         if (win_lg.size() < wneed) win_lg.resize(wneed);
         if (copy.capacity() < static_cast<size_t>(V)) copy.reserve(static_cast<size_t>(V));
         if (hist.capacity() < seq.capacity()) hist.reserve(seq.capacity());
     }
-    if (sampled && lg_single.capacity() < static_cast<size_t>(V)) lg_single.reserve(static_cast<size_t>(V));
+    if (any_sampled && lg_single.capacity() < static_cast<size_t>(V)) lg_single.reserve(static_cast<size_t>(V));
 
     gpu::SpecGpuSamplerWs local_gpu_ws;
     struct WsGuard { gpu::SpecGpuSamplerWs& w; ~WsGuard() { w.release(); } } ws_guard{local_gpu_ws};
@@ -2505,6 +2506,9 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
 
         const auto t_round0 = clk::now();
         const int root_tok = seq.back();
+        SpecSampling round_sp = sp;
+        round_sp.temperature = phase_fsm.active_temp();
+        const bool round_sampled = force_host || round_sp.temperature > 0.0f || round_sp.has_penalty();
 
         // 1. Optional root 0-ms suffix/numeric proposal
         SuffixProposal root_sfx{};
@@ -2521,7 +2525,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         }
 
         // 2. Begin round & P4 incremental PLE prefetch for admitted root / suffix nodes
-        policy_.begin_round(root_tok, root_draft_, em, pos0, room, sp.temperature,
+        policy_.begin_round(root_tok, root_draft_, em, pos0, room, round_sp.temperature,
                             root_sfx.count > 0 ? &root_sfx : nullptr);
         int prefetched_n = 0;
         auto prefetch_new_nodes = [&]() {
@@ -2600,11 +2604,11 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
 
         if (N <= 1 || !eng_.window_ok(N)) {
             // Flat distribution fallback: graphed single-token decode (zero verify overhead!)
-            if (!sampled) {
+            if (!round_sampled) {
                 if (!eng_.forward(&root_tok, 1, 1, nullptr, err, &next_tok)) return false;
             } else {
                 if (!eng_.forward(&root_tok, 1, 1, &lg_single, err, nullptr)) return false;
-                make_dist(lg_single.data(), V, sp, seq, copy, scratch, dist);
+                make_dist(lg_single.data(), V, round_sp, seq, copy, scratch, dist);
                 next_tok = dist.draw(rng);
             }
             if (!mtp_.step(eng_.streams_dev(), &next_tok, 1, std::max(0, pos0 - mtp_.pos_offset()), nullptr, err)) return false;
@@ -2617,7 +2621,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             if (st) st->plain_fallback_rounds++;
         } else if (tr.is_linear) {
             // Linear verify path (fast graphed linear window + winning-path refresh)
-            if (!sampled) {
+            if (!round_sampled) {
                 if (!eng_.spec_launch(tr.token_id, N, err, false)) return false;
                 if (!mtp_.refresh_and_sync_linear(eng_.spec_dev(), N, keep, next_tok, root_draft_, err)) return false;
             } else {
@@ -2629,9 +2633,9 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     for (int j = 0; j < N - 1; ++j) u_rand[j] = udist(rng);
                     for (int j = 0; j < N; ++j) u_rand[gpu::SpecGpuSamplerWs::kMaxN + j] = udist(rng);
                     if (gpu::spec_sample_window_gpu(gpu_ws, eng_.logits_dev(), V, N, tr.token_id,
-                                                    sp.temperature, sp.top_k, sp.top_p, sp.min_p,
-                                                    sp.has_penalty(), sp.pen_repeat, sp.pen_freq, sp.pen_present,
-                                                    sp.pen_last_n, sp.pen_from, seq, scratch, pen_host, u_rand,
+                                                    round_sp.temperature, round_sp.top_k, round_sp.top_p, round_sp.min_p,
+                                                    round_sp.has_penalty(), round_sp.pen_repeat, round_sp.pen_freq, round_sp.pen_present,
+                                                    round_sp.pen_last_n, round_sp.pen_from, seq, scratch, pen_host, u_rand,
                                                     eng_.keep_dev(), eng_.argmax_dev(), eng_.stream())) {
                         if (!eng_.spec_commit_dev(err)) return false;
                         if (!mtp_.refresh_and_sync_linear(eng_.spec_dev(), N, keep, next_tok, root_draft_, err)) return false;
@@ -2641,7 +2645,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 if (!gpu_done) {
                     if (win_lg.size() < static_cast<size_t>(N) * V) win_lg.resize(static_cast<size_t>(N) * V);
                     if (!eng_.spec_logits(win_lg.data(), N, err)) return false;
-                    spec_accept_sampled_host(win_lg.data(), N, V, tr.token_id, sp, seq, rng, copy, scratch, hist, keep, next_tok);
+                    spec_accept_sampled_host(win_lg.data(), N, V, tr.token_id, round_sp, seq, rng, copy, scratch, hist, keep, next_tok);
                     if (!eng_.spec_commit_keep(keep, next_tok, err)) return false;
                     int k_d = 0, nt_d = -1;
                     if (!mtp_.refresh_and_sync_linear(eng_.spec_dev(), N, k_d, nt_d, root_draft_, err)) return false;
@@ -2662,7 +2666,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             // Branching tree verify path (3-slot LDS GDN + union-KV QSA + k-ary lossless rejection + winning-path refresh)
             is_tree_round = true;
             const Q4Engine::TreeDev td = eng_.tree_dev();
-            if (!sampled) {
+            if (!round_sampled) {
                 if (!eng_.spec_launch_tree(tr.token_id, tr.parent, tr.depth, tr.gdn_save, tr.gdn_load, &tr.anc[0][0], N, err, false)) return false;
                 if (!mtp_.refresh_and_sync_tree(eng_.spec_dev(), td, N, keep, win_slots, next_tok, root_draft_, err)) return false;
             } else {
@@ -2674,9 +2678,9 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     for (int j = 0; j < 16; ++j) u_rand[j] = udist(rng);
                     if (gpu::spec_sample_tree_gpu(gpu_ws, eng_.logits_dev(), V, N, tr.token_id,
                                                   td.parent, td.anc, td.depth,
-                                                  sp.temperature, sp.top_k, sp.top_p, sp.min_p,
-                                                  sp.has_penalty(), sp.pen_repeat, sp.pen_freq, sp.pen_present,
-                                                  sp.pen_last_n, sp.pen_from, seq, scratch, pen_host, u_rand,
+                                                  round_sp.temperature, round_sp.top_k, round_sp.top_p, round_sp.min_p,
+                                                  round_sp.has_penalty(), round_sp.pen_repeat, round_sp.pen_freq, round_sp.pen_present,
+                                                  round_sp.pen_last_n, round_sp.pen_from, seq, scratch, pen_host, u_rand,
                                                   td.win_slots, eng_.keep_dev(), eng_.argmax_dev(), td.bonus_tok, eng_.stream())) {
                         if (!eng_.spec_commit_tree_dev(err)) return false;
                         if (!mtp_.refresh_and_sync_tree(eng_.spec_dev(), td, N, keep, win_slots, next_tok, root_draft_, err)) return false;
@@ -2694,7 +2698,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     for (int step = 0; step < N; ++step) {
                         int ch[4], nc = 0;
                         for (int u = 1; u < N && nc < 4; ++u) if (tr.parent[u] == cur) ch[nc++] = u;
-                        make_dist(win_lg.data() + static_cast<size_t>(cur) * V, V, sp, hist, copy, scratch, dist);
+                        make_dist(win_lg.data() + static_cast<size_t>(cur) * V, V, round_sp, hist, copy, scratch, dist);
                         if (nc == 0) { next_tok = dist.draw(rng); break; }
                         double rem = 1.0;
                         int acc_u = -1;
@@ -2814,14 +2818,19 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 oov_n = 0;
             }
         }
+        const float temp_before = phase_fsm.active_temp();
         bool stop = false;
         for (int i = 0; i < np; ++i) {
             if (!stop && made < limit) {
                 ++made;
+                phase_fsm.observe(produced[i]);
                 if (!emit(produced[i])) stop = true;
             }
         }
         if (stop) { finish_vocab_turn(); end = DecodeEnd::Stopped; return true; }
+        if (phase_fsm.active_temp() != temp_before) {
+            policy_.on_temperature_change(phase_fsm.active_temp());
+        }
     }
     finish_vocab_turn();
     return true;
@@ -2840,7 +2849,10 @@ bool spec_generate_dynamic(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     eng.reset();
     mtp.reset();
     const int V = eng.vocab(), maxt = eng.opt.max_tokens;
-    const bool sampled = force_host || sp.temperature > 0.0f || sp.has_penalty();
+    PhaseTempFsm fsm{sp.temperature, sp.post_temp, sp.think_start_id, sp.think_end_id, sp.in_think != 0};
+    SpecSampling first_sp = sp;
+    first_sp.temperature = fsm.active_temp();
+    const bool first_sampled = force_host || first_sp.temperature > 0.0f || first_sp.has_penalty();
     std::mt19937_64 rng(sp.seed ? sp.seed : 1);
     std::vector<float> lg, copy;
     std::vector<int> scratch;
@@ -2856,10 +2868,10 @@ bool spec_generate_dynamic(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
         const bool last = done + n == P;
         if (!last) eng.hint_next(prompt + done + n, std::min(maxt, P - done - n));
         int am0 = -1;
-        if (!eng.forward(prompt + done, n, last ? 1 : 0, (last && sampled) ? &lg : nullptr, err, (last && !sampled) ? &am0 : nullptr)) return false;
+        if (!eng.forward(prompt + done, n, last ? 1 : 0, (last && first_sampled) ? &lg : nullptr, err, (last && !first_sampled) ? &am0 : nullptr)) return false;
         if (last) {
-            if (sampled) {
-                make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
+            if (first_sampled) {
+                make_dist(lg.data(), V, first_sp, seq, copy, scratch, dist);
                 cur = dist.draw(rng);
             } else {
                 cur = am0;
@@ -2873,21 +2885,28 @@ bool spec_generate_dynamic(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     const auto t_start = clk::now();
     seq.push_back(cur);
     out.push_back(cur);
+    fsm.observe(cur);
     int made = 1;
+    SpecSampling dec_sp = sp;
+    dec_sp.in_think = fsm.in_think ? 1 : 0;
     SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
-    if (!dec.decode(seq, made, gen, sp, rng, [&](int t) { out.push_back(t); return true; }, nullptr, &st, end, err)) return false;
+    if (!dec.decode(seq, made, gen, dec_sp, rng, [&](int t) { fsm.observe(t); out.push_back(t); return true; }, nullptr, &st, end, err)) return false;
     while (end == SpecDecoder::DecodeEnd::NeedPlain && made < gen) {
         if (eng.pos() + 1 > eng.opt.max_ctx) { err = "spec_generate_dynamic: context full"; return false; }
+        SpecSampling plain_sp = sp;
+        plain_sp.temperature = fsm.active_temp();
+        const bool plain_sampled = force_host || plain_sp.temperature > 0.0f || plain_sp.has_penalty();
         int nxt = -1;
-        if (!sampled) {
+        if (!plain_sampled) {
             if (!eng.forward(&seq.back(), 1, 1, nullptr, err, &nxt)) return false;
         } else {
             if (!eng.forward(&seq.back(), 1, 1, &lg, err)) return false;
-            make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
+            make_dist(lg.data(), V, plain_sp, seq, copy, scratch, dist);
             nxt = dist.draw(rng);
         }
         seq.push_back(nxt);
         out.push_back(nxt);
+        fsm.observe(nxt);
         ++made;
     }
     st.emitted = static_cast<long>(out.size());

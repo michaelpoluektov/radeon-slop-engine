@@ -25,7 +25,14 @@ int main() {
           c.ids.size() == 3 && c.ids[2] == 300);
     CHECK(parse_harness_cmd("DECODE 1 64 temp=0.7 top_p=0.9 top_k=20 min_p=0.05 seed=42 spec=1 stop=248046,248044", c, err));
     CHECK(c.kind == HarnessCmdKind::Decode && c.slot == 1 && c.max_new == 64 && c.top_k == 20 && c.seed == 42 &&
-          c.spec == 1 && c.stop_ids.size() == 2 && c.stop_ids[0] == 248046);
+          c.spec == 1 && c.stop_ids.size() == 2 && c.stop_ids[0] == 248046 &&
+          c.post_temp < 0.0f && c.think_start_id == -1 && c.think_end_id == -1 && c.in_think == 0);
+    CHECK(parse_harness_cmd("DECODE 0 128 temp=1.0 top_p=0.95 top_k=20 post_temp=0.3 think_start_id=248068 think_end_id=248069 in_think=1", c, err));
+    CHECK(c.kind == HarnessCmdKind::Decode && c.slot == 0 && c.max_new == 128 &&
+          c.temperature > 0.99f && c.post_temp > 0.29f && c.post_temp < 0.31f &&
+          c.think_start_id == 248068 && c.think_end_id == 248069 && c.in_think == 1);
+    CHECK(parse_harness_cmd("DECODE 0 16 temp=1.0 post_temp=0.0 in_think=0", c, err));
+    CHECK(c.post_temp == 0.0f && c.in_think == 0);
     CHECK(parse_harness_cmd("SLOT_RESET 0", c, err) && c.kind == HarnessCmdKind::SlotReset && c.slot == 0);
     CHECK(parse_harness_cmd("SLOT_TRUNCATE 0 128", c, err) && c.kind == HarnessCmdKind::SlotTruncate && c.new_pos == 128);
     CHECK(parse_harness_cmd("SLOT_FORK 0 1", c, err) && c.kind == HarnessCmdKind::SlotFork && c.slot == 0 && c.dst_slot == 1);
@@ -48,9 +55,32 @@ int main() {
     CHECK(!parse_harness_cmd("SLOT_FORK 0", c, err));
     CHECK(!parse_harness_cmd("PREFILL 0 1,bad,3", c, err));
     CHECK(!parse_harness_cmd("DECODE 0 10 unknown=1", c, err));
+    CHECK(!parse_harness_cmd("DECODE 0 10 post_temp=abc", c, err));
+    CHECK(!parse_harness_cmd("DECODE 0 10 think_start_id=-2", c, err));
+    CHECK(!parse_harness_cmd("DECODE 0 10 think_end_id=bad", c, err));
+    CHECK(!parse_harness_cmd("DECODE 0 10 in_think=2", c, err));
     CHECK(!parse_harness_cmd("KV_SAVE 0 /x.kv from_page=-1", c, err));
     CHECK(!parse_harness_cmd("KV_LOAD 0 /x.kv pages=abc", c, err));
     CHECK(!parse_harness_cmd("STOP -2", c, err));
+
+    // 2b. Zero-alloc 2-state PhaseTempFsm transitions
+    {
+        PhaseTempFsm off{0.7f, -1.0f, 248068, 248069, true};
+        CHECK(!off.enabled() && off.active_temp() == 0.7f && !off.observe(248069) && off.active_temp() == 0.7f);
+
+        PhaseTempFsm fsm{1.0f, 0.3f, 248068, 248069, true};
+        CHECK(fsm.enabled() && fsm.active_temp() == 1.0f);
+        CHECK(!fsm.observe(100) && fsm.active_temp() == 1.0f);
+        CHECK(fsm.observe(248069) && fsm.active_temp() == 0.3f);
+        CHECK(!fsm.observe(248069) && fsm.active_temp() == 0.3f);
+        CHECK(fsm.observe(248068) && fsm.active_temp() == 1.0f);
+        const int span[3] = {42, 248069, 43};
+        CHECK(fsm.observe_span(span, 3) && !fsm.in_think && fsm.active_temp() == 0.3f);
+
+        PhaseTempFsm greedy_post{1.0f, 0.0f, 248068, 248069, true};
+        CHECK(greedy_post.enabled() && greedy_post.active_temp() == 1.0f);
+        CHECK(greedy_post.observe(248069) && greedy_post.active_temp() == 0.0f);
+    }
 
     // 3. Header alignment + GDN snapshot roundtrip & checksum corruption detection
     static_assert(sizeof(GdnSnapshotHeader) == kDirectIoAlign && alignof(GdnSnapshotHeader) == kDirectIoAlign);

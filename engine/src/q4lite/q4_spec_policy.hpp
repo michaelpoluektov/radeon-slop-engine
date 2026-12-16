@@ -410,12 +410,13 @@ struct VerifyCostModel {
     float direct_ple_per_tok_ms = 0.00f;  // O_DIRECT PLE penalty (0.00 post-9982c20 + P4 prefetch)
     bool direct_ple = false;
 
-    // ThreeRegime coefficients (N = 2..4, N = 5..8, N = 9..16) from post-9982c20 fit (#41, cliff gone!)
+    // ThreeRegime coefficients (N = 2..4, N = 5..8, N = 9..16) from post-9982c20 fit (#41)
+    // updated for Commit 8 lm_head N=5..7 GEMV routing (-0.64 ms on N=5..7 vs N=8 WMMA step).
     float r1_base_ms = 44.76f;            // N in [2..4]: r1_base + r1_slope * (N - 2) + C
     float r1_slope_ms = 4.64f;
-    float r2_base_ms = 55.05f;            // N in [5..8]: r2_base + r2_slope * (N - 5) + bump_n8 * I(N==8) + C
+    float r2_base_ms = 54.41f;            // N in [5..8]: r2_base + r2_slope * (N - 5) + bump_n8 * I(N==8) + C
     float r2_slope_ms = 2.80f;
-    float bump_n8_ms = 0.00f;             // N==8 cliff eliminated by 9982c20 (P1)
+    float bump_n8_ms = 0.64f;             // Commit 8 lm_head GEMV->WMMA transition at N=8 (+0.64 ms; N=5..7 stay on GEMV)
     float r3_base_ms = 64.96f;            // N in [9..16]: r3_base + r3_slope * (N - 9) + C
     float r3_slope_ms = 2.02f;
 
@@ -430,6 +431,9 @@ struct VerifyCostModel {
 
     // Extra one-time overhead for non-linear tree verify+commit (128-blk GDN + union-KV build + KV scatter commit)
     float tree_overhead_ms = 2.60f;
+
+    // Commit 8 zero-spill GPU radix sampler delta for N>=2 when T>0 (~0.25 ms O(1) in top_k) vs greedy argmax (~0.05 ms)
+    float sampled_radix_extra_ms = 0.20f;
 
     // Extra N=1 plain-fallback costs relative to N>=2 fused refresh + GPU sampler:
     //   - N=1 fallback runs an un-fused draft_seed_root (+2.25 ms)
@@ -486,6 +490,7 @@ struct VerifyCostModel {
         m.sp_bump_n8_ms = 1.71f;
         m.sp_ctx_per_1k_ms = 3.17f;
         m.sp_direct_ple_ms = 0.747f;
+        m.sampled_radix_extra_ms = 0.0f;
         return m;
     }
 
@@ -504,7 +509,8 @@ struct VerifyCostModel {
         draft_extra_branch_ms = use_screen ? 0.35f : 0.38f;
     }
 
-    float predict_verify_ms_unscaled(int N, float E_unique_total, int ctx_pos, bool is_branching = false) const noexcept {
+    float predict_verify_ms_unscaled(int N, float E_unique_total, int ctx_pos,
+                                     bool is_branching = false, bool is_sampled = false) const noexcept {
         const float L_k = std::min(static_cast<float>(std::max(0, ctx_pos)), ctx_cap_tokens) * 0.001f;
         if (N <= 1) {
             return base_n1_ms + ctx_n1_per_1k_ms * L_k;
@@ -513,16 +519,17 @@ struct VerifyCostModel {
         const float E = std::max(0.0f, E_unique_total);
         const float ple_extra = direct_ple ? static_cast<float>(std::max(0, n_clamp - 2)) : 0.0f;
         const float branch_extra = is_branching ? tree_overhead_ms : 0.0f;
+        const float sample_extra = is_sampled ? sampled_radix_extra_ms : 0.0f;
 
         if (mode == Mode::SixParam) {
             const float n_le8 = static_cast<float>(n_clamp < 8 ? n_clamp : 8);
             const float n_gt8 = static_cast<float>(n_clamp > 8 ? (n_clamp - 8) : 0);
             const float b8 = (n_clamp == 8) ? sp_bump_n8_ms : 0.0f;
             return sp_base_ms + sp_ms_per_expert * E + sp_slope_le8_ms * n_le8 + sp_slope_gt8_ms * n_gt8 + b8 +
-                   sp_ctx_per_1k_ms * L_k + sp_direct_ple_ms * ple_extra + branch_extra;
+                   sp_ctx_per_1k_ms * L_k + sp_direct_ple_ms * ple_extra + branch_extra + sample_extra;
         }
 
-        const float common = ms_per_expert * E + ctx_per_1k_ms * L_k + direct_ple_per_tok_ms * ple_extra + branch_extra;
+        const float common = ms_per_expert * E + ctx_per_1k_ms * L_k + direct_ple_per_tok_ms * ple_extra + branch_extra + sample_extra;
         if (n_clamp <= 4) {
             return r1_base_ms + r1_slope_ms * static_cast<float>(n_clamp - 2) + common;
         }
@@ -533,8 +540,9 @@ struct VerifyCostModel {
         return r3_base_ms + r3_slope_ms * static_cast<float>(n_clamp - 9) + common;
     }
 
-    float predict_verify_ms(int N, float E_unique_total, int ctx_pos, bool is_branching = false) const noexcept {
-        return predict_verify_ms_unscaled(N, E_unique_total, ctx_pos, is_branching) * latency_scale;
+    float predict_verify_ms(int N, float E_unique_total, int ctx_pos,
+                            bool is_branching = false, bool is_sampled = false) const noexcept {
+        return predict_verify_ms_unscaled(N, E_unique_total, ctx_pos, is_branching, is_sampled) * latency_scale;
     }
 
     float predict_draft_batch_ms(int batch_b) const noexcept {
@@ -549,8 +557,8 @@ struct VerifyCostModel {
     }
 
     float predict_round_ms(int N, float E_unique_total, int ctx_pos, bool is_branching,
-                           float draft_ms_total, float expected_keep) const noexcept {
-        return draft_ms_total + predict_verify_ms(N, E_unique_total, ctx_pos, is_branching) +
+                           float draft_ms_total, float expected_keep, bool is_sampled = false) const noexcept {
+        return draft_ms_total + predict_verify_ms(N, E_unique_total, ctx_pos, is_branching, is_sampled) +
                predict_refresh_ms(expected_keep) + round_overhead_ms;
     }
 
@@ -612,17 +620,27 @@ struct DraftCalibrator {
         return 1.0f / (1.0f + std::exp(-x));
     }
 
+    static inline float temp_eff_weight(float target_temp) noexcept {
+        if (target_temp <= 0.0f) return 0.0f;
+        // Softmax sharpness saturates super-linearly as T -> 0: T^1.5 matches empirical Stage 2 acceptance
+        // across T=0.0 (0.00), T=0.3 (0.164 -> ~84% greedy), T=0.7 (0.586), and T=1.0 (1.00) while preserving
+        // exact calibrated endpoints at T=0.0 and T=1.0.
+        if (target_temp <= 1.0f) return target_temp * std::sqrt(target_temp);
+        return std::min(1.5f, target_temp);
+    }
+
     // Calibrates raw draft top-K probabilities into expected target acceptance probabilities p_hat[0..count-1].
     void calibrate(const DraftTopK& dk, float target_temp, float p_hat_out[DraftTopK::kMaxK]) const noexcept {
         for (int r = 0; r < DraftTopK::kMaxK; ++r) p_hat_out[r] = 0.0f;
         const int cnt = std::clamp(dk.count, 0, DraftTopK::kMaxK);
         if (cnt <= 0) return;
 
-        const bool is_greedy = (target_temp <= 0.0f);
-        const float w_stoch = is_greedy ? 0.0f : std::clamp(target_temp, 0.0f, 1.5f);
+        const float w_stoch = temp_eff_weight(target_temp);
         const float w_a = std::min(w_stoch, 1.0f);
         const float a = platt_a_greedy + (platt_a_t1 - platt_a_greedy) * w_a;
         const float b = platt_b_greedy + (platt_b_t1 - platt_b_greedy) * w_stoch;
+        // Smoothly interpolate rank-0 tail cap across T in [0, 1] (eliminates jump discontinuity at T -> 0+).
+        const float cap_r0 = tail_cap_greedy_r0 + (tail_cap_stoch - tail_cap_greedy_r0) * w_a;
 
         const float h_excess = std::max(0.0f, dk.entropy - 2.0f);
         const float h_factor = (h_excess > 0.0f && entropy_damp > 0.0f) ? std::exp(-entropy_damp * h_excess) : 1.0f;
@@ -636,7 +654,7 @@ struct DraftCalibrator {
             const float pc = std::clamp(pr, 1e-5f, 1.0f - 1e-5f);
             const float logit_p = std::log(pc / (1.0f - pc));
             const float p_platt = sigmoidf_safe(a * logit_p + b);
-            const float cap = (r == 0 && is_greedy) ? tail_cap_greedy_r0 : tail_cap_stoch;
+            const float cap = (r == 0) ? cap_r0 : tail_cap_stoch;
             float ph = std::min(p_platt, pr * cap);
             const float sib_sc = sib_rank_scale_greedy[r] + (sib_rank_scale[r] - sib_rank_scale_greedy[r]) * w_a;
             ph *= sib_sc * h_factor * eta_ema;
@@ -768,10 +786,27 @@ public:
 
     void set_lambda_tok_per_ms(float lam) noexcept {
         lambda_ = std::clamp(lam, cfg_.lambda_min, cfg_.lambda_max);
+        custom_priors_ = true;
     }
 
     void set_alpha_prior(float a) noexcept {
         alpha_prior_ = std::clamp(a, 0.25f, 0.96f);
+        custom_priors_ = true;
+    }
+
+    // Re-seeds temperature-dependent acceptance/throughput EMAs on a mid-generation temperature
+    // switch (e.g. T=1.0 -> T=0.3 after </think>), while preserving hardware latency_scale.
+    void on_temperature_change(float new_temp) noexcept {
+        const float w = std::min(1.0f, DraftCalibrator::temp_eff_weight(new_temp));
+        const float lam_prior = cfg_.lambda_init + 0.009f * (1.0f - w);
+        const float alpha_prior = (cfg_.alpha_prior_init - 0.04f) + 0.10f * (1.0f - w);
+        lambda_ = std::clamp(lam_prior, cfg_.lambda_min, cfg_.lambda_max);
+        alpha_prior_ = std::clamp(alpha_prior, 0.35f, 0.92f);
+        cal_.reset_sequence();
+        last_observed_temp_ = new_temp;
+        have_observed_temp_ = true;
+        round_temp_ = new_temp;
+        custom_priors_ = false;
     }
 
     void reset_sequence() noexcept {
@@ -781,6 +816,9 @@ public:
         tree_.clear();
         ws_.clear();
         summary_ = RoundSummary{};
+        have_observed_temp_ = false;
+        last_observed_temp_ = 0.0f;
+        custom_priors_ = false;
     }
 
     // -------------------------------------------------------------------------
@@ -794,6 +832,16 @@ public:
                      int budget_n,
                      float target_temp,
                      const SuffixProposal* root_suffix = nullptr) noexcept {
+        if (have_observed_temp_ && std::fabs(target_temp - last_observed_temp_) > 1e-4f) {
+            on_temperature_change(target_temp);
+        } else if (!have_observed_temp_) {
+            if (!custom_priors_) {
+                on_temperature_change(target_temp);
+            } else {
+                last_observed_temp_ = target_temp;
+                have_observed_temp_ = true;
+            }
+        }
         tree_.clear();
         summary_ = RoundSummary{};
         cand_count_ = 0;
@@ -970,7 +1018,8 @@ public:
 
         int best_b = 0;
         float best_surplus = 0.0f;
-        const float cur_ver_ms = cost_.predict_verify_ms(tree_.n, est_e_tot_, ctx_pos, round_has_branch_);
+        const bool is_sampled = (round_temp_ > 0.0f);
+        const float cur_ver_ms = cost_.predict_verify_ms(tree_.n, est_e_tot_, ctx_pos, round_has_branch_, is_sampled);
         const int la_steps = std::clamp(cfg_.lookahead_steps, 1, 4);
 
         for (int b = 1; b <= max_b; ++b) {
@@ -1012,7 +1061,7 @@ public:
                     ++stepped;
                 }
 
-                const float sim_ver_ms = cost_.predict_verify_ms(sim_n, sim_e, ctx_pos, round_has_branch_ || (b > 1));
+                const float sim_ver_ms = cost_.predict_verify_ms(sim_n, sim_e, ctx_pos, round_has_branch_ || (b > 1), is_sampled);
                 const float surplus_h = cum_gain - lambda_ * (cum_draft_ms + (sim_ver_ms - cur_ver_ms));
                 if (surplus_h > b_best_surplus) b_best_surplus = surplus_h;
             }
@@ -1230,10 +1279,11 @@ public:
         summary_.expected_acc = cur_acc;
         summary_.est_e_unique = cur_e;
         summary_.est_draft_ms = round_draft_ms_;
-        summary_.est_verify_unscaled_ms = cost_.predict_verify_ms_unscaled(tree_.n, cur_e, ctx_pos, tree_.has_branch);
-        summary_.est_verify_ms = cost_.predict_verify_ms(tree_.n, cur_e, ctx_pos, tree_.has_branch);
+        const bool is_sampled = (round_temp_ > 0.0f);
+        summary_.est_verify_unscaled_ms = cost_.predict_verify_ms_unscaled(tree_.n, cur_e, ctx_pos, tree_.has_branch, is_sampled);
+        summary_.est_verify_ms = cost_.predict_verify_ms(tree_.n, cur_e, ctx_pos, tree_.has_branch, is_sampled);
         summary_.est_round_ms =
-            cost_.predict_round_ms(tree_.n, cur_e, ctx_pos, tree_.has_branch, round_draft_ms_, 1.0f + cur_acc);
+            cost_.predict_round_ms(tree_.n, cur_e, ctx_pos, tree_.has_branch, round_draft_ms_, 1.0f + cur_acc, is_sampled);
 
         return tree_;
     }
@@ -1349,14 +1399,16 @@ private:
         return reach * factor;
     }
 
-    // Effective verify cost including un-fused N=1 fallback overheads (extra draft_seed_root + sampled D2H).
+    // Effective verify cost including un-fused N=1 fallback overheads (extra draft_seed_root + sampled D2H)
+    // and Commit 8's zero-spill GPU radix sampler delta for N>=2 when T>0.
     inline float eff_verify_ms(int cnt, float e_tot, int ctx_pos, bool br) const noexcept {
+        const bool is_sampled = (round_temp_ > 0.0f);
         if (cnt <= 1) {
-            return cost_.predict_verify_ms(1, e_tot, ctx_pos, false) +
+            return cost_.predict_verify_ms(1, e_tot, ctx_pos, false, false) +
                    cost_.n1_fallback_extra_ms * cost_.latency_scale +
-                   (round_temp_ > 0.0f ? cost_.n1_sampled_d2h_ms : 0.0f);
+                   (is_sampled ? cost_.n1_sampled_d2h_ms : 0.0f);
         }
-        return cost_.predict_verify_ms(cnt, e_tot, ctx_pos, br);
+        return cost_.predict_verify_ms(cnt, e_tot, ctx_pos, br, is_sampled);
     }
 
     inline float eval_delta_experts(const ExpertCostModel& em, const ExpertWindowState& ws,
@@ -1609,6 +1661,9 @@ private:
     float est_e_tot_ = 320.0f;
     float round_draft_ms_ = 0.0f;
     bool round_has_branch_ = false;
+    bool have_observed_temp_ = false;
+    float last_observed_temp_ = 0.0f;
+    bool custom_priors_ = false;
 };
 
 // =============================================================================

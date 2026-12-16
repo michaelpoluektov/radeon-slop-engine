@@ -16,6 +16,7 @@
 #include "q4_draft.hpp"
 #include "q4_engine.hpp"
 #include "q4_spec_policy.hpp"
+#include "q4/harness_proto.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
 #include <cstddef>
@@ -140,6 +141,11 @@ struct SpecSampling {
     uint64_t seed = 0;
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
     int pen_last_n = 64, pen_from = -1;
+    // Phase-dependent temperature switching (post_temp < 0 disables).
+    float post_temp = -1.0f;
+    int think_start_id = -1;
+    int think_end_id = -1;
+    int in_think = 0;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
 };
 

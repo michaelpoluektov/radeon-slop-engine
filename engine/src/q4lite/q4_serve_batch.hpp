@@ -38,6 +38,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     struct Sl {
         St st = St::Idle;
         GenReq q;
+        PhaseTempFsm fsm;
         std::vector<int> tok;       // the slot's conversation: the prompt and what it generated (the last token is pending: not fed yet while decoding)
         int fed = 0;                // positions of tok that are resident (== E.slot_pos(k) when valid)
         int T0 = 0, start = 0, done = 0, made = 0, limit = 0, pending = -1, goal = 0;   // goal: where the read of the prompt ends (T0)
@@ -183,6 +184,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         int made = 0;
         const char* finish = "length";
         const double t1 = now_s();
+        PhaseTempFsm solo_fsm{q.temperature, q.post_temp, q.think_start_id, q.think_end_id, q.in_think != 0};
+        q.temperature = solo_fsm.active_temp();
         while (made < limit) {
             if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
             apply_penalties(lg.data(), V, q, s.tok, cnt);
@@ -190,17 +193,22 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             s.tok.push_back(next);
             ++made;
             proto("T %d", next);
+            solo_fsm.observe(next);
+            q.temperature = solo_fsm.active_temp();
             if (is_eos(next)) { finish = "stop"; break; }
             if (in.stop.load()) { finish = "cancel"; break; }
             if (made >= limit) break;
             if (spec && !mm_req && made == 1) {
                 SpecSampling sp;
-                sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
+                sp.temperature = solo_fsm.think_temp; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
                 sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
+                sp.post_temp = solo_fsm.post_temp; sp.think_start_id = solo_fsm.think_start_id; sp.think_end_id = solo_fsm.think_end_id; sp.in_think = solo_fsm.in_think ? 1 : 0;
                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
                     !spec->decode(s.tok, made, limit, sp, rng,
                                   [&](int t) {
+                                      solo_fsm.observe(t);
+                                      q.temperature = solo_fsm.active_temp();
                                       proto("T %d", t);
                                       if (is_eos(t)) { finish = "stop"; return false; }
                                       if (in.stop.load()) { finish = "cancel"; return false; }
@@ -274,6 +282,12 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         s.q.pen_present = q.pen_present;
         s.q.pen_last_n = q.pen_last_n;
         s.q.pen_from = q.pen_from;
+        s.q.post_temp = q.post_temp;
+        s.q.think_start_id = q.think_start_id;
+        s.q.think_end_id = q.think_end_id;
+        s.q.in_think = q.in_think;
+        s.fsm = PhaseTempFsm{q.temperature, q.post_temp, q.think_start_id, q.think_end_id, q.in_think != 0};
+        s.q.temperature = s.fsm.active_temp();
         s.q.has_image = q.has_image;
         s.q.ids.assign(q.ids.begin(), q.ids.end());
         s.rng.seed(q.seed ? q.seed : static_cast<uint64_t>(rd()));
@@ -338,6 +352,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             made = 1;
             s.made = 1;
             proto("T %d", next);
+            s.fsm.observe(next);
+            s.q.temperature = s.fsm.active_temp();
             if (is_eos(next)) finish = "stop";
             else if (s.limit <= 1) finish = "length";
             else if (in.stop.load()) finish = "cancel";
@@ -578,11 +594,16 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             in.stop.store(false);
             s.q.reset();
             s.q.max_new = cmd.max_new;
-            s.q.temperature = cmd.temperature;
+            s.fsm = PhaseTempFsm{cmd.temperature, cmd.post_temp, cmd.think_start_id, cmd.think_end_id, cmd.in_think != 0};
+            s.q.temperature = s.fsm.active_temp();
             s.q.top_p = cmd.top_p;
             s.q.min_p = cmd.min_p;
             s.q.top_k = cmd.top_k;
             s.q.seed = cmd.seed;
+            s.q.post_temp = cmd.post_temp;
+            s.q.think_start_id = cmd.think_start_id;
+            s.q.think_end_id = cmd.think_end_id;
+            s.q.in_think = cmd.in_think;
             s.rng.seed(cmd.seed ? cmd.seed : static_cast<uint64_t>(rd()));
             s.stop_ids.assign(cmd.stop_ids.begin(), cmd.stop_ids.end());
             s.t_dec0 = now_s();
@@ -605,6 +626,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             s.tok.push_back(next);
             s.made = 1;
             proto("T %d %d", k, next);
+            s.fsm.observe(next);
+            s.q.temperature = s.fsm.active_temp();
             const bool stopped = is_stop_tok(next, cfg.eos, s.stop_ids);
             const bool cancelled = in.slot_stopped(k);
             const bool done_after = stopped || cancelled || s.made >= s.limit;
@@ -874,6 +897,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                 s.tok.push_back(next);
                 ++s.made;
                 proto("T %d %d", k, next);
+                s.fsm.observe(next);
+                s.q.temperature = s.fsm.active_temp();
                 const bool stopped = is_stop_tok(next, cfg.eos, s.stop_ids);
                 const bool cancelled = s.stop_req || in.slot_stopped(k);
                 if (stopped || cancelled || s.made >= s.limit) {
@@ -902,6 +927,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             s.tok.push_back(next);
             ++s.made;
             proto("BT %d %d", k, next);
+            s.fsm.observe(next);
+            s.q.temperature = s.fsm.active_temp();
             if (is_eos(next)) end_slot(k, "stop");
             else if (s.made >= s.limit) end_slot(k, "length");
             else s.pending = next;
