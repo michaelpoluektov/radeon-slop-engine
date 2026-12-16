@@ -1,8 +1,8 @@
 # Current Benchmark, Trace-Driven MTP Study & Verification (`qwen4-engine`)
 
-**Measured Release:** Phase-2 unified engine on `main` (`b892bb0` 5-burst benchmark pass + post-sweep performance-model calibration): zero-ROCm direct `/dev/kfd` + HSA AQL runtime (`3.64 MiB` binary, `506` GPU kernels, `755.0 KiB` `.hip_fatbin`, `0` spills, max VGPR `128`, max TU `7.28 s`), performance-model-driven unified GPU kernels (`QuantGemvEngine`, `QuantWmmaEngine`, `QsaAttnEngine`, `GdnEngine`, `QsaSelectEngine`), `M=24,576` `Q4AVEMA2` persistent Global EMA adaptive draft vocab, lossless checkpoint repacker & engine consumers (`S8_K_T16`, `inv_sxd`, Cauchy-Schwarz `lm_head`), ShadowSAM + `.tok` suffix persistence, lock-free `STATS`/`TPS_LIVE` telemetry, and zero post-`READY` allocations (`Q4_TRAP_HOST_ALLOC=1` across `--chunk 1024/2048`, `B=2`, and `4K` snapshots). See [§6](#6-phase-2-post-merge-re-benchmark-scorecard) for the full 5-burst scorecard; §§2–5 retain the `1e9bd4f` historical study & trace baselines for comparison.  
+**Measured Release:** Stage-2 `-g11opt` engine on `main` (`5a78c1a` 5-burst benchmark pass): zero-ROCm direct `/dev/kfd` + HSA AQL runtime (**`3.7 MiB`** binary, **`474`** GPU kernels across `33` TUs, **`787.0 KiB`** `.hip_fatbin`, **`2,130.9 KiB`** `.text`, **`0` spills**, max VGPR **`128`**, max TU **`7.99 s`**), performance-model-driven unified GPU kernels (`QuantGemvEngine`, `QuantWmmaEngine`, `QsaAttnEngine`, `GdnEngine`, `QsaSelectEngine`) with 8-row/4-row `S8_K_T16` GEMV + native `S8_K_T16`/`F32` HC, in-place GPU `24K Q4_G64` adaptive draft head + `Q4AVEMA2` Global EMA, fused `lm_head` Stage-1 Top-K + exact Cauchy-Schwarz norm pruning, multi-queue `I.s_ovl` `commit || refresh` overlap, non-regressive opt-in `--mtp-tree` with linear-collapse fast path, full legacy pre-repack GPU runtime removal, ShadowSAM + `.tok` suffix persistence, lock-free `STATS`/`TPS_LIVE` telemetry, and zero post-`READY` allocations (`Q4_TRAP_HOST_ALLOC=1`, `untracked_allocs=0 host_untracked_allocs=0`). See [§6](#6-stage-2-g11opt-re-benchmark-scorecard) for the full 5-burst `-g11opt` scorecard; §§2–5 retain the `1e9bd4f` historical study & trace baselines for comparison.  
 **Hardware:** ThinkPad P14s AMD Gen 5 — Ryzen 7 PRO 8840HS + Radeon 780M (`gfx1103`, 12 CUs / 6 WGPs, Wave32, 64 KiB LDS/CU, 2 MiB L2, 80.0 GB/s DDR5-5600 UMA, 40 W Performance PPT / ~28–31 W long-session STAPM, `29.02 GiB` OS `MemTotal`, `2.00 GiB` BIOS UMA VRAM carveout, `20.00 GiB` TTM GTT ceiling via `ttm.pages_limit=5242880`, Linux 7.3.8, plugged in, KDE `Performance` power profile)  
-**Model:** `Qwen4-35B-A3B-Compact-v3.strata` (15.26 GB) + `PLE-Q4.gguf` (11.52 GB, `--ple-io auto -> direct`) + `MTP.strata` (358 MiB) + `--embed-io auto -> disk` (`496.4 MiB` on disk) + Vision offloaded (`vision_mib=0` idle), built-in engine defaults (`--kv int8 --chunk 1024 --max-ctx 32768 --pool-mib 18432`, bare `--mtp` enables dynamic linear `M<=16` + `--lookup 4` + adaptive sparse `S8_K` draft vocab `M=24,576` + `Q4AVEMA2` Global EMA, `STRATA_HALO_Q4_MTP_BITS=4` `Q4_G64` trunk default — promoted after winning the §6.4 A/B over `=8`).
+**Model:** `Qwen4-35B-A3B-Compact-v3-g11opt.strata` (15.39 GB, repacked lossless `tile_layout_id=2` `S8_K_T16` + `inv_sxd` + `F32` HC inject + CS `lm_head` proxy + 2 MiB Sec 1/4 alignment) + `PLE-Q4.gguf` (11.52 GB, `--ple-io auto -> direct`) + `MTP-g11opt.strata` (377.6 MB, 2 MiB-aligned) + `--embed-io auto -> disk` (`496.4 MiB` on disk) + Vision offloaded (`vision_mib=0` idle), built-in engine defaults (`--kv int8 --chunk 2048 --max-ctx 32768 --pool-mib 18432`, bare `--mtp` enables dynamic linear `M<=16` + `--lookup 4` + in-place GPU `24K Q4_G64` adaptive draft head + `Q4AVEMA2` Global EMA + `STRATA_HALO_Q4_MTP_BITS=4` `Q4_G64` trunk default).
 
 ---
 
@@ -10,13 +10,13 @@
 
 | Check | Result |
 | --- | --- |
-| Release binary size (`qwen4-engine`, Phase-2) | **`3.64 MiB`** (`3,819,328 B`; `.hip_fatbin`: **`755.0 KiB`** / `773,103 B`, **`-29.8%`** vs `1e9bd4f`; **`506`** GPU kernels across 34 TUs; `2,050.2 KiB` GPU `.text`, `-34.7%`) |
+| Release binary size (`qwen4-engine`, Stage-2 `5a78c1a`) | **`3.7 MiB`** (`.hip_fatbin`: **`787.0 KiB`**; **`474`** GPU kernels across `33` TUs [`-32` vs `b892bb0`, `-198` vs `1e9bd4f`]; **`2,130.9 KiB`** GPU `.text`) |
 | Dynamic linkage (`readelf -d`) | Strictly **5 `DT_NEEDED` libs**: `libzstd.so.1`, `libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6` (**0 ROCm**) |
-| `ctest --test-dir build/engine` | **10/10 PASS** (`0.61–0.69 s`: `8` CPU unit tests incl. `q4_harness_proto_test`, `q4_spec_policy_test`, `q4_adaptive_vocab_test`, `test_strata_repack` + `2` GPU tests `q4_mem_pool_test` & `q4_kfd_replay_test`) |
+| `ctest --test-dir build/engine` | **10/10 PASS** (`0.69 s`: `8` CPU unit tests incl. `q4_harness_proto_test`, `q4_spec_policy_test`, `q4_adaptive_vocab_test`, `test_strata_repack` + `2` GPU tests `q4_mem_pool_test` & `q4_kfd_replay_test`) |
 | `--mtp-q4-selftest` | **16/16 PASS** (`float-act rms rel err <= 1.03e-7`, `Q4_TRAP_HOST_ALLOC=1`) |
 | `--tree-selftest` (fast & `STRATA_HALO_Q4_EXACT=1`) | **PASS** — `12/12` linear-tree + 3 tree arms + non-primary sibling commit + replay (`det_diff=0.000000`, `untracked_allocs=0 host_untracked_allocs=0`) |
 | `engine/tests/harness_roundtrip_test.py --snap-dir /tmp` | **PASS** — `32/32` KV+GDN roundtrip, `16/16` CoW fork/reset/truncate, `8/8` reverse load bit-identical, `.tok` + `SUFFIX_SEED` + `STATS` verified (`untracked_allocs=0 host_untracked_allocs=0` under `Q4_TRAP_HOST_ALLOC=1`) |
-| HSACO spill / VGPR / TU audit (`tools/audit_hsaco.py`) | **`0` VGPR spills**, **`0` private-scratch spills**, **max VGPR `128`**, **max TU compile `7.28 s`** (total `70.87 s` across 34 TUs / 506 kernels; down from `672` kernels / `4` spilling in `1e9bd4f`) |
+| HSACO spill / VGPR / TU audit (`tools/audit_hsaco.py`) | **`0` VGPR spills**, **`0` private-scratch spills**, **max VGPR `128`**, **max TU compile `7.99 s`** (`33` TUs / `474` kernels; down from `672` kernels / `4` spilling in `1e9bd4f` and `506` kernels in `b892bb0`) |
 
 ---
 
@@ -257,85 +257,91 @@ All non-power-of-2 cliffs present prior to `eff266f`/`54c4397` (such as `N=15` a
 
 ---
 
-## 6. Phase-2 Post-Merge Re-Benchmark Scorecard
+## 6. Stage-2 `-g11opt` Re-Benchmark Scorecard
 
-Measured in a single thermally-gated 5-burst pass on `main @ b892bb0` (`bench/e2e/bench_roofline.py` + `bench/e2e/bench_harness.py`, serialized via `scripts/with_gpu_lock.sh`, `hwmon1` cooldown gates `<= 58 °C / <= 8 W`, `Q4_TRAP_HOST_ALLOC=1` enforced throughout with `untracked_allocs=0 host_untracked_allocs=0`). Regenerated publication SVGs are committed at [`assets/roofline.svg`](../assets/roofline.svg) and [`assets/hardware_usage.svg`](../assets/hardware_usage.svg).
+Measured in a single thermally-gated 5-burst pass on `main @ 5a78c1a` (`Qwen4-35B-A3B-Compact-v3-g11opt.strata` + `MTP-g11opt.strata`, `bench/e2e/bench_roofline.py` + `bench/e2e/bench_harness.py`, serialized via `scripts/with_gpu_lock.sh`, `hwmon1` cooldown gates `<= 58 °C / <= 8 W`, AC `40 W` PPT verified, `Q4_TRAP_HOST_ALLOC=1` enforced throughout with `untracked_allocs=0 host_untracked_allocs=0`). Regenerated publication SVGs are committed at [`assets/roofline.svg`](../assets/roofline.svg) and [`assets/hardware_usage.svg`](../assets/hardware_usage.svg).
 
-### 6.1 HSACO Build, Determinism & Parity Gate
+### 6.1 HSACO Build, Determinism & A/B Equivalence Gate (`5a78c1a`)
 
-- **Build / HSACO (`tools/audit_hsaco.py`):** **34 TUs, 506 GPU kernels, `2,050.2 KiB` GPU `.text`, `755.0 KiB` `.hip_fatbin` (`-29.8%`), `3.64 MiB` (`3,819,328 B`) binary, `0` VGPR/private spills, max VGPR `128`, max TU `7.28 s` (total `70.87 s`).**
-- **Tests & Parity:** `ctest` **10/10 PASS (0.69 s)** (`8` CPU + `2` GPU); `prefill_1k` (`N=1024`) repeat determinism **`R39 max_abs=0.0, cos=1.00000000`**; `short_code` / `prefill_1k` / `after_len_delta` **100% `Plain == Linear == Tree`** greedy identity; multi-turn EOS `pos=1115` exact across all 3 modes; `harness_roundtrip_test.py` **PASS** (`32/32`, `16/16`, `8/8`, `.tok`, `SUFFIX_SEED`, `STATS`, `0/0` allocs).
+- **Build / HSACO (`tools/audit_hsaco.py`):** **33 TUs, `474` GPU kernels, `2,130.9 KiB` GPU `.text`, `787.0 KiB` `.hip_fatbin`, `3.7 MiB` binary, strictly 5 `DT_NEEDED` libs, `0` VGPR/private spills, max VGPR `128`, max TU `7.99 s`.**
+- **Tests & Equivalence (`Q4_TRAP_HOST_ALLOC=1`, `0/0` allocs):**
+  - `ctest` **10/10 PASS (`0.69 s`)** (`8` CPU + `2` GPU); `harness_roundtrip_test.py` **PASS** (`32/32` KV+GDN, `16/16` CoW fork/reset/truncate, `8/8` reverse load, `.tok`, `SUFFIX_SEED`, `STATS`).
+  - `STRATA_HALO_Q4_EXACT=1` (`short_code` 64 tok): `Plain(CS=1,FUSED=1) == Plain(CS=0,FUSED=0) == Linear(FUSED=1,Q4HEAD=1,OVL=1) == Linear(FUSED=0) == Linear(OVL=0) == Tree(def)` **64/64 bit-identical** (`T=0`), and `Plain`/`Linear` FUSED vs UNFUSED **64/64 bit-identical** (`T=1.0 K=20 seed=42`).
+  - Default fast form (`STRATA_HALO_Q4=2`): `Plain(CS=1,FUSED=1) == Plain(CS=0,FUSED=0)` **64/64** (`T=0` & `T=1.0 K=20`); `Linear(FUSED=1,Q4HEAD=1,OVL=1) == Linear(FUSED=0) == Linear(OVL=0)` **64/64** (`T=0` & `T=1.0 K=20`); `Tree` fresh-process repeat **64/64 exact**.
+  - `prefill_1k` (`1024` tok) repeat determinism: **`R39 (8192 f32) max_abs=0.0000000000, cos=1.00000000`**, `r39_bit_eq=True`, `tf_bit_eq=True`, `nan=False`; multi-turn EOS (`prefill_1k` T1 `pos=1044` + T2 `short_math` 32 tok): **`Plain == Linear == Tree` 100% exact (`20/20` + `32/32`)**.
 
 ### 6.2 Burst 1 — Verify Windows `M=1..8` (40 W PPT, Median ms / IQR ms)
 
-| Mode / Regime | M=1 | M=2 | M=3 | M=4 | M=5 | M=6 | M=7 | M=8 |
+| Mode / Telemetry | M=1 | M=2 | M=3 | M=4 | M=5 | M=6 | M=7 | M=8 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pos0=128` Lin Greedy (`43.7 W, 2700 MHz`) | `44.56` | `56.49` *(0.91)* | `63.38` *(1.49)* | `69.03` *(0.99)* | **`65.53`** *(0.55)* | `70.58` *(0.61)* | `74.33` *(1.18)* | `78.61` *(1.62)* |
-| `pos0=128` Tree Greedy (`2×2 / 3×2 / 4×2`) | — | — | — | `73.49` *(+4.46)* | — | `75.00` *(+4.42)* | — | `85.23` *(+6.62)* |
-| `pos0=128` Lin Sampled `T=1 K=20` (`36.6 W, 2555 MHz`) | `44.90` | — | — | `72.81` | — | `74.07` | — | `84.15` |
-| `pos0=128` Tree Sampled `T=1 K=20` | — | — | — | `77.76` | — | `79.10` | — | `90.54` |
-| `pos0=4096` Lin Greedy (`37.3 W, 2220 MHz`) | `45.98` | `58.26` | `68.23` | `73.08` | **`69.25`** | `74.49` | `79.15` | `84.38` |
-| `pos0=4096` Tree Greedy | — | — | — | `77.14` *(+4.06)* | — | `78.74` *(+4.25)* | — | `90.35` *(+5.97)* |
+| `pos0=128` Lin Greedy (`40.65 W, 2700 MHz`) | **`38.71`** | `50.03` *(0.30)* | `56.17` *(0.26)* | **`59.73`** *(1.19)* | `64.50` *(0.38)* | `67.37` *(1.05)* | `73.49` *(5.90)* | **`75.27`** *(1.24)* |
+| `pos0=128` Tree Greedy (`2×2 / 3×2 / 4×2`) | — | — | — | `63.55` *(+3.82)* | — | `73.40` *(+6.03)* | — | `81.83` *(+6.56)* |
+| `pos0=128` Lin Sampled `T=1 K=20` (`37.33 W, 2679 MHz`) | `38.72` | — | — | `60.91` *(0.62)* | — | `69.58` *(3.40)* | — | `78.51` *(3.61)* |
+| `pos0=128` Tree Sampled `T=1 K=20` | — | — | — | `63.42` *(+2.51)* | — | `72.91` *(+3.33)* | — | `80.42` *(+1.91)* |
+| `pos0=4096` Lin Greedy (`37.48 W, 2298 MHz`) | **`41.25`** | `51.87` *(0.62)* | `58.27` *(0.62)* | **`59.94`** *(1.37)* | `65.63` *(0.53)* | `68.50` *(1.57)* | `72.80` *(2.04)* | **`75.94`** *(1.52)* |
+| `pos0=4096` Tree Greedy | — | — | — | `64.08` *(+4.14)* | — | `74.09` *(+5.59)* | — | `81.85` *(+5.91)* |
+
+*(vs Phase-2 `b892bb0`: `M=1` cut **`-5.85 ms`** [`44.56 → 38.71 ms`, **`+15.1%`**], `M=2` **`-6.46 ms`**, `M=4` **`-9.30 ms`** [`69.03 → 59.73 ms`], `M=6` **`-3.21 ms`**, `M=8` **`-3.34 ms`** [`4K M=8`: **`-8.44 ms`**, `84.38 → 75.94 ms`]!)*
 
 ### 6.3 Burst 2 — 29-Point Cached Delta Prefill `N=16..2048` at `pos0=4096`
 
-- **`--chunk 1024`** (`4K` base `5275.3 ms = 776.5 tok/s`, `trueOS = 14.191 GiB`, `used = 14,354 / scratch = 193 MiB`, `allocs = 0/0`):
+- **`--chunk 1024`** (`4K` base `5478.9 ms = 747.6 tok/s`, `trueOS = 14.453 GiB`, `used = 14,627 / scratch = 195 MiB`, `allocs = 0/0`):
 
 | `N` (`*` = pow2) | `ms` | `tok/s` | `N` (`*` = pow2) | `ms` | `tok/s` | `N` (`*` = pow2) | `ms` | `tok/s` |
 | --- | ---: | ---: | --- | ---: | ---: | --- | ---: | ---: |
-| `16*` | `133.6` | `119.8` | `96` | `281.1` | `341.5` | `512*` | `876.8` | `583.9` |
-| `17` | `156.5` | `108.6` | `100` | `298.2` | `335.3` | `768` | `1085.8` | `707.3` |
-| `24` | `175.7` | `136.6` | `127` | `338.4` | `375.3` | `1000` | `1375.7` | `726.9` |
-| `31` | `213.9` | `144.9` | `128*` | `337.0` | `379.8` | **`1024*`** | **`1399.2`** | **`731.8`** |
-| `32*` | `215.7` | `148.4` | `129` | `362.4` | `356.0` | `1025` | `1525.8` | `671.8` |
-| `33` | `237.6` | `138.9` | `192` | `440.7` | `435.7` | `1200` | `1954.9` | `613.8` |
-| **`48`** | **`204.5`** | **`234.7`** | `193` | `461.6` | `418.1` | `1536` | `2377.5` | `646.1` |
-| `63` | `232.0` | `271.6` | `243` | `519.7` | `467.6` | `2000` | `2981.7` | `670.8` |
-| `64*` | `234.9` | `272.5` | `256*` | `530.1` | `482.9` | `2048*` | `3029.5` | `676.0` |
-| `65` | `245.2` | `265.1` | `384` | `706.2` | `543.8` | | | |
+| `16*` | **`105.7`** | **`151.4`** | `96` | `258.7` | `371.1` | `512*` | `882.9` | `579.9` |
+| `17` | `114.2` | `148.9` | `100` | `277.4` | `360.5` | `768` | `1209.6` | `634.9` |
+| `24` | `130.3` | `184.2` | `127` | `315.6` | `402.4` | **`1000`** | **`1449.0`** | **`690.1`** |
+| `31` | `148.0` | `209.5` | `128*` | **`315.2`** | **`406.1`** | `1024*` | `1517.4` | `674.8` |
+| `32*` | **`147.6`** | **`216.8`** | `129` | `334.7` | `385.4` | `1025` | `1563.4` | `655.6` |
+| `33` | `154.5` | `213.6` | `192` | `414.7` | `463.0` | `1200` | `2000.1` | `600.0` |
+| `48` | `176.9` | `271.3` | `193` | `431.1` | `447.7` | `1536` | `2456.4` | `625.3` |
+| `63` | `205.1` | `307.2` | `243` | `492.2` | `493.7` | `2000` | `3091.9` | `646.9` |
+| `64*` | **`204.3`** | **`313.3`** | `256*` | `504.2` | `507.7` | `2048*` | `3137.1` | `652.8` |
+| `65` | `219.2` | `296.5` | `384` | `688.1` | `558.1` | | | |
 
-- **`--chunk 2048`** (`4K` base `5217.4 ms = 785.1 tok/s`, `trueOS = 14.378 GiB`, `used = 14,531 / scratch = 366 MiB`, `allocs = 0/0`):
-  - `N=1025`: **`1432.3 ms` (`715.6 tok/s`, `+6.5%`)** | `N=1536`: **`2167.7 ms` (`708.6 tok/s`, `+9.7%`)** | `N=2048`: **`2838.0 ms` (`721.6 tok/s`, `+6.7%`)**.
+- **`--chunk 2048` (built-in engine default)** (`4K` base `5322.0 ms = 769.6 tok/s`, `trueOS = 14.644 GiB`, `used = 14,804 / scratch = 368 MiB`, `allocs = 0/0`):
+  - `N=1025`: **`1510.8 ms` (`678.4 tok/s`, `+3.5%`)** | `N=1536`: **`2201.3 ms` (`697.8 tok/s`, `+11.6%`)** | `N=2048`: **`2997.0 ms` (`683.4 tok/s`, `+4.7%`)**.
+  - Small delta prefills `N=16..128` gained **`+26%` (`N=16: 119.8 → 151.4`)**, **`+46%` (`N=32: 148.4 → 216.8`)**, **`+15%` (`N=64: 272.5 → 313.3`)**, and **`+6.9%` (`N=128: 379.8 → 406.1`)** from `kDenseS8WmmaMinN=9`, `S8_K_T16` direct-register WMMA, and native `S8_K_T16`+`F32` HC!
 
-### 6.4 Bursts 3 & 4 — Drafting Scaling (`--bench-draft`), `MTP_BITS=8` vs `4` A/B & Linear vs Tree E2E (`gen=128`)
+### 6.4 Bursts 3 & 4 — Drafting Scaling (`--bench-draft`), `MTP_BITS=4` vs `8` A/B & Linear vs Tree E2E (`gen=128`)
 
-| Drafting Op (`46.2 W ~2640 MHz`, `24K` adaptive S8_K) | `MTP_BITS=8` (`Q8_G64`) | **`MTP_BITS=4` (`Q4_G64`, default)** | Delta |
+| Drafting Op (`41.3–41.6 W, 2700 MHz`, `24K Q4_G64` adaptive head) | **`MTP_BITS=4` (`Q4_G64` trunk, default)** | `MTP_BITS=8` (`Q8_G64` trunk) | Delta (`Q4 vs Q8`) |
 | --- | ---: | ---: | ---: |
-| `seed_root` | `0.930 ms` | `0.957 ms` | `+2.9%` |
-| `frontier b=1 / b=2 / b=3 / b=4` | `2.011 / 2.561 / 2.845 / 3.075 ms` | **`1.702 / 2.214 / 2.790 / 2.881 ms`** | **`-15.4% / -13.5% / -1.9% / -6.3%`** |
-| `refresh_linear N=2 / 4 / 6 / 8` | `2.458 / 2.840 / 3.358 / 3.811 ms` | **`2.138 / 2.684 / 3.218 / 3.560 ms`** | **`-13.0% / -5.5% / -4.2% / -6.6%`** |
-| `refresh_tree N=4 / 6 / 8` | `2.893 / 3.433 / 3.816 ms` | **`2.758 / 3.270 / 3.572 ms`** | **`-4.7% / -4.7% / -6.4%`** |
+| `seed_root` (`24K Q4_G64`, was `0.957 ms` on `S8_K`) | **`0.585 ms`** *(0.036)* | `0.604 ms` *(0.011)* | **`-3.1%`** *(`-38.9%` vs `S8_K`!)* |
+| `frontier b=1 / b=2 / b=3 / b=4` | **`1.405 / 1.955 / 2.406`** / `3.365 ms` | `1.666 / 2.209 / 2.508` / **`2.929 ms`** | **`-15.7% / -11.5% / -4.1%`** / `+14.9%` |
+| `refresh_linear N=2 / 4 / 6 / 8` | **`1.812 / 2.332 / 2.876 / 3.245 ms`** | `2.048 / 2.418 / 3.022 / 3.417 ms` | **`-11.5% / -3.6% / -4.8% / -5.0%`** |
+| `refresh_tree N=4 / 6 / 8` | **`2.331 / 2.917 / 3.255 ms`** | `2.429 / 3.049 / 3.505 ms` | **`-4.0% / -4.3% / -7.1%`** |
 
-| E2E Arm (`gen=128`, `8K` ctx) | `trueOS` | Greedy `T=0` (`non-edit gm` / `all` / `code_edit`) | Sampled `T=1.0 K=20` (`non-edit gm` / `all` / `code_edit`) | Phase `1.0 → 0.3` (`agent_think_tool`) |
-| --- | ---: | --- | --- | ---: |
-| `plain_b1` (`41.3 W, 2700 MHz`) | `14.06 GiB` | `22.40` / `22.42` / `22.46` | — | — |
-| `linear_q8` (`MTP_BITS=8`) | `14.47 GiB` | `40.14` (`1.79×`) / `49.73` / `76.33` | `37.78` (`1.69×`) / `51.09` / `93.39` | **`41.39`** (`1.85×`, `avg_n=7.67`, `acc=0.8348`) |
-| `tree_q8` (`--mtp-tree`, `MTP_BITS=8`) | `14.48 GiB` | `39.77` / `49.40` / — | `35.69` / `48.50` / — | `41.40` (`avg_n=7.67`, `acc=0.8348`) |
-| **`linear_q4_ab` (`MTP_BITS=4`, default)** | **`14.45 GiB`** | **`40.26` (`+0.3%`)** / `49.54` / — | **`38.55` (`+2.0%`)** / **`51.38`** *(math `37.70` vs `35.25`)* | — |
+| E2E Arm (`gen=128`, `8K` ctx, `40W_PPT`, `u=0/0`) | `trueOS` / Power | Greedy `T=0` (`ne gm / all / code_edit`) | Sampled `T=1.0 K=20` (`ne gm / all / code_edit`) | Phase `1.0 → 0.3` (`agent_think_tool`) |
+| --- | --- | --- | --- | ---: |
+| `plain_b1` | `14.513 GiB` / `37.9 W 2700 MHz` | **`25.91 / 26.01`** (`26.20`) *(1.00×)* | — | — |
+| **`linear_q4` (default)** | `14.933 GiB` / `41.4 W 2660 MHz` | **`47.60 / 64.93`** (`120.85`) *(1.84× ne)* | **`42.05 / 50.26`** (`71.80`) *(1.62× ne)* | **`61.39 tok/s`** *(2.37×)* |
+| **`tree_q4` (`--mtp-tree`)** | `14.940 GiB` / `40.8 W 2644 MHz` | `46.81 / 63.84` (`118.76`) *(1.81× ne)* | **`43.13 / 51.46`** (`73.25`, `sc 45.59`) *(1.66× ne)* | **`61.31 tok/s`** *(2.37×)* |
+| `linear_q8_ab` (`MTP_BITS=8`) | `14.957 GiB` / `40.1 W 2594 MHz` | `47.67 / 66.16` (`127.39`) *(1.84× ne)* | `43.74 / 59.90` (`112.32`) *(1.69× ne)* | — |
 
-- **A/B Verdict:** `STRATA_HALO_Q4_MTP_BITS=4` (`Q4_G64`) wins drafting (`-4.2%..-15.4%`) and E2E (`+0.3%` T=0, `+2.0%` T=1.0 non-edit) with ~26–33 MiB lower footprint and zero acceptance drop — **promoted to default (`4`) on `main`** (with `VerifyCostModel` trunk latency updated for Q4 vs Q8: `1.702` vs `2.011 ms` `frontier b=1`; pass `STRATA_HALO_Q4_MTP_BITS=8` to opt into Q8). Linear MTP (`--no-mtp-tree`) beats `--mtp-tree` on `T=1.0 K=20` (`37.78` vs `35.69`) due to `+4.1–6.6 ms` tree verify overhead and ties on `phase_1_03` (`41.39` vs `41.40`), confirming `--no-mtp-tree` as default.
+- **Stage-2 Takeaways:** In-place GPU `24K Q4_G64` draft head cut `seed_root` by **`-38.9%`** (`0.957 → 0.585 ms`) and `frontier b=1` by **`-17.4%`** (`1.702 → 1.405 ms`). Combined with fused `lm_head` Stage-1 + exact Cauchy-Schwarz pruning, `I.s_ovl` `commit || refresh` overlap, and 8-row/4-row `S8_K_T16` GEMV/HC, default `Linear Q4` jumped **`+18.2%` greedy (`40.26 → 47.60`)**, **`+9.1%` `T=1.0 K=20` (`38.55 → 42.05`)**, and **`+48.3%` on `phase 1.0 → 0.3` (`41.39 → 61.39`)** over `b892bb0`. With measured `tree_overhead_ms(N)` + zero-overhead linear-collapse dispatch, opt-in `--mtp-tree` is now **non-regressive and beats Linear at `T=1.0 K=20`** (`43.13` vs `42.05 tok/s` non-edit gm) while tying on `phase 1.0 → 0.3` (`61.31` vs `61.39`).
 
-### 6.5 Burst 5 — Real Harness IPC (`bench_harness.py`, `--max-ctx 32768`, `Q4_TRAP_HOST_ALLOC=1`)
+### 6.5 Burst 5 — Real Harness IPC (`bench_harness.py`, `--max-ctx 32768 --chunk 2048`, `Q4_TRAP_HOST_ALLOC=1`)
 
-- **Telemetry & Footprint:** `38.05 W` mean (`40W_PPT`), `2313 MHz` median SCLK, `79 °C` median / `85 °C` max; cold load **`6.16 s`** (`93` monotonic `LOAD_PROGRESS` ticks); `trueOS = 14.78 → 14.80 GiB` (`used=14,950 MiB`, `weights=13,898`, `gdn=112`, `scratch=231`, `alloc_gate_ok=True`).
-- **Headline & Live `STATS`:** **Agent Weighted = `30.08 tok/s`**, **Non-Edit Geomean = `29.90 tok/s`**; Session `STATS`: **`mean_decode_tps=28.68`**, **`mean_prefill_tps=657.27`**; Live mid-`DECODE` `STATS` verified at token 16 (`phase=decode, cur_tps=36.06, mean_decode_tps=38.44, mean_prefill_tps=426.16`).
+- **Telemetry & Footprint:** `37.9 W` mean (`40W_PPT`), `2447.5 MHz` median SCLK; cold load **`6.10 s`** (`93` monotonic `LOAD_PROGRESS` ticks, `READY 32768 stop`); `trueOS = 15.236 → 15.258 GiB` (`used=15,400 MiB`, `weights=14,195`, `gdn=112`, `scratch=406`, `alloc_gate_ok=True`, `0/0` untracked allocs).
+- **Headline & Live `STATS`:** **Agent Weighted = `44.15 tok/s`** (**`+46.8%`** vs `b892bb0` `30.08`!), **Non-Edit Geomean = `39.47 tok/s`** (**`+32.0%`** vs `29.90`!); Session `STATS`: **`mean_decode_tps=36.21`** (`858` tok / `23.69 s`), **`mean_prefill_tps=671.90`** (`23,222` tok / `34.56 s`); Live mid-`DECODE` `STATS` verified (`phase=decode, cur_tps=48.47`).
 
 | Harness Case | Prefill (`tok/s`) | Decode (`tok/s`) | Notes |
 | --- | ---: | ---: | --- |
-| `agent_turn1_think_phase` | `426.2` | **`36.58`** | Phase `1.0 → 0.3`, `avg_n=7.33`, `acc=0.7982`, coherent `<think>` |
-| Cached tool deltas (`128 / 512 / 1536`) | `385.5 / 678.7 / 727.9` | `27.50 / 24.36 / 28.04` | Multi-turn cached prefix continuation |
-| `short_tool_call` (48 tok) | `437.0` | **`44.80`** | `avg_n=6.36`, `acc=0.8140` |
-| `ctx4k_snapshot_and_decode` | `716.3` | `25.70` | `GDN_SAVE 34.74 MB / 54.16 ms` (`.tok=True`), `GDN_LOAD 5.91 ms`; `KV_SAVE 64p 48.50 MB / 67.68 ms`, `KV_LOAD 26.75 ms` |
-| `ctx16k_decode_128` | `654.8` *(25.02 s)* | **`27.02`** | `acc=0.6042` at 16K context |
-| `oov_domain_shift` (`Q4AVEMA2` `496,704 B`) | — | `29.47 → 25.28 → 28.71` | Valid `Q4AVEMA2` magic; warm restart cut `plain_fb` `4 → 1` |
-| `parallel2_slot_fork` (`--parallel 2`, `14.59 GiB`) | `772.7` *(base 3K)* | **`32.69` (`B=2`) / `41.42` (solo `spec=1`)** | CoW `SLOT_FORK` `48` shared pages; solo `avg_n=6.0`, `acc=0.7816`, `alloc_ok=True` |
+| `agent_turn1_think_phase` | `457.2` | **`56.44`** | Phase `1.0 → 0.3`, live mid-decode `cur_tps=48.47` (`+54.3%` vs `36.58`) |
+| Cached tool deltas (`128 / 512 / 1536`) | `411.9 / 668.3 / 755.9` | **`33.99 / 50.90 / 36.82`** | Multi-turn cached prefix continuation (`+24%..+109%` decode vs `b892bb0`) |
+| `short_tool_call` (48 tok) | `494.2` | **`51.91`** | `avg_n=12.0`, `924.7 ms` (`+15.9%` vs `44.80`) |
+| `ctx4k_snapshot_and_decode` | `746.3` | `26.61` | `GDN_SAVE 34.74 MB / 44.8 ms` (`.tok=True`), `GDN_LOAD 6.2 ms`; `KV_SAVE 58.0 ms`, `KV_LOAD 26.7 ms` |
+| `ctx16k_decode_128` | `664.2` *(24.67 s)* | **`30.04`** | `acc=0.5833` at 16K context (`+11.2%` vs `27.02`) |
+| `oov_domain_shift` (`Q4AVEMA2` `496,704 B`) | — | **`33.08 → 29.63 → 33.17`** | Valid `Q4AVEMA2` magic; warm restart restores `33.17 tok/s` (`+15.5%` vs `28.71`) |
+| `parallel2_slot_fork` (`--parallel 2`, `15.06 GiB`) | `727.7` *(base 3K)* | **`37.63` (`B=2`) / `46.70` (solo `spec=1`)** | CoW `SLOT_FORK` `48` shared pages; solo `avg_n=6.04`, `acc=0.7528`, `alloc_ok=True` |
 
-### 6.6 Post-Sweep Performance-Model Calibration Updates (Landed on `main`)
+### 6.6 Stage-1 & Stage-2 Performance-Model Calibrations (Landed on `main`)
 
-The 29-point Burst 1–2 sweep exposed three model-vs-hardware discrepancies immediately calibrated into `pm_cost_model.hpp`, `pm_calibrated_gfx1103.hpp`, `pm_dispatch.hpp`, and `q4_engine.cu`:
-1. **Dense `Dot4Nt4` weight re-reads (`N=17..33` cliff, `237.6 → 204.5 ms` at `N=48`):** Modeled `ceil(N / 8)` Y-block weight re-reads with GL2 reuse discount in `pm_cost_model.hpp`, lowered `kDenseS8WmmaMinN` (`25 → 17`), and synced `kDensePareto` `est_lds` to actual `quant_wmma_engine.cuh` sizes (`10.6 / 12.8 / 17.0 / 25.5 KiB`).
-2. **Non-pow2 hybrid tail selection (`N=129: +25.4 ms`, `N=193: +20.9 ms`):** Updated `select_dense_plan` to evaluate hybrid `bulk + dot4` tails across all candidate WMMA `bn` tiles (`64*k + rem` / `128*k + rem`, `rem in 1..8`) instead of only the padded winner.
-3. **`M=4` vs `M=5` verify inversion (`69.03` vs `65.53 ms` at `pos0=128`; `73.08` vs `69.25 ms` at `pos0=4096`):** Lowered `try_moe_v3` verify threshold in `q4_engine.cu` from `N >= 5` to `N >= 4`.
+1. **Dense `S8_K_T16` crossover & 8-row/4-row wave mapping (`pm_calibrated_gfx1103.hpp`, `quant_gemv_engine.cuh`, `q4_hc.cu`, `q4_model.hpp`):** Set `kDenseS8WmmaMinN = 9` (`NT_LOAD=false`), upgraded `S8_K_T16` GEMV/SwiGLU/HC to 8-row/wave (and 4-row/wave split-K for `hc.w_down`) giving `4×` more CTAs on 12 CUs and `<= 54` VGPRs at `NT <= 4`, and fixed `q4_mixers_fn.cu` GDN `y16` `kCodeS8KT16` dispatch (`M=1` `44.56 → 38.71 ms`, `M=4` `69.03 → 59.73 ms`, `M=8` `78.61 → 75.27 ms`).
+2. **Non-pow2 hybrid tail & `--chunk 2048` default (`pm_dispatch.hpp`, `q4_main.cpp`):** Hybrid `bulk + dot4` tails across WMMA `bn` candidates + promoted `--chunk 2048` to built-in default (`+3.5%..+11.6%` at `N=1025..2048`).
+3. **Tree-MTP cost model & linear-collapse fast path (`q4_spec_policy.hpp`, `q4_mtp.cu`):** Priced measured `tree_overhead_ms(N)` and dispatched 1-branch chains through zero-overhead linear `spec_launch` / `spec_commit_dev`, making `--mtp-tree` strictly non-regressive (`43.13` vs `42.05 tok/s` at `T=1.0 K=20`).
 
 ---
 
@@ -346,7 +352,7 @@ The 29-point Burst 1–2 sweep exposed three model-vs-hardware discrepancies imm
 ctest --test-dir build/engine --output-on-failure
 python3 tools/audit_hsaco.py
 Q4_TRAP_HOST_ALLOC=1 ./build/engine/qwen4-engine --mtp-q4-selftest
-Q4_TRAP_HOST_ALLOC=1 ./build/engine/qwen4-engine --model /path/to/Compact-v3.strata --ple-gguf /path/to/PLE-Q4.gguf --tree-selftest
+Q4_TRAP_HOST_ALLOC=1 ./build/engine/qwen4-engine --model /path/to/Compact-v3-g11opt.strata --ple-gguf /path/to/PLE-Q4.gguf --tree-selftest
 Q4_TRAP_HOST_ALLOC=1 python3 engine/tests/harness_roundtrip_test.py --snap-dir /tmp
 
 # Thermally-gated roofline + drafting + harness benchmark pass & SVG regeneration
@@ -388,4 +394,5 @@ Prior phase measurements and pre-KFD ROCm baselines are not retained in the work
 | `d8a2f7b` *(C9)* | Lossless occupancy/spill fixes & dead/EXACT-only kernel pruning (`-1,358` LOC, `1,075 KiB` `.hip_fatbin`, `672` kernels, `1` VGPR-spilling / `4` private-scratch kernels, LDS-cached `block_topk_lds_kernel`) |
 | `c8e9f8a` *(C10)* | Phase-dependent `DECODE` temperature FSM (`post_temp`, `think_start_id`, `think_end_id`, `in_think`) & automatic temperature-optimal `DynamicMtpPolicy` (`VerifyCostModel` C8 terms, smooth `T^1.5` `DraftCalibrator`) |
 | `1e9bd4f` *(C11)* | Pre-allocate fixed `4 MiB` (`kSnapChunkBytes`) streaming snapshot buffer before `seal()` (replacing `33–44 MiB` `SnapGuard`; `3.96 MiB` binary, zero post-`READY` snapshot allocs) |
-| `ef886cd` .. `b892bb0` | Phase-2 integration & hardening: unified PM kernels (`506` kernels, `0` spills, `755.0 KiB` `.hip_fatbin`, `3.64 MiB` binary, max TU `7.28 s`), `M=24,576` `Q4AVEMA2` Global EMA, `strata_repack` + `S8_K_T16`/`inv_sxd`/Cauchy-Schwarz `lm_head`, deterministic `k_route_grouped`, speculative EOS leaf invariant, `--chunk <= 4096` zero-alloc PLE, and full 5-burst measured scorecard (§6) |
+| `ef886cd` .. `b892bb0` | Phase-2 integration & hardening: unified PM kernels (`506` kernels, `0` spills, `755.0 KiB` `.hip_fatbin`, `3.64 MiB` binary, max TU `7.28 s`), `M=24,576` `Q4AVEMA2` Global EMA, `strata_repack` + `S8_K_T16`/`inv_sxd`/Cauchy-Schwarz `lm_head`, deterministic `k_route_grouped`, speculative EOS leaf invariant, `--chunk <= 4096` zero-alloc PLE |
+| `1be2b90` .. `5a78c1a` | Stage-1 & Stage-2 `-g11opt` release: `kDenseS8WmmaMinN=9`, `NT_LOAD=false`, `--chunk 2048` default, non-regressive Tree-MTP cost model + linear-collapse fast path, in-place GPU `24K Q4_G64` adaptive draft head, fused `lm_head` Stage-1 Top-K + exact Cauchy-Schwarz pruning, multi-queue `I.s_ovl` `commit \|\| refresh` overlap, native `S8_K_T16`+`F32` HC + 8-row/4-row `S8_K_T16` GEMV, full legacy pre-repack GPU runtime removal (`474` kernels / `33` TUs / `0` spills / `-1,048` net LOC), `scripts/fetch_checkpoint.py`, `docs/SPEC.md`, and full 5-burst `-g11opt` scorecard (§6) |
