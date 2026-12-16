@@ -697,6 +697,51 @@ static __global__ void __launch_bounds__(64) k_spec_merge_and_reject_impl(
 
 }  // namespace detail
 
+// Stage-2-only linear rejection sampler consuming ws.blk_val / ws.blk_idx already populated by fused lm_head Stage-1
+// (lm_head_s8t16_fused_stage1 or lm_head_cs_fused_stage1). Zero I.lg reads, zero Stage-1 kernel launch, zero allocs!
+inline bool spec_sample_window_stage2_gpu(SpecGpuSamplerWs& ws, int N, const int* win,
+                                          float temperature, int top_k, float top_p, float min_p,
+                                          const double u_rand[32], int32_t* d_keep, int32_t* d_argmax,
+                                          cudaStream_t s, int nb = SpecGpuSamplerWs::kNb) {
+    if (N <= 0 || N > SpecGpuSamplerWs::kMaxN || nb <= 0 || nb > SpecGpuSamplerWs::kNb) return false;
+    if (!ws.ensure(0)) return false;
+    int32_t* win_pack = ws.win_stage();
+    double* u_stage = ws.u_stage();
+    std::fill_n(win_pack, 2 * SpecGpuSamplerWs::kMaxN, 0);
+    for (int i = 0; i < N; ++i) win_pack[i] = win[i];
+    for (int i = 0; i < 2 * SpecGpuSamplerWs::kMaxN; ++i) u_stage[i] = u_rand[i];
+    if (cudaMemcpyAsync(ws.d_win, win_pack, 2 * SpecGpuSamplerWs::kMaxN * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(ws.d_u, u_stage, 2 * SpecGpuSamplerWs::kMaxN * sizeof(double), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    const int K = temperature <= 0.0f ? 1 : std::min(std::max(1, top_k), SpecGpuSamplerWs::kMaxK);
+    detail::k_spec_merge_and_reject_impl<false><<<1, 64, 0, s>>>(
+        ws.blk_val, ws.blk_idx, N, nb, K, temperature, top_p, min_p, ws.d_win, nullptr, ws.d_u,
+        nullptr, d_keep, d_argmax, nullptr);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// Stage-2-only tree rejection sampler consuming ws.blk_val / ws.blk_idx already populated by fused lm_head Stage-1.
+// Zero I.lg reads, zero Stage-1 kernel launch, zero post-seal allocs!
+inline bool spec_sample_tree_stage2_gpu(SpecGpuSamplerWs& ws, int N, const int* win, const int32_t* d_parent,
+                                        float temperature, int top_k, float top_p, float min_p,
+                                        const double u_rand[16], int32_t* d_win_slots, int32_t* d_keep,
+                                        int32_t* d_argmax, int32_t* d_bonus_tok,
+                                        cudaStream_t s, int nb = SpecGpuSamplerWs::kNb) {
+    if (N <= 0 || N > SpecGpuSamplerWs::kMaxN || nb <= 0 || nb > SpecGpuSamplerWs::kNb) return false;
+    if (!ws.ensure(0)) return false;
+    int32_t* win_pack = ws.win_stage();
+    double* u_stage = ws.u_stage();
+    std::fill_n(win_pack, 2 * SpecGpuSamplerWs::kMaxN, 0);
+    for (int i = 0; i < N; ++i) win_pack[i] = win[i];
+    for (int i = 0; i < SpecGpuSamplerWs::kMaxN; ++i) u_stage[i] = u_rand[i];
+    if (cudaMemcpyAsync(ws.d_win, win_pack, 2 * SpecGpuSamplerWs::kMaxN * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(ws.d_u, u_stage, SpecGpuSamplerWs::kMaxN * sizeof(double), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    const int K = temperature <= 0.0f ? 1 : std::min(std::max(1, top_k), SpecGpuSamplerWs::kMaxK);
+    detail::k_spec_merge_and_reject_impl<true><<<1, 64, 0, s>>>(
+        ws.blk_val, ws.blk_idx, N, nb, K, temperature, top_p, min_p, ws.d_win, d_parent, ws.d_u,
+        d_win_slots, d_keep, d_argmax, d_bonus_tok);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 inline bool spec_sample_window_gpu(SpecGpuSamplerWs& ws, const float* d_logits, int V, int N, const int* win,
                                    float temperature, int top_k, float top_p, float min_p,
                                    bool has_pen, float pen_repeat, float pen_freq, float pen_present, int pen_last_n, int pen_from,
@@ -704,6 +749,10 @@ inline bool spec_sample_window_gpu(SpecGpuSamplerWs& ws, const float* d_logits, 
                                    const double u_rand[32], int32_t* d_keep, int32_t* d_argmax, cudaStream_t s) {
     pen_host.clear();
     const bool use_pen = has_pen && pen_last_n != 0;
+    if (!d_logits) {
+        if (use_pen) return false;
+        return spec_sample_window_stage2_gpu(ws, N, win, temperature, top_k, top_p, min_p, u_rand, d_keep, d_argmax, s);
+    }
     int32_t* win_pack = ws.win_stage();
     double* u_stage = ws.u_stage();
     std::fill_n(win_pack, 2 * SpecGpuSamplerWs::kMaxN, 0);
@@ -767,6 +816,11 @@ inline bool spec_sample_tree_gpu(SpecGpuSamplerWs& ws, const float* d_logits, in
                                  int32_t* d_argmax, int32_t* d_bonus_tok, cudaStream_t s) {
     pen_host.clear();
     const bool use_pen = has_pen && pen_last_n != 0;
+    if (!d_logits) {
+        if (use_pen) return false;
+        return spec_sample_tree_stage2_gpu(ws, N, win, d_parent, temperature, top_k, top_p, min_p, u_rand,
+                                           d_win_slots, d_keep, d_argmax, d_bonus_tok, s);
+    }
     int32_t* win_pack = ws.win_stage();
     double* u_stage = ws.u_stage();
     std::fill_n(win_pack, 2 * SpecGpuSamplerWs::kMaxN, 0);
