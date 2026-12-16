@@ -82,9 +82,9 @@ int main() {
     CHECK(check_invariants(av));
     for (int i = 0; i < n_spec; ++i) CHECK(av.is_active(specials[i]));
 
-    // 1. Two-tier hot path zero-alloc verification: CJK/Norwegian tokens (> 32768), flood, on_slot_reset.
-    std::vector<int32_t> cjk_prompt;
-    for (int i = 0; i < 600; ++i) cjk_prompt.push_back(100000 + (i % 300));  // 2 hits each -> ema=128, freq=2
+    // 1. Two-tier hot path zero-alloc verification: high-ID non-ASCII / OOV tokens (> 32768), flood, on_slot_reset.
+    std::vector<int32_t> high_id_prompt;
+    for (int i = 0; i < 600; ++i) high_id_prompt.push_back(100000 + (i % 300));  // 2 hits each -> ema=128, freq=2
     std::vector<int32_t> flood;
     for (int i = 0; i < 2000; ++i) flood.push_back(150000 + i);              // 1 hit each -> ema=64, freq=1
     SlotUpdate upd[512];
@@ -97,15 +97,15 @@ int main() {
     g_hot_allocs.store(0);
     g_track_alloc.store(true);
 
-    av.observe_tokens(cjk_prompt.data(), static_cast<int>(cjk_prompt.size()));
-    const int n1 = av.plan_promotions(cjk_prompt.data(), static_cast<int>(cjk_prompt.size()), 512, upd, true);
+    av.observe_tokens(high_id_prompt.data(), static_cast<int>(high_id_prompt.size()));
+    const int n1 = av.plan_promotions(high_id_prompt.data(), static_cast<int>(high_id_prompt.size()), 512, upd, true);
     CHECK(n1 == 300);
     for (int i = 0; i < 300; ++i) {
         CHECK(av.is_active(100000 + i));
         CHECK(av.global_ema_table()[100000 + i] == 128u);
     }
 
-    // Flood + idle refresh: pinned tokens & hotter CJK tokens survive.
+    // Flood + idle refresh: pinned tokens & hotter high-ID tokens survive.
     av.observe_tokens(flood.data(), static_cast<int>(flood.size()));
     const int n2 = av.plan_idle_refresh(512, upd, true);
     CHECK(n2 == 512);
